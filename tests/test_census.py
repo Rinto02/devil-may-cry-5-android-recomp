@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Census test on a synthetic PE built here — no game files involved.
+Run: python3 tests/test_census.py   (capstone optional but preferred)"""
+import os, struct, sys, tempfile
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
+import census as census_mod
+
+# .text: func1 @0x1000, func2 right after.
+FUNC1 = bytes.fromhex(
+    "55"                # push rbp
+    "4889e5"            # mov rbp, rsp
+    "0fa2"              # cpuid
+    "c5f92800"          # vmovapd xmm0, [rax]        (VEX/AVX)
+    "f00fc101"          # lock xadd [rcx], eax       (atomic)
+    "65488b042530000000"  # mov rax, gs:[0x30]       (TEB access)
+    "e801000000"        # call func2 (next+1: skip the ret below? no:)
+    "ffd0"              # call rax                   (indirect)
+    "c3"                # ret
+    "cccc")             # int3 padding
+# Fix call target: call is at offset 23, next insn 28, func2 at len(FUNC1).
+FUNC1 = bytearray(FUNC1)
+struct.pack_into("<i", FUNC1, 24, len(FUNC1) - 28)
+FUNC1 = bytes(FUNC1)
+FUNC2 = bytes.fromhex("31c0c3")  # xor eax,eax; ret
+TEXT = FUNC1 + FUNC2
+TEXT = TEXT + b"\xcc" * (0x200 - len(TEXT))
+
+
+def build_pe():
+    """Minimal PE32+ with .text/.rdata/.data, imports, delay imports,
+    .pdata with one EH handler. Returns bytes."""
+    rdata = bytearray(0x400)
+    # Layout inside .rdata (RVA 0x2000):
+    #  0x000 import descriptors (4 x 20 + null)
+    #  0x064 delay descriptor (32 + null)
+    #  0x0A8 ILTs/IATs, names after 0x180
+    #  0x300 .pdata entries, 0x330 unwind info
+    names = {}
+    cursor = [0x180]
+    def put_name(s):
+        if s in names:
+            return names[s]
+        off = cursor[0]
+        blob = s.encode() + b"\0"
+        rdata[off:off + len(blob)] = blob
+        cursor[0] += len(blob)
+        if cursor[0] % 2:
+            cursor[0] += 1
+        names[s] = 0x2000 + off
+        return names[s]
+    def put_hint_name(s):
+        off = cursor[0]
+        blob = struct.pack("<H", 0) + s.encode() + b"\0"
+        rdata[off:off + len(blob)] = blob
+        cursor[0] += len(blob)
+        if cursor[0] % 2:
+            cursor[0] += 1
+        return 0x2000 + off
+    def put_thunks(fns):
+        off = cursor[0]
+        cursor[0] += 8 * (len(fns) + 1)
+        for i, fn in enumerate(fns):
+            struct.pack_into("<Q", rdata, off + i * 8, put_hint_name(fn))
+        return 0x2000 + off
+
+    dlls = [("KERNEL32.dll", ["CreateThread", "VirtualAlloc",
+                              "QueryPerformanceCounter"]),
+            ("d3d11.dll", ["D3D11CreateDevice"]),
+            ("steam_api64.dll", ["SteamAPI_Init"]),
+            ("mystery.dll", ["DoThing"])]
+    for i, (dll, fns) in enumerate(dlls):
+        ilt = put_thunks(fns)
+        struct.pack_into("<IIIII", rdata, i * 20,
+                         ilt, 0, 0, put_name(dll), ilt)
+    # Delay import: xaudio2_9.dll / XAudio2Create (RVA form, attrs=1)
+    ilt = put_thunks(["XAudio2Create"])
+    struct.pack_into("<IIIII", rdata, 0x64, 1, put_name("xaudio2_9.dll"),
+                     0, ilt, ilt)
+    # .pdata: func1 (EH handler), func2 (plain)
+    f1_end = 0x1000 + len(FUNC1)
+    f2_begin, f2_end = f1_end, f1_end + len(FUNC2)
+    struct.pack_into("<III", rdata, 0x300, 0x1000, f1_end, 0x2000 + 0x330)
+    struct.pack_into("<III", rdata, 0x30C, f2_begin, f2_end, 0x2000 + 0x340)
+    # Unwind info 1: version 1, flags EHANDLER(1), handler RVA 0x1000
+    rdata[0x330] = 1 | (1 << 3)
+    struct.pack_into("<I", rdata, 0x334, 0x1000)
+    rdata[0x340] = 1  # version 1, no flags
+
+    headers = bytearray(0x200)
+    headers[0:2] = b"MZ"
+    struct.pack_into("<I", headers, 0x3C, 0x80)
+    headers[0x80:0x84] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", headers, 0x84,
+                     0x8664, 3, 0x65F00000, 0, 0, 240, 0x0022)
+    opt = 0x98
+    struct.pack_into("<H", headers, opt, 0x20B)
+    struct.pack_into("<I", headers, opt + 16, 0x1000)          # entry
+    struct.pack_into("<Q", headers, opt + 24, 0x140000000)     # image base
+    struct.pack_into("<I", headers, opt + 56, 0x4000)          # size image
+    struct.pack_into("<H", headers, opt + 68, 3)               # subsystem
+    struct.pack_into("<I", headers, opt + 108, 16)             # num dirs
+    dd = opt + 112
+    struct.pack_into("<II", headers, dd + 1 * 8, 0x2000, 100)  # import
+    struct.pack_into("<II", headers, dd + 3 * 8, 0x2300, 24)   # exception
+    struct.pack_into("<II", headers, dd + 13 * 8, 0x2064, 64)  # delay import
+    secs = [(b".text", 0x1000, 0x200, 0x200, 0x60000020),
+             (b".rdata", 0x2000, 0x400, 0x400, 0x40000040),
+             (b".data", 0x3000, 0x200, 0x800, 0xC0000040)]
+    for i, (name, vaddr, raw_size, raw_ptr, chars) in enumerate(secs):
+        off = opt + 240 + i * 40
+        headers[off:off + len(name)] = name
+        struct.pack_into("<IIII", headers, off + 8,
+                         raw_size, vaddr, raw_size, raw_ptr)
+        struct.pack_into("<I", headers, off + 36, chars)
+    data = bytes(headers) + TEXT + bytes(rdata) + bytes(0x200)
+    return data
+
+
+def main():
+    with tempfile.NamedTemporaryFile(suffix=".exe", delete=False) as fh:
+        fh.write(build_pe())
+        path = fh.name
+    try:
+        r = census_mod.census(path)
+    finally:
+        os.unlink(path)
+    assert r["pe"]["x86_64"] and r["file"]["size"] == 0xA00, r["file"]
+    cats = r["api_surface"]["categories"]
+    assert cats["dx11"] == 1 and cats["steam"] == 1, cats
+    assert cats["xaudio2"] == 1, cats            # delay import found
+    assert cats["kernel32.thread"] == 1, cats
+    assert cats["kernel32.memory"] == 1, cats
+    assert r["api_surface"]["unknown_dlls"] == ["mystery.dll"]
+    assert r["imports"]["d3d11.dll"] == ["D3D11CreateDevice"]
+    p = r["pdata"]
+    assert p["entries"] == 2 and p["eh_handler_functions"] == 1, p
+    assert p["distinct_eh_handlers"] == 1, p
+    assert r["writable_executable_sections"] == []
+    ins = r["instructions"]
+    if ins["engine"] == "capstone":
+        c = ins["counts"]
+        assert c["cpuid_sites"] == 1, c
+        assert c["vex_avx"] >= 1, c
+        assert c["lock_prefixed"] == 1, c
+        assert c["segment_mem_access"] >= 1, c
+        assert c["indirect_calls"] == 1, c
+        assert c["direct_calls_to_pdata_start"] == 1, c
+        print("capstone instruction census OK:", c)
+    else:
+        print("capstone missing, degraded scan:", ins["counts"])
+    md = census_mod.to_markdown(r)
+    assert "## API surface" in md and "dx11: 1" in md
+    # Degraded mode must label itself, never pose as a real census.
+    saved = sys.modules.get("capstone")
+    sys.modules["capstone"] = None
+    try:
+        pe = census_mod.PE(build_pe())
+        deg = census_mod.instruction_census(pe, [])
+        assert deg["engine"].startswith("degraded"), deg
+    finally:
+        if saved is not None:
+            sys.modules["capstone"] = saved
+        else:
+            del sys.modules["capstone"]
+    print("census test OK")
+
+
+if __name__ == "__main__":
+    main()

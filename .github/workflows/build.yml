@@ -8,6 +8,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Clean-tree check (no game files / generated code)
         run: python3 tools/check_clean_tree.py
+      - name: Census tool test (synthetic PE, no game files)
+        run: |
+          pip install --quiet capstone
+          python3 tests/test_census.py
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1
         with:

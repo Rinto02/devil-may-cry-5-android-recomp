@@ -24,8 +24,10 @@ No emulation, no JIT, no shader Prepare step.
 
 1. Player supplies their own Steam PC copy (Denuvo was removed from DMC5
    PC in Feb 2020; Steam ownership still applies).
-2. `tools/analyze_pe.py` reads **metadata only** (architecture, sections,
-   import names) from the player's executable to pin the exact build.
+2. `tools/census.py` reads **metadata only** (hash, sections, import/API
+   surface, .pdata function boundaries, instruction census) from the
+   player's executable to pin the exact build — see `docs/CENSUS.md`.
+   `tools/analyze_pe.py` is the smaller quick-look variant.
 3. A lifter translates x86_64 functions to C/ARM64 in `generated/`
    (git-ignored, never committed).
 4. The hand-written runtime in `runtime/` provides the Win32/DX11 surface
