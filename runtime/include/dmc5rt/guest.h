@@ -8,7 +8,7 @@
 namespace dmc5rt {
 struct GuestCtx {
   uint64_t gpr[16]{};
-  alignas(16) uint8_t xmm[16][16]{};
+  alignas(32) uint8_t ymm[16][32]{};  // XMM = low 16 bytes (AVX gate open, helpers ready)
   uint64_t rip = 0;
   uint32_t eflags = 0x202;
   uint8_t* mem = nullptr;
@@ -36,7 +36,38 @@ inline void set_eflags_sub(GuestCtx& c, uint64_t a, uint64_t b) {
   c.eflags = (c.eflags & ~0x8D5u) | (r == 0 ? 0x40 : 0) |
              ((int64_t)r < 0 ? 0x80 : 0) | (a < b ? 0x1 : 0);
 }
+// EFLAGS add/logic for lifted add/test/and/or/xor.
+inline void set_eflags_add(GuestCtx& c, uint64_t a, uint64_t b) {
+  uint64_t r = a + b;
+  c.eflags = (c.eflags & ~0x8D5u) | (r == 0 ? 0x40 : 0) |
+             ((int64_t)r < 0 ? 0x80 : 0) | (r < a ? 0x1 : 0) |
+             ((((a ^ r) & (b ^ r)) >> 63) ? 0x800 : 0);
+}
+inline void set_eflags_logic(GuestCtx& c, uint64_t r) {
+  c.eflags = (c.eflags & ~0x8D5u) | (r == 0 ? 0x40 : 0) |
+             ((int64_t)r < 0 ? 0x80 : 0);
+}
+// Guest stack (RSP in guest memory, grows down, 16-byte call alignment).
+inline bool guest_push64(GuestCtx& c, uint64_t v) {
+  c.gpr[RSP] -= 8; return guest_write(c, c.gpr[RSP], v);
+}
+inline bool guest_pop64(GuestCtx& c, uint64_t& v) {
+  if (!guest_read(c, c.gpr[RSP], v)) return false;
+  c.gpr[RSP] += 8; return true;
+}
+// XMM/YMM lane helpers (AVX presence unproven; prepared, not claimed).
+inline void xmm_movaps(GuestCtx& c, int dst, int src) {
+  std::memcpy(c.ymm[dst], c.ymm[src], 16);
+}
+inline void ymm_zeroupper(GuestCtx& c, int r) {
+  std::memset(c.ymm[r] + 16, 0, 16);
+}
 using ShimFn = void (*)(GuestCtx&);
+// Lifted-function dispatch by guest RVA (generated code registers here).
+using GuestFn = void (*)(GuestCtx&);
+void register_guest_fn(uint64_t rva, GuestFn fn);
+GuestFn find_guest_fn(uint64_t rva);
+size_t guest_fn_count();
 void register_shim(const char* dll, const char* name, ShimFn fn);
 ShimFn find_shim(const char* dll, const char* name);
 size_t shim_count();

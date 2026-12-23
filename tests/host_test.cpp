@@ -22,7 +22,7 @@ int main() {
   assert(guest_read(ctx, 0x2000, stored) && stored == 5050 && ctx.gpr[RAX] == 5050);
   assert(!guest_read(ctx, ctx.mem_size, stored));  // OOB rejected
   register_win32_shims();
-  assert(shim_count() >= 9);
+  assert(shim_count() >= 30);
   assert(find_shim("kernel32.dll", "NoSuchFn") == nullptr);
   auto qpc = find_shim("kernel32.dll", "QueryPerformanceCounter");
   assert(qpc); ctx.gpr[RCX] = 0x3000; qpc(ctx);
@@ -33,8 +33,34 @@ int main() {
   assert(dx11_init(nullptr));
   dx11_present(); dx11_present();
   assert(dx11_present_count() == 2);
+
+  // M2 batch2: stack, eflags, ymm, dispatch, crt, sync
+  ctx.gpr[RSP] = 0x8000; assert(guest_push64(ctx, 0xdeadbeef));
+  uint64_t popped = 0; assert(guest_pop64(ctx, popped) && popped == 0xdeadbeef);
+  set_eflags_add(ctx, 0xffffffffffffffffull, 1); assert(ctx.eflags & 0x41);
+  set_eflags_logic(ctx, 0); assert(ctx.eflags & 0x40);
+  ctx.ymm[1][0] = 7; xmm_movaps(ctx, 2, 1); assert(ctx.ymm[2][0] == 7);
+  ctx.ymm[2][20] = 9; ymm_zeroupper(ctx, 2); assert(ctx.ymm[2][20] == 0);
+  register_guest_fn(0x4492134, lifted_sum);
+  assert(find_guest_fn(0x4492134) && guest_fn_count() == 1);
+  auto mc = find_shim("vcruntime140.dll", "memcpy"); assert(mc);
+  guest_write(ctx, 0x4000, (uint64_t)0x1122334455667788ull);
+  ctx.gpr[RCX] = 0x4100; ctx.gpr[RDX] = 0x4000; ctx.gpr[8] = 8; mc(ctx);
+  assert(guest_read(ctx, 0x4100, stored) && stored == 0x1122334455667788ull);
+  auto ce = find_shim("kernel32.dll", "CreateEventW"); assert(ce);
+  ctx.gpr[RCX] = 0; ctx.gpr[RDX] = 1; ctx.gpr[8] = 0; ce(ctx);
+  uint64_t ev = ctx.gpr[RAX]; assert(ev);
+  auto ws = find_shim("kernel32.dll", "WaitForSingleObject"); assert(ws);
+  ctx.gpr[RCX] = ev; ctx.gpr[RDX] = 1; ws(ctx); assert(ctx.gpr[RAX] == 0x102);
+  auto se = find_shim("kernel32.dll", "SetEvent"); assert(se);
+  ctx.gpr[RCX] = ev; se(ctx); assert(ctx.gpr[RAX] == 1);
+  ctx.gpr[RCX] = ev; ctx.gpr[RDX] = 1000; ws(ctx); assert(ctx.gpr[RAX] == 0);
+  auto srw = find_shim("kernel32.dll", "AcquireSRWLockExclusive"); assert(srw);
+  ctx.gpr[RCX] = 0x5000; srw(ctx);
+  auto srwr = find_shim("kernel32.dll", "ReleaseSRWLockExclusive"); assert(srwr);
+  ctx.gpr[RCX] = 0x5000; srwr(ctx);
   dx11_shutdown();
   guest_shutdown(ctx);
-  std::puts("[m2-host-test] lifted fn + shims + dx11 present OK");
+  std::puts("[m2-host-test] lifted fn + crt/sync shims + stack/ymm/dispatch + dx11 OK");
   return 0;
 }

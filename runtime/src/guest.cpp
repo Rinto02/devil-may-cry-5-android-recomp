@@ -26,4 +26,13 @@ ShimFn find_shim(const char* dll, const char* name) {
   auto it = shims().find(std::string(dll) + "!" + name);
   return it == shims().end() ? nullptr : it->second;
 }
+static std::unordered_map<uint64_t, GuestFn>& guest_fns() {
+  static std::unordered_map<uint64_t, GuestFn> m; return m;
+}
+void register_guest_fn(uint64_t rva, GuestFn fn) { guest_fns()[rva] = fn; }
+GuestFn find_guest_fn(uint64_t rva) {
+  auto it = guest_fns().find(rva);
+  return it == guest_fns().end() ? nullptr : it->second;
+}
+size_t guest_fn_count() { return guest_fns().size(); }
 }  // namespace dmc5rt

@@ -14,6 +14,10 @@ Done in this batch (host-proven, device unproven):
 - Host test: synthetic lifted function (pcrecomp style) sum+store,
   OOB rejection, QPC/VirtualAlloc shims, present count.
 
-Blocked on: census JSON + manifest ID + DLC names from the phone
-(no exe). AVX/FMA presence in census decides the SIMD helper layer.
+Census received 2026-12-23 (M1 GO conditional, build pinned, 553 imports).
+Batch 2: YMM helpers (AVX gate still open — prepared, not proven),
+eflags add/logic, guest stack push/pop, lifted-fn RVA dispatch table,
+CRT memcpy/memmove/memset/strlen/strcmp, real sync shims
+(event/semaphore/SRW/critical-section via host mutex+CV),
+GetSystemTimeAsFileTime, heap alloc. Host test covers all.
 Boot/FPS: not proven, no claim.
