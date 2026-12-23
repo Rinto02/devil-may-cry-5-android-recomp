@@ -77,3 +77,44 @@ Stop and say so plainly if any of these hit:
   their own copy; generation happens on the player's machine.
 - Every build labelled honestly: skeleton / diagnostic / first-frame /
   playable. No boot/FPS claim without device screenshot + log.
+
+## Research findings (2026-12-23)
+
+Precedent is real but smaller than DMC5: Arkham City/Origins and UT3
+(32-bit x86, D3D9/UE3) statically recompiled to ARM64 Android with
+Win32 hosts + DXVK/Turnip, BYO Steam files, generated code excluded;
+Frostpunk and Danganronpa UDG are closer x86-64/D3D11 examples but
+experimental/smaller. No DMC5-class (x86-64 RE Engine, ~132 MiB exe,
+multithreaded) constant-60 precedent exists.
+
+- **Lifter starting point: pcrecomp** (`sp00nznet/pcrecomp`) —
+  `disasm64` (.pdata/Guard CF/relocations/SEH funclets/switch tables),
+  `lift64_cpu` (x86-64→C, 16 GPR + 16 XMM, SSE2), `generate64`,
+  guest C++ EH via `eh64.c`. Documented gaps: x87/MMX TODO;
+  AVX/VEX/FMA coverage must be censused first.
+- Ghidra/Binary Ninja: analysis aids only, decompiler output is not
+  recompilable whole-game C. Remill/McSema/RetDec/revng: research or
+  decompilation-oriented, not the main path. XenonRecomp lessons:
+  lifter is half the project, runtime/HLE is the other half.
+- **Force DX11** (`dmc5config.ini` TargetPlatform=DirectX11; DX12 is
+  default on PC) and translate D3D11/DXGI via Android DXVK/Turnip.
+- Denuvo removed 2020-02-06; Steam DRM/API stubs still needed,
+  Cameo online disabled/stubbed. Verify pinned build for
+  SteamStub-like sections, TLS callbacks, writable-executable sections.
+- Biggest risks ranked: function discovery/indirect branches,
+  SEH/C++ EH across guest frames, TLS/TEB (GS segment), AVX/FMA
+  lifter coverage (force SSE-only CPU path if one exists),
+  x86 TSO vs ARM64 memory ordering, Win32/DX11 surface size,
+  generated-C build scale (chunked TUs, ccache, -O1 baseline).
+
+Timeline honesty (one team, pcrecomp+DXVK reuse, Adreno-first):
+binary census 1–2 weeks; lift+compile 3–6 weeks; Android runtime
+skeleton 4–8 weeks; boot to menu 2–4 months; playable first mission
+4–9 months; broadly stable 9–18 months. Mandatory AVX2 with no
+fallback adds 2–4 months; anti-tamper/self-modifying code in the
+pinned build = stop and reassess.
+
+First gates before deep commitment: pin exact Steam build + hashes
+(metadata only), PE census, instruction census (VEX/AVX/FMA/BMI/x87,
+lock ops, gs: accesses, cpuid sites), pcrecomp lift dry run with
+TODO counts, SSE-only CPU-path test, import census.
