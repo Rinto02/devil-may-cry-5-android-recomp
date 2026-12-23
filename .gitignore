@@ -1,0 +1,21 @@
+# Generated code from the player's own copy — NEVER commit
+generated/
+*.exe
+*.dll
+*.pak
+*.nup
+*.bin
+*.dat
+# Signing material — Actions secrets only
+*.keystore
+*.jks
+key.properties
+# Build output
+build/
+*.apk
+*.aab
+# Local game data / saves / caches
+game/
+saves/
+shader-cache/
+__pycache__/

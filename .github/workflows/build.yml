@@ -1,0 +1,30 @@
+name: Build DMC5 Recomp Runtime
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clean-tree check (no game files / generated code)
+        run: python3 tools/check_clean_tree.py
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1
+        with:
+          key: dmc5-recomp-${{ runner.os }}
+          max-size: 2G
+          save: true
+      - name: Configure + build runtime (incremental, ccache)
+        run: |
+          cmake -S runtime -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build -j"$(nproc)"
+      - name: Host test
+        run: |
+          g++ -std=c++17 -Iruntime/include tests/host_test.cpp \
+            -Lbuild -ldmc5rt -o build/host_test
+          ./build/host_test
+      # APK packaging + stable signing land at M3/M4. Signing secrets:
+      # DMC5_RECOMP_SIGN_KEYSTORE_B64 / DMC5_RECOMP_SIGN_PASS
+      # (Actions secrets only, never committed).

@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.22)
+project(dmc5rt CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+add_library(dmc5rt STATIC
+  src/log.cpp
+  src/guest.cpp
+  src/win32_shim.cpp
+  src/dx11_vulkan.cpp
+  src/input.cpp
+  src/audio.cpp
+  src/save.cpp
+)
+target_include_directories(dmc5rt PUBLIC include)
+if(ANDROID)
+  target_link_libraries(dmc5rt PUBLIC log android)
+endif()
