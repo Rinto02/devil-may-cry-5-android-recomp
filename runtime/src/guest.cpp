@@ -18,6 +18,10 @@ void guest_shutdown(GuestCtx& ctx) {
 static std::unordered_map<std::string, ShimFn>& shims() {
   static std::unordered_map<std::string, ShimFn> m; return m;
 }
+void register_shim(const char* dll, const char* name, ShimFn fn) {
+  shims()[std::string(dll) + "!" + name] = fn;
+}
+size_t shim_count() { return shims().size(); }
 ShimFn find_shim(const char* dll, const char* name) {
   auto it = shims().find(std::string(dll) + "!" + name);
   return it == shims().end() ? nullptr : it->second;
