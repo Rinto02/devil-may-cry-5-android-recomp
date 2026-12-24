@@ -28,10 +28,10 @@ hand-written runtime (this repo) ── Win32/DX11/XAudio2 shims ─────
 ```
 
 - **Lifter:** x86_64 → C (then clang → ARM64), function-at-a-time,
-  with a guest register/memory model. Candidates to evaluate in M1:
-  Remill/McSema-style lifting, Ghidra-assisted function discovery,
-  revng, RetDec; lessons from XenonRecomp (PPC→C, hand-written runtime)
-  and the Arkham/UT3 PC recomp projects.
+  with a guest register/memory model. Selected M2 candidate: `sp00nznet/pcrecomp` (MIT), using its
+  `disasm64` → `lift64_cpu` → `generate64` path. Function-scoped
+  x87/VEX coverage, EH, indirect-call closure and generated-C runtime
+  compatibility remain unproven; see `docs/M2-REAL-EXE-ANALYSIS.md`.
 - **Runtime shims (hand-written, this repo):**
   - Win32: threads, TLS, SEH/exceptions, timing, file I/O, registry stubs
   - DX11 → Vulkan translation for the exact call surface DMC5 uses
@@ -46,8 +46,8 @@ hand-written runtime (this repo) ── Win32/DX11/XAudio2 shims ─────
 | # | Milestone | Proof |
 |---|-----------|-------|
 | M0 | Repo, plan, runtime skeleton, CI green | this commit |
-| M1 | Pin exact exe build; PE/API/.pdata/instruction census | census JSON from player's copy (`tools/census.py`, `docs/CENSUS.md`) |
-| M2 | Lifter evaluation on a small known function set | translated fn passes host test |
+| M1 | Pin exact exe build; PE/API/.pdata/instruction census | build hash + PE/import/.pdata metadata pinned; Capstone instruction census still pending |
+| M2 | Lifter evaluation on a small known function set | function-scoped lift compiles and differential test passes; currently HOLD |
 | M3 | Runtime boots generated entry stub; first log lines | device log, no game code |
 | M4 | **First frame** (clear/present via DX11→Vulkan shim) | screenshot + log |
 | M5 | Title screen | screenshot + FPS HUD |
