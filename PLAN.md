@@ -46,7 +46,7 @@ hand-written runtime (this repo) ── Win32/DX11/XAudio2 shims ─────
 | # | Milestone | Proof |
 |---|-----------|-------|
 | M0 | Repo, plan, runtime skeleton, CI green | this commit |
-| M1 | Pin exact exe build; PE/API/.pdata/instruction census | census JSON from player's copy (`tools/census.py`, `docs/CENSUS.md`) |
+| M1 | Pin exact exe build; PE/API/.pdata/instruction census | build hash + PE/import/.pdata metadata pinned; Capstone instruction census still pending |
 | M2 | Lifter evaluation on a small known function set | function-scoped lift compiles and differential test passes; currently HOLD |
 | M3 | Runtime boots generated entry stub; first log lines | device log, no game code |
 | M4 | **First frame** (clear/present via DX11→Vulkan shim) | screenshot + log |
