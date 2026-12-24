@@ -64,7 +64,7 @@ static void s_strcmp(GuestCtx& c) {
     guest_read(c, c.gpr[RCX] + i, a); guest_read(c, c.gpr[RDX] + i, b);
     if (a != b || !a) { c.gpr[RAX] = (uint64_t)(int64_t)((int)a - (int)b); return; } }
 }
-struct SyncObj { std::mutex m; std::condition_variable cv; bool signaled = false; long count = 0; };
+struct SyncObj { std::mutex m; std::condition_variable cv; bool signaled = false; bool manual_reset = false; long count = 0; };
 static std::unordered_map<uint64_t, std::shared_ptr<SyncObj>>& syncs() {
   static std::unordered_map<uint64_t, std::shared_ptr<SyncObj>> m; return m;
 }
@@ -77,7 +77,12 @@ static std::shared_ptr<SyncObj> sync_at(uint64_t key, bool create = true) {
 static uint64_t next_handle() { static uint64_t h = 0x10000; return h += 0x10; }
 static void s_create_event(GuestCtx& c) {  // (attr, manual, initial, name)
   uint64_t h = next_handle(); auto o = sync_at(h);
-  o->signaled = c.gpr[8] != 0; c.gpr[RAX] = h;
+  {
+    std::lock_guard<std::mutex> g(o->m);
+    o->manual_reset = c.gpr[RDX] != 0;
+    o->signaled = c.gpr[8] != 0;
+  }
+  c.gpr[RAX] = h;
 }
 static void s_set_event(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX], false);
@@ -97,7 +102,10 @@ static void s_wait_single(GuestCtx& c) {  // (handle, timeout_ms)
   bool ok = ms == 0xffffffffu ? (o->cv.wait(lk, [&] { return o->signaled || o->count > 0; }), true)
             : o->cv.wait_for(lk, std::chrono::milliseconds(ms),
                              [&] { return o->signaled || o->count > 0; });
-  if (ok && o->count > 0) o->count--;
+  if (ok) {
+    if (o->count > 0) o->count--;
+    else if (o->signaled && !o->manual_reset) o->signaled = false;
+  }
   c.gpr[RAX] = ok ? 0 : 0x102;  // WAIT_OBJECT_0 / WAIT_TIMEOUT
 }
 static void s_create_sem(GuestCtx& c) {  // (attr, initial, max, name)
