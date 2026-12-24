@@ -55,6 +55,18 @@ int main() {
   auto se = find_shim("kernel32.dll", "SetEvent"); assert(se);
   ctx.gpr[RCX] = ev; se(ctx); assert(ctx.gpr[RAX] == 1);
   ctx.gpr[RCX] = ev; ctx.gpr[RDX] = 1000; ws(ctx); assert(ctx.gpr[RAX] == 0);
+  // Manual-reset events stay signaled until ResetEvent.
+  ctx.gpr[RCX] = ev; ctx.gpr[RDX] = 1000; ws(ctx); assert(ctx.gpr[RAX] == 0);
+  auto re = find_shim("kernel32.dll", "ResetEvent"); assert(re);
+  ctx.gpr[RCX] = ev; re(ctx);
+  ctx.gpr[RCX] = ev; ctx.gpr[RDX] = 1; ws(ctx); assert(ctx.gpr[RAX] == 0x102);
+
+  // Auto-reset events release one waiter and then clear their signal.
+  ctx.gpr[RCX] = 0; ctx.gpr[RDX] = 0; ctx.gpr[8] = 0; ce(ctx);
+  uint64_t auto_ev = ctx.gpr[RAX]; assert(auto_ev);
+  ctx.gpr[RCX] = auto_ev; se(ctx);
+  ctx.gpr[RCX] = auto_ev; ctx.gpr[RDX] = 1000; ws(ctx); assert(ctx.gpr[RAX] == 0);
+  ctx.gpr[RCX] = auto_ev; ctx.gpr[RDX] = 1; ws(ctx); assert(ctx.gpr[RAX] == 0x102);
   auto srw = find_shim("kernel32.dll", "AcquireSRWLockExclusive"); assert(srw);
   ctx.gpr[RCX] = 0x5000; srw(ctx);
   auto srwr = find_shim("kernel32.dll", "ReleaseSRWLockExclusive"); assert(srwr);
