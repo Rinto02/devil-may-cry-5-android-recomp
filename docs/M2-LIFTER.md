@@ -21,3 +21,17 @@ CRT memcpy/memmove/memset/strlen/strcmp, real sync shims
 (event/semaphore/SRW/critical-section via host mutex+CV),
 GetSystemTimeAsFileTime, heap alloc. Host test covers all.
 Boot/FPS: not proven, no claim.
+
+## Real executable gate (2026-12-24)
+
+The pinned executable has now had an independent GNU objdump linear-sweep
+scan. Results and limitations are recorded in
+[`M2-REAL-EXE-ANALYSIS.md`](M2-REAL-EXE-ANALYSIS.md). This scan is diagnostic,
+not a replacement for the Capstone census or function-scoped analysis.
+
+**M2 remains HOLD.** pcrecomp is the selected candidate, but its x64 lifter
+explicitly leaves x87/MMX as TODO and the inspected SSE mnemonic whitelist
+does not include VEX forms. The executable scan found x87 and VEX mnemonics;
+their exact function-scoped occurrence must be measured before lifting. The
+indirect-call and GS/TEB surfaces also need runtime validation. No whole-image
+lift, generated game build, Android boot, or gameplay is claimed.
