@@ -26,7 +26,7 @@ if [ -d "$PC" ]; then
 $(find "$PC" -name '*.h' -exec dirname {} \; 2>/dev/null | sort -u | head -20)
 EOF
 fi
-FLAGS_SIG="v2 cc=$CC opt=-O0 -fPIC -g0 extra="
+FLAGS_SIG="v3 cc=$CC opt=-O0 -fPIC -g0 extra="
 # Closure can need many rounds (owner run: 1827 -> 652 -> 406 after
 # 3 rounds, still missing). Iterate until missing=0, stagnation
 # (lifter not emitting requested symbols), or MAX_ROUNDS.
@@ -68,9 +68,17 @@ s['error_kinds'] = dict(kinds.most_common())
 s['log_tails'] = tails
 s['stop_reason'] = reason
 json.dump(s, open(os.path.join(out, 'supp-summary.json'), 'w'), indent=2)
-print(json.dumps(s, indent=2))
+print('='*60)
+print('VERDICT supplement stop=%s missing=%d defined=%d rounds=%d/%d mid_function=%d' % (
+    s['stop_reason'], s['missing'], s['defined'],
+    s['rounds_run'], s['max_rounds'], len(s.get('mid_function') or [])))
+for m in (s.get('mid_function') or [])[:20]:
+    print('  mid %s inside %s' % (m['target'], m['inside']))
+if s['missing']:
+    print('  missing_sample: ' + ' '.join(s.get('missing_sample') or []))
+print('='*60)
 PY
-  echo "DONE send ONLY: $OUT/supp-summary.json"
+  echo "DONE (terminal output above is enough; summary file: $OUT/supp-summary.json)"
 }
 LIFT=$(find "$PC" -name 'lift64_cpu.py' | head -1)
 [ -n "$LIFT" ] || { echo "FAIL: lift64_cpu.py not found under $PC"; exit 1; }
@@ -122,6 +130,22 @@ if o is not None:
     for i in range(exc_sz // 12):
         b, e, _u = struct.unpack_from('<III', data, o + 12 * i)
         if b and e > b: sizes[base + b] = e - b
+# Mid-function targets (jump-table labels inside a defined .pdata
+# function, e.g. 0x142783b06 cluster) never lift as functions;
+# classify + exclude so closure terminates honestly instead of
+# 16 rounds. Dispatch to one at runtime still aborts with its VA.
+import bisect as _bis
+_starts = sorted(sizes)
+def _containing(t):
+    i = _bis.bisect_right(_starts, t) - 1
+    if i >= 0:
+        b = _starts[i]
+        if b < t < b + sizes[b] and b in defined:
+            return b
+    return None
+mid = [(t, _containing(t)) for t in missing]
+mid_function = [(t, c) for t, c in mid if c]
+missing = [t for t, c in mid if not c]
 known = sorted(defined | set(sizes))
 import bisect
 lines = []
@@ -141,10 +165,12 @@ open(os.path.join(out, 'funcs-supp.txt'), 'w').write(
 json.dump({'round_targets': len(targets), 'defined': len(defined),
            'missing': len(missing),
            'missing_sample': [hex(t) for t in missing[:20]],
-           'exact_144494c50_defined': 0x144494c50 in defined},
+           'exact_144494c50_defined': 0x144494c50 in defined,
+           'mid_function': [{'target': hex(t), 'inside': hex(c)}
+                            for t, c in mid_function]},
           open(os.path.join(out, 'supp-scan.json'), 'w'), indent=2)
-print('supp scan: targets=%d defined=%d missing=%d exact_144494c50=%s' %
-      (len(targets), len(defined), len(missing),
+print('supp scan: targets=%d defined=%d missing=%d mid_function=%d exact_144494c50=%s' %
+      (len(targets), len(defined), len(missing), len(mid_function),
        'defined' if 0x144494c50 in defined else 'MISSING'))
 PY
 }
@@ -249,10 +275,19 @@ s = json.load(open(os.path.join(out, 'supp-scan.json')))
 s['supp_objects'] = len(glob.glob(os.path.join(out, 'obj', 'supp-*.o')))
 s['rounds_run'] = int(sys.argv[2]); s['max_rounds'] = int(sys.argv[3])
 s['no_progress'] = bool(int(sys.argv[4]))
-s['stop_reason'] = ('complete' if s['missing'] == 0 else
+s['stop_reason'] = ('complete' if s['missing'] == 0 and not s.get('mid_function') else
+                    'complete_with_mid' if s['missing'] == 0 else
                     'no_progress' if s['no_progress'] else 'missing_remain')
 json.dump(s, open(os.path.join(out, 'supp-summary.json'), 'w'), indent=2)
-print(json.dumps(s, indent=2))
+print('='*60)
+print('VERDICT supplement stop=%s missing=%d defined=%d rounds=%d/%d mid_function=%d' % (
+    s['stop_reason'], s['missing'], s['defined'],
+    s['rounds_run'], s['max_rounds'], len(s.get('mid_function') or [])))
+for m in (s.get('mid_function') or [])[:20]:
+    print('  mid %s inside %s' % (m['target'], m['inside']))
+if s['missing']:
+    print('  missing_sample: ' + ' '.join(s.get('missing_sample') or []))
+print('='*60)
 PY
-echo "DONE send ONLY: $OUT/supp-summary.json"
+echo "DONE (terminal output above is enough; summary file: $OUT/supp-summary.json)"
 echo "Next: ENTRY_CALL=1 EXE=$EXE bash tools/link_entry.sh"

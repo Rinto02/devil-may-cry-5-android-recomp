@@ -78,14 +78,16 @@ cat > "$LOG/harness.c" <<'EOF'
 static void on_fault(int sig, siginfo_t *si, void *uc) {
     (void)uc;
     fprintf(stderr, "checkpoint FATAL signal=%d fault_addr=%p "
-            "(guest image/imports not mapped yet)\n", sig, si->si_addr);
+            "(SIGABRT=TODO/unresolved abort, see line above)\n",
+            sig, si ? si->si_addr : (void*)0);
     fflush(stderr);
-    _exit(4);
+    _exit(sig == 6 ? 134 : 4);
 }
 int main(int argc, char **argv) {
     struct sigaction sa; memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL); sigaction(SIGILL, &sa, NULL);
     void *h = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);
     printf("checkpoint dlopen=%s err=%s\n", h ? "ok" : "fail",
            h ? "-" : dlerror());
@@ -194,12 +196,27 @@ s = {
  'link_extra_libs': used_extra,
  'link_log_tail': read(os.path.join(log,'link.log')).splitlines()[-15:],
  'harness_rc': harness_rc,
- 'entry_log': read(os.path.join(log,'entry.log')).splitlines()[:200],
+ 'entry_log': read(os.path.join(log,'entry.log')).splitlines()[-400:],
+ 'entry_log_lines': len(read(os.path.join(log,'entry.log')).splitlines()),
+ 'entry_log_tail': read(os.path.join(log,'entry.log')).splitlines()[-30:],
+ 'abort_reason': next((l for l in reversed(read(os.path.join(log,'entry.log')).splitlines()) if 'FATAL' in l), ''),
  'todo_kinds': dict(todo),
  'todo_macro_def': macro_def,
  'stop_reason': 'link_ok' if link_rc == 0 else 'link_fail',
 }
 json.dump(s, open(os.path.join(out,'link-summary.json'),'w'), indent=2)
-print(json.dumps(s, indent=2))
+# Terminal-first verdict: owner reads terminal, not log files.
+print('='*60)
+print('VERDICT link_rc=%s harness_rc=%s defined=%d imports_bound=%s' % (
+    s['link_rc'], s['harness_rc'], s['defined_symbols'],
+    next((l.split('bound_shims=')[-1] for l in s['entry_log']
+          if 'bound_shims=' in l), '?')))
+print('entry_log_lines=%d' % s['entry_log_lines'])
+if s['abort_reason']:
+    print('ABORT_REASON: ' + s['abort_reason'])
+print('--- entry trace tail (last 40 lines) ---')
+for l in s['entry_log'][-40:]:
+    print(l)
+print('='*60)
 PY
-echo "DONE send ONLY: $OUT/link-summary.json"
+echo "DONE (terminal output above is enough; summary file: $OUT/link-summary.json)"

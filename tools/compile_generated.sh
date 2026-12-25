@@ -25,7 +25,7 @@ WORKERS="${WORKERS:-8}"; OPT="${OPT:--O0}"; MAX_CHUNKS="${MAX_CHUNKS:-100000}"
 CHUNK_TIMEOUT="${CHUNK_TIMEOUT:-900}"
 # Flags signature stamped per object; bump vN when compile semantics
 # change so old objects invalidate instead of being silently reused.
-FLAGS_SIG="v2 cc=$CC opt=$OPT -fPIC -g0 extra=${EXTRA_CFLAGS:-}"
+FLAGS_SIG="v3 cc=$CC opt=$OPT -fPIC -g0 extra=${EXTRA_CFLAGS:-}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # Include dirs: runtime headers + any pcrecomp headers (owner-local).
 INCLUDES="-I$ROOT/runtime/include -I$GEN -I$OUT"
@@ -103,6 +103,30 @@ for hdr in glob.glob(os.path.join(root, '**', 'cpu64.h'), recursive=True):
         f.write(new)
     print('cpu64.h guest-TEB patch: applied (%s, backup %s)' % (hdr, bak))
 PY
+fi
+
+# Patch RECOMP_TODO macro: silent abort() hid the entry blocker
+# (dispatch #18 then rc=134, no reason). Log va+text first.
+if [ -d "$OUT/pcrecomp" ]; then
+python3 - "$OUT/pcrecomp" <<'PY2' || exit 1
+import glob, os, re, shutil, sys
+root = sys.argv[1]
+MARKER = 'RECOMP_TODO_LOG_PATCH'
+NEW = ('#define RECOMP_TODO(va, text) do { /* RECOMP_TODO_LOG_PATCH */ '
+       'fprintf(stderr, "checkpoint FATAL RECOMP_TODO va=0x%llx text=%s\\n", '
+       '(unsigned long long)(va), (text)); fflush(stderr); abort(); } while (0)')
+for hdr in glob.glob(os.path.join(root, '**', '*.h'), recursive=True):
+    text = open(hdr, errors='ignore').read()
+    if MARKER in text or '#define RECOMP_TODO' not in text:
+        continue
+    new, n = re.subn(r'#define RECOMP_TODO\([^)]*\)[^\n]*', NEW, text, count=1)
+    if n != 1:
+        print('FAIL: RECOMP_TODO macro not matched in %s' % hdr); sys.exit(1)
+    bak = hdr + '.orig'
+    if not os.path.exists(bak): shutil.copy2(hdr, bak)
+    open(hdr, 'w').write(new)
+    print('RECOMP_TODO log patch: applied (%s)' % hdr)
+PY2
 fi
 ls "$GEN"/chunk-*.c >/dev/null 2>&1 || { echo "FAIL: no chunk-*.c in $GEN"; exit 1; }
 TOTAL=$(ls "$GEN"/chunk-*.c | wc -l)

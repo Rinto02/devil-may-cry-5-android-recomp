@@ -17,7 +17,7 @@ int use_it(void) { return helper_ext(); }
 EOF2
 printf '#define RECOMP_TODO(x) ((void)0)\n' > "$TMP/pcrecomp/cpu64.h"
 cc -c -O0 -fPIC "$TMP/generated/chunk-0000.c" -o "$TMP/obj/chunk-0000.o"
-printf 'v2 cc=cc opt=-O0 -fPIC -g0 extra=\n' > "$TMP/obj/chunk-0000.o.flags"
+printf 'v3 cc=cc opt=-O0 -fPIC -g0 extra=\n' > "$TMP/obj/chunk-0000.o.flags"
 # Synthetic PE32+ with one import (KERNEL32!GetCurrentProcessId).
 python3 - "$TMP/fake.exe" <<'PY'
 import struct, sys
@@ -67,5 +67,9 @@ assert 'probe L_000144494c50 handle=ok' in log, log
 assert 'L_000144494c50=resolved via=self_handle' in log, log
 assert s['exact_144494c50_defined'] is True, s
 assert s['entry_candidates'], s
+assert 'entry_log_tail' in s and 'abort_reason' in s, s
 print('link_entry mock OK', s['entry_candidates'])
 PY
+
+grep -q 'VERDICT link_rc=0' "$TMP/out.txt"
+grep -q 'entry trace tail' "$TMP/out.txt"
