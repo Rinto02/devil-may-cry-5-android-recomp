@@ -395,6 +395,16 @@ void s_set_window_pos(GuestCtx& c) {
 }
 }  // namespace
 
+bool post_virtual_message(uint64_t hwnd, uint32_t message,
+                          uint64_t wparam, uint64_t lparam) {
+  if (hwnd) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_windows.count(hwnd)) return false;
+  }
+  enqueue(VirtualMessage{hwnd, message, wparam, lparam});
+  return true;
+}
+
 void reset_virtual_windows_for_test() {
   std::lock_guard<std::mutex> lock(g_mutex);
   g_classes.clear();
