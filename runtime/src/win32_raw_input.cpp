@@ -124,6 +124,7 @@ void s_get_device_list(GuestCtx& c) {
   const uint64_t list=c.gpr[RCX], count_ptr=c.gpr[RDX];
   uint32_t cb=static_cast<uint32_t>(c.gpr[8]), count=0;
   if(cb!=kDeviceListEntrySize || !read_at(c,count_ptr,count)){c.gpr[RAX]=0xffffffffull;return;}
+  std::lock_guard<std::mutex> lock(g_raw_mutex);
   const uint32_t required=(g_mouse_present?1u:0u)+(g_keyboard_present?1u:0u);
   if(!list){write_at(c,count_ptr,required);c.gpr[RAX]=required;return;}
   if(count<required){write_at(c,count_ptr,required);c.gpr[RAX]=0xffffffffull;return;}
@@ -152,6 +153,7 @@ void s_get_device_info(GuestCtx& c) {
   const uint64_t device=c.gpr[RCX]; const uint32_t command=static_cast<uint32_t>(c.gpr[RDX]);
   const uint64_t data=c.gpr[8], size_ptr=c.gpr[9]; uint32_t size=0;
   if(!read_at(c,size_ptr,size)){c.gpr[RAX]=0xffffffffull;return;}
+  std::lock_guard<std::mutex> lock(g_raw_mutex);
   if((device!=kMouse && device!=kKeyboard) ||
      !device_present(device==kMouse?RIM_TYPEMOUSE:RIM_TYPEKEYBOARD)){
     c.gpr[RAX]=0xffffffffull;return;
