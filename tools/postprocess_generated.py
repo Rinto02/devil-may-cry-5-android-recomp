@@ -4,9 +4,13 @@ are exactly translatable, in place, idempotently.
 
 Why: entry reached WinMain then aborted on
   RECOMP_TODO va=0x144491d68 text=bnd jae 0x144491d82
-MPX `bnd` prefix on a jcc is a no-op for control flow on CPUs without
-MPX enabled (and the bound check only faults when MPX is on, which no
-Windows process enables by default here): bnd jcc == plain jcc.
+MPX `bnd` prefix is a no-op for control flow on CPUs without MPX
+enabled (and the bound check only faults when MPX is on, which no
+Windows process enables by default here): bnd jcc/jmp/call/ret ==
+plain jcc/jmp/call/ret, emitted in the lifter's own shapes
+(ret: c->rsp += 8+n; return;  call: push64 return, dispatch, rip=next;
+jmp: goto in-TU label else dispatch+return). Entry then aborted at
+RECOMP_TODO va=0x144491d8f text=bnd ret.
 Also implemented exactly:
   - 64-bit div/idiv with a true 128-bit numerator (rdx:rax), via
     __int128, with #DE cases (divisor 0, quotient overflow) still
@@ -84,6 +88,78 @@ def fix_jcc(text, counts):
                 % (mnem, mnem, cond, target))
     return JCC_RE.sub(repl, text)
 
+# RECOMP_TODO(0x144491D8F, "bnd ret"); / "bnd ret 0x10"
+BND_RET_RE = re.compile(
+    r'RECOMP_TODO\(\s*(0x[0-9a-fA-F]+)\s*,\s*"bnd\s+ret(?:n)?'
+    r'(?:\s+(0x[0-9a-fA-F]+|\d+))?"\s*\);')
+# "bnd jmp/call 0xTARGET" | "bnd jmp/call rax" |
+# "bnd jmp/call qword ptr [rip + 0x1234]" (also [rip - 0x..])
+BND_XFER_RE = re.compile(
+    r'RECOMP_TODO\(\s*(0x[0-9a-fA-F]+)\s*,\s*"bnd\s+(jmp|call)\s+'
+    r'(0x[0-9a-fA-F]+|[a-z][a-z0-9]*|'
+    r'qword ptr \[rip\s*([+-])\s*(0x[0-9a-fA-F]+)\])"\s*\);')
+REGS = {'rax','rbx','rcx','rdx','rsi','rdi','rbp','rsp',
+        'r8','r9','r10','r11','r12','r13','r14','r15'}
+
+
+def _next_va(text, m, va):
+    """Return address = next instruction VA from the lifter's per-line
+    /* VA: mnemonic */ comment following this TODO; fallback va+6
+    (F2 E8/E9 rel32, the only direct bnd call/jmp encoding MSVC emits
+    for far targets)."""
+    mm = re.search(r'/\*\s*([0-9a-fA-F]{12}):', text[m.end():m.end()+4000])
+    if mm:
+        nxt = int(mm.group(1), 16)
+        if va < nxt <= va + 16:
+            return nxt
+    return va + 6
+
+
+def fix_bnd(text, counts):
+    def ret_repl(m):
+        counts['bnd_ret'] += 1
+        n = int(m.group(2), 0) if m.group(2) else 0
+        return ('/* postprocess: bnd ret == plain ret */ '
+                'c->rsp += %d; return;' % (8 + n))
+    text = BND_RET_RE.sub(ret_repl, text)
+
+    def xfer_repl(m):
+        va = int(m.group(1), 16)
+        mnem, operand = m.group(2), m.group(3)
+        nxt = _next_va(text, m, va)
+        if operand.startswith('0x'):
+            target = int(operand, 16)
+            if mnem == 'jmp':
+                counts['bnd_jmp'] += 1
+                label = 'L_%012X' % target
+                if re.search(r'\b%s\s*:' % label, text, re.I):
+                    return ('/* postprocess: bnd jmp == plain jmp */ '
+                            'goto %s;' % label)
+                return ('/* postprocess: bnd jmp == plain jmp */ '
+                        'dispatch(c, 0x%Xull); return;' % target)
+            counts['bnd_call'] += 1
+            return ('/* postprocess: bnd call == plain call */ '
+                    'push64(c, 0x%Xull); dispatch(c, 0x%Xull); '
+                    'c->rip = 0x%Xull;' % (nxt, target, nxt))
+        if operand in REGS:
+            expr = 'c->' + operand
+        elif m.group(4):  # rip-relative memory
+            disp = int(m.group(5), 16)
+            if m.group(4) == '-':
+                disp = -disp
+            expr = 'rd64(GVA(0x%Xull))' % (nxt + disp)
+        else:
+            return m.group(0)  # unknown operand shape: honest TODO
+        if mnem == 'jmp':
+            counts['bnd_jmp'] += 1
+            return ('/* postprocess: bnd jmp == plain jmp */ '
+                    'dispatch_jmp(c, %s); return;' % expr)
+        counts['bnd_call'] += 1
+        return ('/* postprocess: bnd call == plain call */ '
+                '{ uint64_t _ct = %s; push64(c, 0x%Xull); '
+                'dispatch(c, _ct); } c->rip = 0x%Xull;' % (expr, nxt, nxt))
+    return BND_XFER_RE.sub(xfer_repl, text)
+
 
 def fix_idiv(text, counts):
     def repl(m):
@@ -131,11 +207,12 @@ def fix_pmulld(text, counts):
 def main():
     gen, obj = sys.argv[1], sys.argv[2]
     pattern = sys.argv[3] if len(sys.argv) > 3 else '*.c'
-    counts = {'bnd_jcc': 0, 'div128': 0, 'idiv128': 0, 'pmulld': 0}
+    counts = {'bnd_jcc': 0, 'bnd_ret': 0, 'bnd_jmp': 0,
+              'bnd_call': 0, 'div128': 0, 'idiv128': 0, 'pmulld': 0}
     changed = []
     for cf in sorted(glob.glob(os.path.join(gen, pattern))):
         text = open(cf, errors='ignore').read()
-        new = fix_pmulld(fix_div(fix_idiv(fix_jcc(text, counts), counts),
+        new = fix_pmulld(fix_div(fix_idiv(fix_bnd(fix_jcc(text, counts), counts), counts),
                                  counts), counts)
         if new == text:
             continue
@@ -149,9 +226,10 @@ def main():
             os.remove(stamp)
         except OSError:
             pass
-    print('postprocess: bnd_jcc=%d div128=%d idiv128=%d pmulld=%d '
-          'changed_files=%d%s' % (
-              counts['bnd_jcc'], counts['div128'], counts['idiv128'],
+    print('postprocess: bnd_jcc=%d bnd_ret=%d bnd_jmp=%d bnd_call=%d '
+          'div128=%d idiv128=%d pmulld=%d changed_files=%d%s' % (
+              counts['bnd_jcc'], counts['bnd_ret'], counts['bnd_jmp'],
+              counts['bnd_call'], counts['div128'], counts['idiv128'],
               counts['pmulld'], len(changed),
               (' (' + ' '.join(changed[:20]) + ')') if changed else ''))
     return 0

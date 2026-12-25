@@ -242,3 +242,19 @@ Only the new alias supp chunk compiles. Mock: PE .pdata
 containing function + dispatch to its mid target asserts alias
 symbol defined and stop=complete. Device rerun pending; D4 not
 complete, title/boot not claimed.
+
+## 2026-12-25 bnd ret/call/jmp postprocess
+Owner phone: mid alias resolved (supplement complete missing=0
+mid_function=0, defined=181608), dispatch #19 0x144491d82 resolved,
+then `FATAL RECOMP_TODO va=0x144491d8f text=bnd ret`.
+postprocess_generated.py now rewrites every bnd control-transfer
+variant in the lifter's own plain shapes: bnd ret[/imm] ->
+c->rsp += 8+n; return; bnd jmp direct -> goto in-TU label else
+dispatch+return, register/rip-relative -> dispatch_jmp+return;
+bnd call direct/register/rip-relative -> push64(next) + dispatch +
+c->rip=next, next VA read from the lifter's following per-line
+comment (fallback va+6 rel32). Unknown operand shapes stay honest
+TODO. Only changed files lose their stamp (affected chunks only).
+Synthetic test extended: ret/ret-imm rsp, jmp goto/dispatch/reg,
+call direct/mem return-address+rip+rsp semantics, idempotence.
+Device rerun pending; D4 not complete, title/boot not claimed.
