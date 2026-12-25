@@ -6,11 +6,17 @@ cat > "$TMP/generated/chunk-0000.c" <<'EOF2'
 #define RECOMP_TODO(x) ((void)0)
 __attribute__((weak)) int helper_ext(void);
 void dispatch(void *cpu, unsigned long long target);
+unsigned long long recomp_data_import(const char *dll, const char *name);
 void L_000144494c50(void *cpu) { (void)cpu; }
 void sub_144492134(void *cpu) {
   RECOMP_TODO(div);
   dispatch(cpu, 0x144494c50ULL); /* supplement symbol via self handle */
   dispatch(cpu, 0x7f1000000000ULL); /* synthetic import slot 0 */
+  /* streambuf vtable underflow slot: synthetic VA must name underflow,
+   * not whichever IAT binding overwrote its index (device dispatch #22) */
+  dispatch(cpu, ((unsigned long long *)recomp_data_import(
+      "MSVCP140.dll",
+      "??_7?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@6B@"))[6]);
   dispatch(cpu, 0x7f2000000000ULL); /* exit sentinel */
 }
 int use_it(void) { return helper_ext(); }
@@ -40,12 +46,21 @@ for i, (name, va) in enumerate([(b'.text', 0x1000), (b'.rdata', 0x2000)]):
     s = sec + i * 40
     data[s:s+len(name)] = name
     struct.pack_into('<IIII', data, s + 8, 0x1000, va, 0x1000, va)
-# import descriptor at RVA 0x2100: OFT=0x2200 Name=0x2300 FT=0x2000
+# import descriptors at RVA 0x2100: MSVCP140 (1 import, triggers
+# init_tables via recomp_data_import during bind) then KERNEL32
+# (8 imports overwriting the next indices -- the device collision).
 struct.pack_into('<IIIII', data, 0x2100, 0x2200, 0, 0, 0x2300, 0x2000)
+struct.pack_into('<IIIII', data, 0x2114, 0x2280, 0, 0, 0x2380, 0x2080)
 struct.pack_into('<Q', data, 0x2200, 0x2400)     # INT -> hint/name
 struct.pack_into('<Q', data, 0x2000, 0x2400)     # IAT
-data[0x2300:0x230d] = b'KERNEL32.dll\0'
-data[0x2402:0x2417] = b'GetCurrentProcessId\0'
+data[0x2300:0x230d] = b'MSVCP140.dll\0'
+name = b'??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ\0'
+data[0x2402:0x2402+len(name)] = name
+for i in range(8):
+    struct.pack_into('<Q', data, 0x2280 + i*8, 0x2500)
+    struct.pack_into('<Q', data, 0x2080 + i*8, 0x2500)
+data[0x2380:0x238d] = b'KERNEL32.dll\0'
+data[0x2502:0x2517] = b'GetCurrentProcessId\0'
 open(sys.argv[1], 'wb').write(data)
 PY
 ENTRY_CALL=1 EXE="$TMP/fake.exe" LIFT_OUT="$TMP" bash tools/link_entry.sh > "$TMP/out.txt"
@@ -59,8 +74,9 @@ assert s['link_rc'] == 0, s
 assert 'link_extra_libs' in s and 'link_log_tail' in s, s
 assert s['harness_rc'] == '0', s
 log = '\n'.join(s['entry_log'])
-assert 'image_map=ok' in log and 'bound_shims=1' in log, log
-assert 'import #0' in log and 'GetCurrentProcessId' in log, log
+assert 'image_map=ok' in log and 'bound_shims=9' in log, log
+assert 'import #0' in log and 'basic_streambuf@_W' in log, log
+assert 'synthetic_import index=' in log and 'underflow@?$basic_streambuf@_W' in log, log
 assert 'entry_call=returned' in log, log
 assert 'self_handle=registered' in log, log
 assert 'probe L_000144494c50 handle=ok' in log, log

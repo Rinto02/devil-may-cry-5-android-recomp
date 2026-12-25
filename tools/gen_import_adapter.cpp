@@ -7,6 +7,7 @@
 // matches the shims' guest_range/mem+addr convention.
 #include "dmc5rt/guest.h"
 #include "dmc5rt/win32_shim.h"
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -89,12 +90,43 @@ extern "C" void recomp_call_import(void *cpu_ptr, int index) {
 
 // Synthetic dispatch VA for a shim by name (vtable slots): route_special
 // in gen_runtime_support turns IMPORT_BASE+index*16 into recomp_call_import.
+// Vtable-only bindings live in a reserved index range (>=4096, VA
+// IMPORT_BASE+0x10000..) that IAT binding can never overwrite: on device
+// init_tables() ran during bind_thunks (via recomp_data_import at the
+// first MSVCP140 slot, index 121), synth() appended at the then-current
+// size, and the following IAT binds overwrote those entries -- the
+// streambuf underflow slot (index 127) ended up naming the
+// basic_streambuf<char> ctor, and dispatch #22 faulted at 0 with
+// last_import still #11. Case-insensitive DLL match also matters:
+// msvcp_shim asks for "msvcp140.dll", the IAT says "MSVCP140.dll".
+namespace {
+bool dll_ieq(const std::string &a, const char *b) {
+  if (!b) return false;
+  size_t n = std::strlen(b);
+  if (a.size() != n) return false;
+  for (size_t i = 0; i < n; i++)
+    if (std::tolower((unsigned char)a[i]) !=
+        std::tolower((unsigned char)b[i]))
+      return false;
+  return true;
+}
+int g_next_synthetic = 4096;
+}  // namespace
+extern "C" const char *recomp_import_label(int index) {
+  static char buf[320];
+  if (index < 0 || index >= (int)g_bindings.size() ||
+      g_bindings[index].name.empty())
+    return "?";
+  std::snprintf(buf, sizeof buf, "%s!%s", g_bindings[index].dll.c_str(),
+                g_bindings[index].name.c_str());
+  return buf;
+}
 extern "C" uint64_t recomp_synthetic_import(const char *dll, const char *name) {
   if (!g_registered) { dmc5rt::register_win32_shims(); g_registered = true; }
   for (size_t i = 0; i < g_bindings.size(); i++)
-    if (g_bindings[i].dll == dll && g_bindings[i].name == name)
+    if (dll_ieq(g_bindings[i].dll, dll) && g_bindings[i].name == name)
       return 0x7f1000000000ULL + (uint64_t)i * 16;
-  int index = (int)g_bindings.size();
+  int index = g_next_synthetic++;
   if (recomp_bind_import(index, dll, name))
     return 0x7f1000000000ULL + (uint64_t)index * 16;
   return 0;

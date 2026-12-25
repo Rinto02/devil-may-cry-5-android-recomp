@@ -35,6 +35,7 @@ typedef void (*gen_fn)(void *cpu);
 #define IMPORT_END  (IMPORT_BASE + 0x100000ULL)
 #define EXIT_SENTINEL 0x7f2000000000ULL
 extern void recomp_call_import(void *cpu, int index);
+extern const char *recomp_import_label(int index);
 static jmp_buf g_entry_jmp; static int g_entry_armed;
 static unsigned long g_dispatch_count;
 static uint64_t g_last_dispatch; static unsigned long g_last_dispatch_no;
@@ -136,7 +137,19 @@ static gen_fn resolve(uint64_t target, const char *kind) {
 
 static int route_special(void *cpu, uint64_t target) {
     if (target >= IMPORT_BASE && target < IMPORT_END) {
-        recomp_call_import(cpu, (int)((target - IMPORT_BASE) / 16));
+        /* Synthetic VA (IAT slot or vtable slot >=4096): route to the
+         * import adapter, and log it in the checkpoint trace -- an
+         * unlogged synthetic dispatch left dispatch #22 (streambuf
+         * underflow vtable slot) invisible on device. */
+        int index = (int)((target - IMPORT_BASE) / 16);
+        if (g_dispatch_count < 256)
+            fprintf(stderr,
+                    "checkpoint dispatch #%lu target=0x%llx "
+                    "synthetic_import index=%d %s\n",
+                    g_dispatch_count, (unsigned long long)target, index,
+                    recomp_import_label(index));
+        g_dispatch_count++;
+        recomp_call_import(cpu, index);
         return 1;
     }
     if (target == EXIT_SENTINEL && g_entry_armed) {

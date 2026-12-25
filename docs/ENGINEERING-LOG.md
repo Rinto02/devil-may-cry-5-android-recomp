@@ -277,3 +277,23 @@ guest_rip/rax/rcx/rdx/rsp + last_dispatch + last_import. Host test
 82 checks (vbptr/vtable preserve, _Mystrbuf, most-derived install),
 link_entry mock OK. Device rerun pending (link only, no recompile);
 D4 not complete, title/boot not claimed.
+
+## 2026-12-25 synthetic vtable-slot import collision
+Owner phone: MSVCP ctors passed, then SIGSEGV fault_addr=0,
+guest_rip=0x1424a43be, last_dispatch=#22 target=0x7f10000007f0,
+last_import=#11 basic_streambuf<wchar> ctor. Identified: target is
+synthetic index 127, the streambuf vtable underflow slot -- but
+init_tables() ran during bind_thunks (recomp_data_import at first
+MSVCP140 slot, index 121), synth() appended vtable bindings at the
+then-current size, and following IAT binds overwrote them (underflow
+slot ended up naming basic_streambuf<char> ctor; lowercase
+"msvcp140.dll" also never matched IAT "MSVCP140.dll"). Fix:
+vtable-only synthetic bindings allocate in reserved index range
+>=4096 that IAT binding cannot overwrite, DLL match is
+case-insensitive, and route_special logs synthetic dispatches with
+index + dll!name in the checkpoint trace (dispatch/dispatch_jmp
+both). Link-entry mock now reproduces the collision (MSVCP140 import
+then 8 KERNEL32 imports) and asserts the underflow slot routes to
+underflow@basic_streambuf<wchar> at index >=4096. Device rerun
+pending (link only, no recompile); D4 not complete, title/boot not
+claimed.
