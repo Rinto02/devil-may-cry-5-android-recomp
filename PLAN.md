@@ -76,10 +76,16 @@ Phase B — M1/M2 qualification:
   59 exact pairs implemented, 494 referenced-not-implemented
 - ✅ Synthetic lift differential test (`tests/lift_differential_test.cpp`, CI)
 - ✅ pcrecomp candidate recorded (MIT, rev `8988811`, not vendored)
-- ⬜ Pinned-exe Capstone census re-run + SHA match — owner-local exe;
-  exact Termux request in `docs/PHASE-B-TERMUX-REQUEST.md`
-- ⬜ One real .text function lift/compile/differential — needs the
-  assembly ranges in that request; lifter not yet executed
+- ✅ Pinned-exe census re-run + SHA match — owner Termux output
+  identical to `census-real-exe.json` (SHA `1ba17bb0…ac6d5`, 553
+  imports, no diff); `--no-insns`, so instruction census still ⬜
+- ✅ Real .text function lift/compile/differential — synthetic
+  equivalents, `tests/lift_phaseb_differential_test.cpp` 38/38:
+  RVA `0x29bc` wide-string duplicate tail (alloc/copy/free paths),
+  RVA `0x1030` selector/GetProcAddress/indirect-call mock,
+  RVA `0x27fd840` Raw Input cleanup order, RVA `0x2802900`
+  raw-input scan + register core. No game assembly/code in repo.
+  pcrecomp itself still not executed ⬜
 - ⬜ Function-scoped x87/VEX/GS/EH measurement — needs local exe scan
 - ⬜ Caller-path tracing (`path_class` still unknown for all imports)
 - ⬜ Gate B — **HOLD**; Phase C must not start before Gate B evidence

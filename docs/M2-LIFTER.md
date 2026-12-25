@@ -229,3 +229,31 @@ contract, not pcrecomp. pcrecomp `sp00nznet/pcrecomp` MIT rev
 pinned-exe census re-run + SHA match, one real function
 lift/compile/differential, function-scoped x87/VEX/GS/EH counts,
 caller-path tracing. No boot/FPS claim.
+
+## Phase B real-function differential (2026-12-25, owner Termux)
+
+Owner supplied objdump ranges from the pinned exe (SHA match ✅,
+census rerun identical, `--no-insns`). Assembly stays owner-local;
+only synthetic semantic equivalents + RVA/hash records enter the repo.
+`tests/lift_phaseb_differential_test.cpp`: **38/38 PASS** locally, CI-wired.
+
+- RVA `0x29bc` tail (ret `0x2a28`, int3 pad): wide-string duplicate —
+  scan, `LocalAlloc(0x40, 2*(len+1))`, copy count `len+1`, copy
+  HRESULT<0 → `LocalFree` + null, alloc fail → null. 18/18.
+- RVA `0x1030–0x110c` complete: selector 0/1/other, `GetProcAddress`
+  (IAT `0x45151a8`), indirect calls, globals `0x7f39350+`, memset
+  `0x9a0` fallthrough; faithful quirk kept (results zeroed unless
+  first non-null and second null). Mock harness 10/10.
+- RVA `0x27fd840` complete (tail jmp `0x27fd8f4`): Raw Input cleanup —
+  Enter/LeaveCriticalSection around remove, `UnregisterDeviceNotification`
+  (IAT `0x45159a8`) conditional + nulling, vtable+0x10 conditional,
+  subobject destructor order. 4/4.
+- RVA `0x2802900` fragment (end beyond supplied range ⬜):
+  `GetRegisteredRawInputDevices` (IAT `0x45159d0`) scan for
+  usagePage 1 / usage 2, store hwnd/flags, then
+  `RegisterRawInputDevices` (IAT `0x45159c8`) one mouse device
+  flags `0x2100`. Core 6/6; TLS `gs:[0x58]` + lock-xadd tail not lifted ⬜.
+
+**M2 remains HOLD.** Still ⬜: instruction census (x87/VEX/GS/EH
+function-scoped), pcrecomp execution, fn4 whole function, caller-path
+tracing. Gate B not passed; Phase C not started. No boot/FPS claim.
