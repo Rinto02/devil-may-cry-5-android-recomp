@@ -7,12 +7,22 @@
  *   dispatch_jmp  - tail jump to a guest VA: same resolution.
  * Unresolved target (import IAT slot value, vtable entry, ...) is
  * logged with its VA and aborts honestly - never a guessed return.
- * First 64 dispatches are logged as the entry checkpoint trace. */
+ * First 256 dispatches are logged as the entry checkpoint trace.
+ *
+ * Resolution order matters on Android/bionic (Termux): entry was
+ * found via dlsym(handle) yet dispatch #0 to a supplement-lifted
+ * symbol reported UNRESOLVED through dlsym(RTLD_DEFAULT) - bionic's
+ * RTLD_DEFAULT does not reliably search dlopened libraries even
+ * with RTLD_GLOBAL. So the harness registers the dlopen handle via
+ * recomp_set_self_handle() and resolve() tries, in order: self
+ * handle, dladdr-derived own-library handle, RTLD_DEFAULT; each
+ * with lower- and upper-case hex name variants. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <setjmp.h>
 #ifdef __cplusplus
 extern "C" {
@@ -27,24 +37,97 @@ typedef void (*gen_fn)(void *cpu);
 extern void recomp_call_import(void *cpu, int index);
 static jmp_buf g_entry_jmp; static int g_entry_armed;
 static unsigned long g_dispatch_count;
+static void *g_self_handle;
+
+void recomp_set_self_handle(void *handle) { g_self_handle = handle; }
+
+/* Own-library handle via dladdr on this function, cached. Works
+ * even if the harness never registered a handle. */
+static void *own_handle(void) {
+    static void *cached; static int tried;
+    if (!tried) {
+        tried = 1;
+        Dl_info info;
+        if (dladdr((void *)own_handle, &info) && info.dli_fname)
+            cached = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_GLOBAL);
+    }
+    return cached;
+}
+
+static gen_fn try_handle(void *handle, const char *name) {
+    if (!handle) return NULL;
+    dlerror();
+    return (gen_fn)dlsym(handle, name);
+}
+
+static gen_fn lookup(uint64_t target, char *name_out, size_t name_sz,
+                     const char **via_out) {
+    char lower[32], upper[32];
+    snprintf(lower, sizeof lower, "L_%012llx", (unsigned long long)target);
+    snprintf(upper, sizeof upper, "L_%012llX", (unsigned long long)target);
+    void *handles[3] = { g_self_handle, own_handle(), RTLD_DEFAULT };
+    const char *vias[3] = { "self_handle", "own_handle", "RTLD_DEFAULT" };
+    for (int i = 0; i < 3; i++) {
+        gen_fn fn = try_handle(handles[i], lower);
+        if (fn) {
+            snprintf(name_out, name_sz, "%s", lower);
+            *via_out = vias[i];
+            return fn;
+        }
+        if (strcmp(lower, upper) != 0) {
+            fn = try_handle(handles[i], upper);
+            if (fn) {
+                snprintf(name_out, name_sz, "%s", upper);
+                *via_out = vias[i];
+                return fn;
+            }
+        }
+    }
+    snprintf(name_out, name_sz, "%s", lower);
+    *via_out = "none";
+    return NULL;
+}
+
+/* Small open-address cache: dlsym per dispatch is far too slow
+ * once init gets past the checkpoint trace. */
+#define CACHE_BITS 14
+#define CACHE_SIZE (1u << CACHE_BITS)
+static uint64_t g_cache_key[CACHE_SIZE];
+static gen_fn g_cache_fn[CACHE_SIZE];
 
 static gen_fn resolve(uint64_t target, const char *kind) {
-    char name[32];
-    snprintf(name, sizeof name, "L_%012llx", (unsigned long long)target);
-    gen_fn fn = (gen_fn)dlsym(RTLD_DEFAULT, name);
+    unsigned slot = (unsigned)((target >> 4) * 2654435761u) &
+                    (CACHE_SIZE - 1);
+    if (g_cache_fn[slot] && g_cache_key[slot] == target) {
+        g_dispatch_count++;
+        return g_cache_fn[slot];
+    }
+    char name[32]; const char *via = "none";
+    gen_fn fn = lookup(target, name, sizeof name, &via);
     if (g_dispatch_count < 256)
-        fprintf(stderr, "checkpoint %s #%lu target=0x%llx %s=%s\n", kind,
-                g_dispatch_count, (unsigned long long)target, name,
-                fn ? "resolved" : "UNRESOLVED");
+        fprintf(stderr, "checkpoint %s #%lu target=0x%llx %s=%s via=%s\n",
+                kind, g_dispatch_count, (unsigned long long)target, name,
+                fn ? "resolved" : "UNRESOLVED", via);
     g_dispatch_count++;
     if (!fn) {
+        const char *err = dlerror();
+        Dl_info info; const char *fname = "?";
+        if (dladdr((void *)resolve, &info) && info.dli_fname)
+            fname = info.dli_fname;
         fprintf(stderr,
-                "checkpoint FATAL unresolved %s target=0x%llx "
-                "(import/vtable binding not yet wired)\n",
-                kind, (unsigned long long)target);
+                "checkpoint FATAL unresolved %s target=0x%llx name=%s "
+                "self_handle=%s own_handle=%s lib=%s dlerror=%s "
+                "(symbol not defined/exported, or import/vtable "
+                "binding not yet wired)\n",
+                kind, (unsigned long long)target, name,
+                g_self_handle ? "set" : "UNSET",
+                own_handle() ? "set" : "UNSET", fname,
+                err ? err : "-");
         fflush(stderr);
         abort();
     }
+    g_cache_key[slot] = target;
+    g_cache_fn[slot] = fn;
     return fn;
 }
 

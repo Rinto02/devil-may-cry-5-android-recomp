@@ -27,6 +27,10 @@ $(find "$PC" -name '*.h' -exec dirname {} \; 2>/dev/null | sort -u | head -20)
 EOF
 fi
 FLAGS_SIG="v2 cc=$CC opt=-O0 -fPIC -g0 extra="
+# Closure can need many rounds (owner run: 1827 -> 652 -> 406 after
+# 3 rounds, still missing). Iterate until missing=0, stagnation
+# (lifter not emitting requested symbols), or MAX_ROUNDS.
+MAX_ROUNDS="${MAX_ROUNDS:-16}"
 # On failure still write supp-summary.json (error kinds + log tails)
 # so the owner sends one file instead of hunting logs.
 write_fail_summary() {  # $1=stop_reason $2=log-glob
@@ -72,7 +76,7 @@ LIFT=$(find "$PC" -name 'lift64_cpu.py' | head -1)
 [ -n "$LIFT" ] || { echo "FAIL: lift64_cpu.py not found under $PC"; exit 1; }
 [ -s "$OUT/funcs.txt" ] || { echo "FAIL: $OUT/funcs.txt missing (run lift_pipeline first)"; exit 1; }
 
-for round in 1 2 3; do
+run_scan() {
   # Missing = literal dispatch targets in generated C with no L_ symbol.
   python3 - "$OUT" "$EXE" <<'PY'
 import glob, json, os, re, struct, subprocess, sys
@@ -136,24 +140,60 @@ open(os.path.join(out, 'funcs-supp.txt'), 'w').write(
     cat + ('\n'.join(lines) + '\n' if lines else ''))
 json.dump({'round_targets': len(targets), 'defined': len(defined),
            'missing': len(missing),
-           'missing_sample': [hex(t) for t in missing[:20]]},
+           'missing_sample': [hex(t) for t in missing[:20]],
+           'exact_144494c50_defined': 0x144494c50 in defined},
           open(os.path.join(out, 'supp-scan.json'), 'w'), indent=2)
-print('supp scan: targets=%d defined=%d missing=%d' %
-      (len(targets), len(defined), len(missing)))
+print('supp scan: targets=%d defined=%d missing=%d exact_144494c50=%s' %
+      (len(targets), len(defined), len(missing),
+       'defined' if 0x144494c50 in defined else 'MISSING'))
 PY
+}
+PREV_MISSING=-1; PREV_DEFINED=-1; ROUNDS_RUN=0; NO_PROGRESS=0
+for round in $(seq 1 "$MAX_ROUNDS"); do
+  run_scan
   MISSING=$(wc -l < "$OUT/supp-missing.txt")
-  echo "supplement round $round: missing=$MISSING"
+  DEFINED=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['defined'])" "$OUT/supp-scan.json")
+  ROUNDS_RUN=$round
+  echo "supplement round $round/$MAX_ROUNDS: missing=$MISSING defined=$DEFINED"
   [ "$MISSING" -eq 0 ] && break
+  if [ "$MISSING" -eq "$PREV_MISSING" ] && [ "$DEFINED" -eq "$PREV_DEFINED" ]; then
+    NO_PROGRESS=1
+    echo "STOP: no progress (missing/defined unchanged); lifter is not emitting some requested symbols - see missing_sample in summary"
+    break
+  fi
+  PREV_MISSING=$MISSING; PREV_DEFINED=$DEFINED
   rm -f "$OUT"/suppchunk-*
   split -l "$CHUNK" -d -a 4 "$OUT/supp-missing.txt" "$OUT/suppchunk-"
-  # Round>1 chunks get a round prefix: reusing supp-0000 would make
-  # the lift/compile skip checks reuse round-1 code for new targets.
-  SUPP_PREFIX=supp; [ "$round" -gt 1 ] && SUPP_PREFIX="supp-r$round"
+  # Every round gets its own prefix. Reusing supp-0000 across runs
+  # made the lift skip check reuse stale C for a shifted missing
+  # list (owner run: 1827 missing, supp-0000/0001 already existed
+  # with the old 1175, so 652 targets were never lifted that round).
+  SUPP_PREFIX="supp-r$round"
   export OUT EXE LIFT INCLUDES FLAGS_SIG CC SUPP_PREFIX
   if ! ls "$OUT"/suppchunk-* | xargs -P "$WORKERS" -I{} bash -c '
     cf="$1"; base="$SUPP_PREFIX-$(basename "$cf" | sed "s/suppchunk-//")"
     out_c="$OUT/generated/$base.c"
-    [ -s "$out_c" ] && exit 0
+    # Skip lift only if existing C defines EVERY requested symbol;
+    # an existing file for a shifted chunk list is stale, not done.
+    if [ -s "$out_c" ]; then
+      complete=1
+      for a in $(awk "{print \$1}" "$cf"); do
+        name=$(printf "L_%012x" "$a")
+        grep -qi "$name" "$out_c" || { complete=0; break; }
+      done
+      [ "$complete" -eq 1 ] && exit 0
+      hash=$(cksum "$cf" | awk "{printf \"%08x\", \$1}")
+      base="$base-$hash"; out_c="$OUT/generated/$base.c"
+      if [ -s "$out_c" ]; then
+        complete=1
+        for a in $(awk "{print \$1}" "$cf"); do
+          name=$(printf "L_%012x" "$a")
+          grep -qi "$name" "$out_c" || { complete=0; break; }
+        done
+        [ "$complete" -eq 1 ] && exit 0
+      fi
+      echo "stale supp C for $cf; lifting to $base.c"
+    fi
     addrs=$(awk "{print \$1}" "$cf" | tr "\n" " ")
     timeout 600 python3 "$LIFT" "$EXE" "$OUT/funcs-supp.txt" "$out_c" $addrs \
       > "$OUT/logs/$base.log" 2>&1 || { echo "FAIL lift $base"; exit 1; }
@@ -199,12 +239,18 @@ PY
     exit 1
   fi
 done
-python3 - "$OUT" <<'PY'
+# Final rescan: summary must reflect post-lift state, not the
+# pre-lift scan of the last round.
+run_scan
+python3 - "$OUT" "$ROUNDS_RUN" "$MAX_ROUNDS" "$NO_PROGRESS" <<'PY'
 import glob, json, os, sys
 out = sys.argv[1]
 s = json.load(open(os.path.join(out, 'supp-scan.json')))
 s['supp_objects'] = len(glob.glob(os.path.join(out, 'obj', 'supp-*.o')))
-s['stop_reason'] = 'complete' if s['missing'] == 0 else 'missing_remain'
+s['rounds_run'] = int(sys.argv[2]); s['max_rounds'] = int(sys.argv[3])
+s['no_progress'] = bool(int(sys.argv[4]))
+s['stop_reason'] = ('complete' if s['missing'] == 0 else
+                    'no_progress' if s['no_progress'] else 'missing_remain')
 json.dump(s, open(os.path.join(out, 'supp-summary.json'), 'w'), indent=2)
 print(json.dumps(s, indent=2))
 PY

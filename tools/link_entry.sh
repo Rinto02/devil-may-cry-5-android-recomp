@@ -90,6 +90,24 @@ int main(int argc, char **argv) {
     printf("checkpoint dlopen=%s err=%s\n", h ? "ok" : "fail",
            h ? "-" : dlerror());
     if (!h) return 2;
+    /* Register dlopen handle for dispatch resolution: bionic
+     * RTLD_DEFAULT does not reliably find dlopened-lib symbols,
+     * which left entry dispatch #0 UNRESOLVED on device. */
+    void (*set_self)(void *) =
+        (void (*)(void *))dlsym(h, "recomp_set_self_handle");
+    if (set_self) set_self(h);
+    printf("checkpoint self_handle=%s\n", set_self ? "registered" : "unavailable");
+    /* Probe the known first dispatch target both ways so the log
+     * separates 'not defined/exported' from 'RTLD_DEFAULT blind'. */
+    {
+        const char *probe = getenv("PROBE_SYMBOL");
+        if (!probe || !*probe) probe = "L_000144494c50";
+        void *via_handle = dlsym(h, probe);
+        void *via_default = dlsym(RTLD_DEFAULT, probe);
+        printf("checkpoint probe %s handle=%s default=%s\n", probe,
+               via_handle ? "ok" : "null", via_default ? "ok" : "null");
+        fflush(stdout);
+    }
     void *fn = NULL; const char *found = NULL;
     for (int i = 2; i < argc && !fn; i++) {
         fn = dlsym(h, argv[i]);
@@ -171,6 +189,7 @@ s = {
  'undefined_top': dict(undef_top.most_common(30)),
  'entry_rva': '0x'+entry_rva,
  'entry_candidates': entry_cands,
+ 'exact_144494c50_defined': any(s.lower() == 'l_000144494c50' for s in defined),
  'link_rc': link_rc,
  'link_extra_libs': used_extra,
  'link_log_tail': read(os.path.join(log,'link.log')).splitlines()[-15:],

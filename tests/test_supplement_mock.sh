@@ -13,16 +13,28 @@ void L_000144492134(void *cpu) { dispatch(cpu, 0x144494c50ULL); }
 EOF2
 printf '0x144492134 100 sub_144492134\n' > "$TMP/funcs.txt"
 cc -c -O0 -fPIC "$TMP/generated/chunk-0000.c" -o "$TMP/obj/chunk-0000.o"
-# Fake lifter: emits the requested L_ symbols.
+# Fake lifter: emits requested L_ symbols, each dispatching to the
+# next in a chain, so closure needs >3 rounds (owner run still had
+# 406 missing after 3). Chain ends at 0x140005000 (leaf).
 cat > "$TMP/pcrecomp/tools/lift/lift64_cpu.py" <<'PY'
 import sys
 out, addrs = sys.argv[3], sys.argv[4:]
+chain = {0x144494c50: 0x140001000, 0x140001000: 0x140002000,
+         0x140002000: 0x140003000, 0x140003000: 0x140004000,
+         0x140004000: 0x140005000}
 with open(out, 'w') as f:
     f.write('#include "cpu64.h"\n')
+    f.write('void dispatch(void *cpu, unsigned long long t);\n')
     for a in addrs:
-        f.write('void L_%012x(void *cpu) { (void)cpu; '
-                'int ok = SUPP_CPU64_OK; (void)ok; }\n' % int(a, 16))
+        va = int(a, 16)
+        nxt = chain.get(va)
+        body = ('dispatch(cpu, 0x%xULL);' % nxt) if nxt else '(void)cpu;'
+        f.write('void L_%012x(void *cpu) { int ok = SUPP_CPU64_OK; '
+                '(void)ok; %s }\n' % (va, body))
 PY
+# Stale supp C from a shifted missing list must not satisfy the
+# lift skip check (owner run: supp-0000/0001 existed with old set).
+printf 'void stale_marker(void) {}\n' > "$TMP/generated/supp-r1-0000.c"
 # Minimal PE for pdata size lookup (no exception dir).
 python3 - "$TMP/fake.exe" <<'PY'
 import struct, sys
@@ -39,6 +51,9 @@ python3 - "$TMP/supp-summary.json" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
 assert s['missing'] == 0 and s['supp_objects'] >= 1, s
+assert s['rounds_run'] >= 6, s
+assert s['exact_144494c50_defined'] is True, s
+assert s['stop_reason'] == 'complete', s
 print('supplement mock OK', s)
 PY
 # Failure case: broken supp C must exit nonzero, print the compile

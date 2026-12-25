@@ -184,3 +184,27 @@ even on failure; link_entry tries -llog combos first with host
 fallthrough, summary gains link_extra_libs/link_log_tail; empty
 include-dir guard in both compile scripts. Mocks: cpu64.h include,
 broken-header fail summary, link fallthrough. Device rerun pending.
+
+## 2026-12-25 supplement closure rounds + dispatch self-handle
+Owner phone rerun: supplement missing 1827 -> 652 -> 406 after
+3 rounds (defined 180491, supp_objects 4, missing_remain); link
+rc=0, image_map ok base=0x140000000 delta=0 imports=553
+bound_shims=525, dlopen ok, entry called, dispatch #0 target
+0x144494c50 still UNRESOLVED. Root causes: (1) hard 3-round cap
+before closure; (2) stale supp-0000/0001 C from the earlier 1175
+set satisfied the lift skip check for the shifted 1827 list, so
+652 targets were not lifted that round; (3) dispatch resolved via
+dlsym(RTLD_DEFAULT), which bionic does not reliably search for
+dlopened libraries (entry itself was found via the handle).
+Fixes: MAX_ROUNDS=16 with stagnation stop + final rescan +
+exact-symbol defined flag in supp-summary; per-round supp-r<N>
+prefix and lift-skip only when existing C defines every requested
+symbol (else hash-named chunk); dispatch resolves via registered
+dlopen self-handle, then dladdr own-handle, then RTLD_DEFAULT,
+lower/upper hex variants, with cache and unresolved diagnostics
+(self_handle/own_handle/lib/dlerror); harness registers the
+handle and probes L_000144494c50 handle-vs-default; link summary
+gains exact_144494c50_defined. Mocks: 7-round supplement chain
+with stale-C, link mock dispatch to L_000144494c50 resolved
+via=self_handle. Device rerun pending; D4 still not complete,
+title/boot not claimed.

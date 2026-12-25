@@ -128,7 +128,16 @@ Phase B — M1/M2 qualification:
   D4 not complete — init path not yet through.
 - ✅ Supplement lift (`tools/supplement_lift.sh`): scans generated C
   literal dispatch targets, diffs defined `L_<va>`, lifts+compiles
-  missing (pdata sizes), iterates 3 rounds. Mock CI.
+  missing (pdata sizes), iterates until missing=0 / stagnation /
+  MAX_ROUNDS=16 (owner run: 1827->652->406 in 3 rounds, closure
+  needs more), stale-C completeness check, final rescan, exact
+  `L_000144494c50` defined flag. Mock CI (7-round chain).
+- ✅ Dispatch resolution via registered dlopen self-handle
+  (`recomp_set_self_handle`, dladdr own-handle + RTLD_DEFAULT
+  fallbacks, hex-case variants, cache, unresolved diagnostics):
+  owner run had image_map ok bound_shims=525 yet dispatch #0
+  `0x144494c50` UNRESOLVED via RTLD_DEFAULT on bionic; harness now
+  probes that symbol handle-vs-default. Device rerun ⬜
 - ✅ Image mapping + import binding (`tools/gen_image_map.c`,
   `tools/gen_import_adapter.cpp`): PE sections mapped at preferred
   base (delta=0) or relocated, IAT/delay-IAT slots overwritten with

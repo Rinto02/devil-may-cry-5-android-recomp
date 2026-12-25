@@ -6,8 +6,10 @@ cat > "$TMP/generated/chunk-0000.c" <<'EOF2'
 #define RECOMP_TODO(x) ((void)0)
 __attribute__((weak)) int helper_ext(void);
 void dispatch(void *cpu, unsigned long long target);
+void L_000144494c50(void *cpu) { (void)cpu; }
 void sub_144492134(void *cpu) {
   RECOMP_TODO(div);
+  dispatch(cpu, 0x144494c50ULL); /* supplement symbol via self handle */
   dispatch(cpu, 0x7f1000000000ULL); /* synthetic import slot 0 */
   dispatch(cpu, 0x7f2000000000ULL); /* exit sentinel */
 }
@@ -60,6 +62,10 @@ log = '\n'.join(s['entry_log'])
 assert 'image_map=ok' in log and 'bound_shims=1' in log, log
 assert 'import #0' in log and 'GetCurrentProcessId' in log, log
 assert 'entry_call=returned' in log, log
+assert 'self_handle=registered' in log, log
+assert 'probe L_000144494c50 handle=ok' in log, log
+assert 'L_000144494c50=resolved via=self_handle' in log, log
+assert s['exact_144494c50_defined'] is True, s
 assert s['entry_candidates'], s
 print('link_entry mock OK', s['entry_candidates'])
 PY
