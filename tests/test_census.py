@@ -177,7 +177,12 @@ def test_objdump_iat_reference_parser():
     assert result["references"][0]["instruction_rvas"] == ["0x1043"], result
     assert result["references"][0]["function_rvas"] == ["0x1000"], result
     assert result["references"][0]["unique_function_count"] == 1, result
+    assert result["references"][0]["callers"] == [
+        dict(instruction_rva="0x1043", function_begin_rva="0x1000",
+             function_end_rva="0x1060", function_size=0x60)
+    ], result
     assert result["references"][1]["name"] == "XAudio2Create", result
+    assert result["references"][1]["callers"][0]["function_begin_rva"] == "0x1000", result
     assert result["references"][1]["instruction_rvas"] == ["0x1050"], result
     assert result["references"][1]["function_rvas"] == ["0x1000"], result
     print("objdump IAT reference parser test OK")
