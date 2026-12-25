@@ -71,6 +71,7 @@ int main() {
   put_stack_arg(c, 0x28, 0); put_stack_arg(c, 0x30, 0);
   put_stack_arg(c, 0x38, PM_REMOVE);
   c.gpr[RCX] = 0x4000; c.gpr[RDX] = hwnd;
+  c.gpr[8] = 0; c.gpr[9] = 0;
   auto peek = find_shim("user32.dll", "PeekMessageW");
   assert(peek); peek(c); assert(c.gpr[RAX] == 1);
   auto dispatch = find_shim("user32.dll", "DispatchMessageW");
@@ -90,6 +91,7 @@ int main() {
   assert(post_quit); c.gpr[RCX] = 17; post_quit(c);
   c.gpr[RSP] = 0x8000; put_stack_arg(c, 0x28, 0); put_stack_arg(c, 0x30, 0);
   c.gpr[RCX] = 0x4000; c.gpr[RDX] = 0;
+  c.gpr[8] = 0; c.gpr[9] = 0;
   auto get = find_shim("user32.dll", "GetMessageW");
   assert(get); get(c); assert(c.gpr[RAX] == 0);
   uint32_t quit_code = 0;
@@ -107,6 +109,17 @@ int main() {
   assert(guest_read(c, 0x5004, value) && value == 20);
   assert(guest_read(c, 0x5008, value) && value == 650);
   assert(guest_read(c, 0x500c, value) && value == 500);
+
+  auto set_pos = find_shim("user32.dll", "SetWindowPos");
+  assert(set_pos);
+  c.gpr[RCX] = hwnd; c.gpr[RDX] = 0; c.gpr[8] = 30; c.gpr[9] = 40;
+  put_stack_arg(c, 0x28, 800); put_stack_arg(c, 0x30, 600);
+  put_stack_arg(c, 0x38, 0); set_pos(c); assert(c.gpr[RAX] == 1);
+  c.gpr[RCX] = hwnd; c.gpr[RDX] = 0x5000; rect(c);
+  assert(guest_read(c, 0x5000, value) && value == 30);
+  assert(guest_read(c, 0x5004, value) && value == 40);
+  assert(guest_read(c, 0x5008, value) && value == 830);
+  assert(guest_read(c, 0x500c, value) && value == 640);
 
   auto destroy = find_shim("user32.dll", "DestroyWindow");
   assert(destroy); c.gpr[RCX] = hwnd; destroy(c);
