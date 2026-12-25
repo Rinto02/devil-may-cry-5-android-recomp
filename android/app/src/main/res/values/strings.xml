@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Devil May Cry 5</string>
+    <!-- Honest shell status: shown on screen until real game code exists. -->
+    <string name="shell_status">DMC5 recomp shell diagnostic — Vulkan clear/present test, no game code yet</string>
+</resources>

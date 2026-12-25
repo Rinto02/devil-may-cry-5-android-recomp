@@ -1,0 +1,632 @@
+// Phase C/E prep: Android JNI shell + Vulkan clear/present diagnostic.
+//
+// Honest scope: this creates a real Vulkan instance/surface/swapchain on the
+// ANativeWindow and presents an animated clear color (dmc5rt::vulkan_clear),
+// logging present accounting. It is NOT a D3D11 implementation, NOT the game,
+// and proves nothing about DMC5 boot. If Vulkan is unavailable the shell
+// stays alive, logs [vk-clear-v1] FALLBACK with the exact reason, and the
+// status line shows it. Lifecycle/touch/gamepad events are logged and
+// forwarded to the runtime input path where one exists (pad state is real;
+// pointer/key forwarding targets hwnd 0 and honestly reports failure until
+// a virtual window exists).
+#include <android/log.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#include <jni.h>
+#include <vulkan/vulkan.h>
+#include <vulkan/vulkan_android.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "dmc5rt/input.h"
+#include "dmc5rt/log.h"
+#include "dmc5rt/vulkan_clear.h"
+
+namespace {
+using namespace dmc5rt;
+
+constexpr const char* kTag = "dmc5recomp-shell";
+
+void shell_log(const std::string& msg) {
+  __android_log_print(ANDROID_LOG_INFO, kTag, "%s", msg.c_str());
+}
+std::string fmt(const char* pattern, ...) {
+  char buf[512];
+  va_list args;
+  va_start(args, pattern);
+  std::vsnprintf(buf, sizeof(buf), pattern, args);
+  va_end(args);
+  return buf;
+}
+
+// Status shared with the Java overlay (mutex-guarded, updated by render
+// thread; read from the UI thread once a second).
+std::mutex g_status_mutex;
+std::string g_status = "native: waiting for surface";
+void set_status(const std::string& s) {
+  std::lock_guard<std::mutex> lock(g_status_mutex);
+  g_status = s;
+}
+
+std::atomic<bool> g_running{false};
+std::atomic<bool> g_paused{false};
+std::atomic<bool> g_recreate{false};
+std::atomic<uint32_t> g_desired_w{0};
+std::atomic<uint32_t> g_desired_h{0};
+std::thread g_thread;
+ANativeWindow* g_window = nullptr;  // owned by render thread while running
+
+struct Renderer {
+  VkInstance instance = VK_NULL_HANDLE;
+  VkSurfaceKHR surface = VK_NULL_HANDLE;
+  VkPhysicalDevice physical = VK_NULL_HANDLE;
+  VkDevice device = VK_NULL_HANDLE;
+  uint32_t queue_family = 0;
+  VkQueue queue = VK_NULL_HANDLE;
+  VkCommandPool pool = VK_NULL_HANDLE;
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
+  VkSemaphore image_available = VK_NULL_HANDLE;
+  VkSemaphore render_finished = VK_NULL_HANDLE;
+  VkFence fence = VK_NULL_HANDLE;
+  VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+  std::vector<VkImage> images;
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  Extent2D extent{};
+  bool swapchain_created_once = false;
+  PresentAccounting accounting;
+  uint64_t frame = 0;
+  std::string device_name;
+};
+
+bool has_extension(const std::vector<VkExtensionProperties>& exts,
+                   const char* name) {
+  for (const auto& e : exts) {
+    if (std::string(e.extensionName) == name) return true;
+  }
+  return false;
+}
+
+void destroy_swapchain(Renderer& r) {
+  if (r.device != VK_NULL_HANDLE) vkDeviceWaitIdle(r.device);
+  if (r.swapchain != VK_NULL_HANDLE) {
+    vkDestroySwapchainKHR(r.device, r.swapchain, nullptr);
+    r.swapchain = VK_NULL_HANDLE;
+  }
+  r.images.clear();
+  r.extent = {};
+}
+
+void destroy_all(Renderer& r) {
+  destroy_swapchain(r);
+  if (r.device != VK_NULL_HANDLE) {
+    if (r.fence) vkDestroyFence(r.device, r.fence, nullptr);
+    if (r.image_available) vkDestroySemaphore(r.device, r.image_available, nullptr);
+    if (r.render_finished) vkDestroySemaphore(r.device, r.render_finished, nullptr);
+    if (r.pool) vkDestroyCommandPool(r.device, r.pool, nullptr);
+    vkDestroyDevice(r.device, nullptr);
+    r.device = VK_NULL_HANDLE;
+  }
+  if (r.instance != VK_NULL_HANDLE) {
+    if (r.surface) vkDestroySurfaceKHR(r.instance, r.surface, nullptr);
+    vkDestroyInstance(r.instance, nullptr);
+    r.instance = VK_NULL_HANDLE;
+    r.surface = VK_NULL_HANDLE;
+  }
+}
+
+bool create_swapchain(Renderer& r, std::string& error) {
+  VkSurfaceCapabilitiesKHR caps{};
+  VkResult res = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(r.physical, r.surface, &caps);
+  if (res != VK_SUCCESS) {
+    error = fmt("vkGetPhysicalDeviceSurfaceCapabilitiesKHR=%d", (int)res);
+    return false;
+  }
+  Extent2D extent = choose_swapchain_extent(
+      {caps.currentExtent.width, caps.currentExtent.height},
+      {g_desired_w.load(), g_desired_h.load()},
+      {caps.minImageExtent.width, caps.minImageExtent.height},
+      {caps.maxImageExtent.width, caps.maxImageExtent.height});
+  if (!extent_ready(extent)) {
+    error = "surface extent not ready (0 size)";
+    return false;
+  }
+  if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+    error = "swapchain images do not support TRANSFER_DST clear";
+    return false;
+  }
+
+  uint32_t format_count = 0;
+  vkGetPhysicalDeviceSurfaceFormatsKHR(r.physical, r.surface, &format_count, nullptr);
+  std::vector<VkSurfaceFormatKHR> formats(format_count);
+  vkGetPhysicalDeviceSurfaceFormatsKHR(r.physical, r.surface, &format_count,
+                                       formats.data());
+  std::vector<int32_t> format_ids;
+  VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+  for (const auto& f : formats) format_ids.push_back((int32_t)f.format);
+  int32_t chosen = choose_surface_format(format_ids.data(), format_ids.size());
+  if (chosen < 0) {
+    error = "no supported BGRA/RGBA8 surface format";
+    return false;
+  }
+  for (const auto& f : formats) {
+    if ((int32_t)f.format == chosen) color_space = f.colorSpace;
+  }
+
+  uint32_t mode_count = 0;
+  vkGetPhysicalDeviceSurfacePresentModesKHR(r.physical, r.surface, &mode_count, nullptr);
+  std::vector<VkPresentModeKHR> modes(mode_count);
+  vkGetPhysicalDeviceSurfacePresentModesKHR(r.physical, r.surface, &mode_count,
+                                            modes.data());
+  std::vector<int32_t> mode_ids;
+  for (auto m : modes) mode_ids.push_back((int32_t)m);
+  VkPresentModeKHR present_mode =
+      (VkPresentModeKHR)choose_present_mode(mode_ids.data(), mode_ids.size());
+
+  VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+  if (!(caps.supportedCompositeAlpha & alpha)) {
+    alpha = (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha &
+                                          ~(caps.supportedCompositeAlpha - 1));
+  }
+
+  destroy_swapchain(r);
+  VkSwapchainCreateInfoKHR info{};
+  info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+  info.surface = r.surface;
+  info.minImageCount = choose_image_count(caps.minImageCount, caps.maxImageCount);
+  info.imageFormat = (VkFormat)chosen;
+  info.imageColorSpace = color_space;
+  info.imageExtent = {extent.width, extent.height};
+  info.imageArrayLayers = 1;
+  info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  info.preTransform = caps.currentTransform;
+  info.compositeAlpha = alpha;
+  info.presentMode = present_mode;
+  info.clipped = VK_TRUE;
+  info.oldSwapchain = VK_NULL_HANDLE;
+  res = vkCreateSwapchainKHR(r.device, &info, nullptr, &r.swapchain);
+  if (res != VK_SUCCESS) {
+    error = fmt("vkCreateSwapchainKHR=%d", (int)res);
+    return false;
+  }
+  uint32_t image_count = 0;
+  vkGetSwapchainImagesKHR(r.device, r.swapchain, &image_count, nullptr);
+  r.images.resize(image_count);
+  vkGetSwapchainImagesKHR(r.device, r.swapchain, &image_count, r.images.data());
+  r.format = (VkFormat)chosen;
+  r.extent = extent;
+  if (r.swapchain_created_once) r.accounting.record_recreation();
+  r.swapchain_created_once = true;
+  shell_log(fmt("[vk-clear-v1] swapchain extent=%ux%u format=%d presentMode=%d "
+                "images=%u recreations=%llu",
+                extent.width, extent.height, chosen, (int)present_mode,
+                image_count,
+                (unsigned long long)r.accounting.recreations));
+  return true;
+}
+
+bool init_vulkan(Renderer& r, ANativeWindow* window, std::string& error) {
+  uint32_t ext_count = 0;
+  VkResult res = vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, nullptr);
+  if (res != VK_SUCCESS) {
+    error = fmt("vkEnumerateInstanceExtensionProperties=%d (no Vulkan loader/driver?)",
+                (int)res);
+    return false;
+  }
+  std::vector<VkExtensionProperties> exts(ext_count);
+  vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, exts.data());
+  if (!has_extension(exts, VK_KHR_SURFACE_EXTENSION_NAME) ||
+      !has_extension(exts, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME)) {
+    error = "VK_KHR_surface / VK_KHR_android_surface not available";
+    return false;
+  }
+  const char* enabled_exts[] = {VK_KHR_SURFACE_EXTENSION_NAME,
+                                VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
+  VkApplicationInfo app{};
+  app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+  app.pApplicationName = "Devil May Cry 5 (recomp shell diagnostic)";
+  app.applicationVersion = 1;
+  app.pEngineName = "dmc5rt";
+  app.apiVersion = VK_API_VERSION_1_0;
+  VkInstanceCreateInfo instance_info{};
+  instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+  instance_info.pApplicationInfo = &app;
+  instance_info.enabledExtensionCount = 2;
+  instance_info.ppEnabledExtensionNames = enabled_exts;
+  res = vkCreateInstance(&instance_info, nullptr, &r.instance);
+  if (res != VK_SUCCESS) {
+    error = fmt("vkCreateInstance=%d", (int)res);
+    return false;
+  }
+
+  VkAndroidSurfaceCreateInfoKHR surface_info{};
+  surface_info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+  surface_info.window = window;
+  res = vkCreateAndroidSurfaceKHR(r.instance, &surface_info, nullptr, &r.surface);
+  if (res != VK_SUCCESS) {
+    error = fmt("vkCreateAndroidSurfaceKHR=%d", (int)res);
+    return false;
+  }
+
+  uint32_t device_count = 0;
+  vkEnumeratePhysicalDevices(r.instance, &device_count, nullptr);
+  if (device_count == 0) {
+    error = "no Vulkan physical devices";
+    return false;
+  }
+  std::vector<VkPhysicalDevice> devices(device_count);
+  vkEnumeratePhysicalDevices(r.instance, &device_count, devices.data());
+  for (VkPhysicalDevice dev : devices) {
+    uint32_t dev_ext_count = 0;
+    vkEnumerateDeviceExtensionProperties(dev, nullptr, &dev_ext_count, nullptr);
+    std::vector<VkExtensionProperties> dev_exts(dev_ext_count);
+    vkEnumerateDeviceExtensionProperties(dev, nullptr, &dev_ext_count, dev_exts.data());
+    if (!has_extension(dev_exts, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) continue;
+    uint32_t family_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(dev, &family_count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(family_count);
+    vkGetPhysicalDeviceQueueFamilyProperties(dev, &family_count, families.data());
+    for (uint32_t i = 0; i < family_count; ++i) {
+      VkBool32 present = VK_FALSE;
+      vkGetPhysicalDeviceSurfaceSupportKHR(dev, i, r.surface, &present);
+      if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) {
+        r.physical = dev;
+        r.queue_family = i;
+        break;
+      }
+    }
+    if (r.physical != VK_NULL_HANDLE) break;
+  }
+  if (r.physical == VK_NULL_HANDLE) {
+    error = "no physical device with graphics+present queue and VK_KHR_swapchain";
+    return false;
+  }
+  VkPhysicalDeviceProperties props{};
+  vkGetPhysicalDeviceProperties(r.physical, &props);
+  r.device_name = props.deviceName;
+  shell_log(fmt("[vk-clear-v1] device=%s api=%u.%u.%u driver=0x%x vendor=0x%x "
+                "queueFamily=%u",
+                props.deviceName, VK_VERSION_MAJOR(props.apiVersion),
+                VK_VERSION_MINOR(props.apiVersion),
+                VK_VERSION_PATCH(props.apiVersion), props.driverVersion,
+                props.vendorID, r.queue_family));
+
+  float priority = 1.0f;
+  VkDeviceQueueCreateInfo queue_info{};
+  queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+  queue_info.queueFamilyIndex = r.queue_family;
+  queue_info.queueCount = 1;
+  queue_info.pQueuePriorities = &priority;
+  const char* device_exts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+  VkDeviceCreateInfo device_info{};
+  device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+  device_info.queueCreateInfoCount = 1;
+  device_info.pQueueCreateInfos = &queue_info;
+  device_info.enabledExtensionCount = 1;
+  device_info.ppEnabledExtensionNames = device_exts;
+  res = vkCreateDevice(r.physical, &device_info, nullptr, &r.device);
+  if (res != VK_SUCCESS) {
+    error = fmt("vkCreateDevice=%d", (int)res);
+    return false;
+  }
+  vkGetDeviceQueue(r.device, r.queue_family, 0, &r.queue);
+
+  VkCommandPoolCreateInfo pool_info{};
+  pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+  pool_info.queueFamilyIndex = r.queue_family;
+  if (vkCreateCommandPool(r.device, &pool_info, nullptr, &r.pool) != VK_SUCCESS) {
+    error = "vkCreateCommandPool failed";
+    return false;
+  }
+  VkCommandBufferAllocateInfo cmd_info{};
+  cmd_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  cmd_info.commandPool = r.pool;
+  cmd_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cmd_info.commandBufferCount = 1;
+  if (vkAllocateCommandBuffers(r.device, &cmd_info, &r.cmd) != VK_SUCCESS) {
+    error = "vkAllocateCommandBuffers failed";
+    return false;
+  }
+  VkSemaphoreCreateInfo sem_info{};
+  sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+  VkFenceCreateInfo fence_info{};
+  fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+  if (vkCreateSemaphore(r.device, &sem_info, nullptr, &r.image_available) != VK_SUCCESS ||
+      vkCreateSemaphore(r.device, &sem_info, nullptr, &r.render_finished) != VK_SUCCESS ||
+      vkCreateFence(r.device, &fence_info, nullptr, &r.fence) != VK_SUCCESS) {
+    error = "semaphore/fence creation failed";
+    return false;
+  }
+  return true;
+}
+
+PresentResult draw_frame(Renderer& r) {
+  vkWaitForFences(r.device, 1, &r.fence, VK_TRUE, UINT64_MAX);
+  uint32_t image_index = 0;
+  VkResult res = vkAcquireNextImageKHR(r.device, r.swapchain, 1000000000ull,
+                                       r.image_available, VK_NULL_HANDLE,
+                                       &image_index);
+  if (res == VK_ERROR_OUT_OF_DATE_KHR) return PresentResult::OutOfDate;
+  if (res == VK_ERROR_SURFACE_LOST_KHR) return PresentResult::SurfaceLost;
+  if (res == VK_TIMEOUT || res == VK_NOT_READY) return PresentResult::NotReady;
+  if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) return PresentResult::Error;
+  const bool acquire_suboptimal = (res == VK_SUBOPTIMAL_KHR);
+
+  vkResetFences(r.device, 1, &r.fence);
+  vkResetCommandBuffer(r.cmd, 0);
+  VkCommandBufferBeginInfo begin{};
+  begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  vkBeginCommandBuffer(r.cmd, &begin);
+
+  VkImage image = r.images[image_index];
+  VkImageMemoryBarrier barrier{};
+  barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.image = image;
+  barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  barrier.srcAccessMask = 0;
+  barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(r.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                       nullptr, 1, &barrier);
+
+  ClearColor color = clear_color_for_frame(r.frame);
+  VkClearColorValue clear{};
+  clear.float32[0] = color.r;
+  clear.float32[1] = color.g;
+  clear.float32[2] = color.b;
+  clear.float32[3] = color.a;
+  VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  vkCmdClearColorImage(r.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       &clear, 1, &range);
+
+  barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  barrier.dstAccessMask = 0;
+  vkCmdPipelineBarrier(r.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
+                       nullptr, 1, &barrier);
+  vkEndCommandBuffer(r.cmd);
+
+  VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+  VkSubmitInfo submit{};
+  submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submit.waitSemaphoreCount = 1;
+  submit.pWaitSemaphores = &r.image_available;
+  submit.pWaitDstStageMask = &wait_stage;
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &r.cmd;
+  submit.signalSemaphoreCount = 1;
+  submit.pSignalSemaphores = &r.render_finished;
+  res = vkQueueSubmit(r.queue, 1, &submit, r.fence);
+  if (res != VK_SUCCESS) return PresentResult::Error;
+
+  VkPresentInfoKHR present{};
+  present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+  present.waitSemaphoreCount = 1;
+  present.pWaitSemaphores = &r.render_finished;
+  present.swapchainCount = 1;
+  present.pSwapchains = &r.swapchain;
+  present.pImageIndices = &image_index;
+  res = vkQueuePresentKHR(r.queue, &present);
+  if (res == VK_ERROR_OUT_OF_DATE_KHR) return PresentResult::OutOfDate;
+  if (res == VK_ERROR_SURFACE_LOST_KHR) return PresentResult::SurfaceLost;
+  if (res == VK_SUBOPTIMAL_KHR || acquire_suboptimal) return PresentResult::Suboptimal;
+  if (res != VK_SUCCESS) return PresentResult::Error;
+  return PresentResult::Presented;
+}
+
+void render_thread_main(ANativeWindow* window) {
+  Renderer r;
+  std::string error;
+  if (!init_vulkan(r, window, error)) {
+    shell_log("[vk-clear-v1] FALLBACK no Vulkan clear loop: " + error);
+    set_status("Vulkan unavailable: " + error);
+    destroy_all(r);
+    ANativeWindow_release(window);
+    g_running = false;
+    return;
+  }
+  set_status("Vulkan clear loop starting on " + r.device_name);
+  while (g_running.load()) {
+    if (g_paused.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      continue;
+    }
+    if (r.swapchain == VK_NULL_HANDLE || g_recreate.exchange(false)) {
+      if (!create_swapchain(r, error)) {
+        r.accounting.record(PresentResult::NotReady, r.frame,
+                            clear_color_for_frame(r.frame), r.extent);
+        set_status("swapchain not ready: " + error);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        continue;
+      }
+    }
+    PresentResult result = draw_frame(r);
+    r.accounting.record(result, r.frame, clear_color_for_frame(r.frame),
+                        r.extent);
+    ++r.frame;
+    if (present_result_needs_recreate(result)) g_recreate = true;
+    if (result == PresentResult::SurfaceLost) {
+      shell_log("[vk-clear-v1] surface lost; stopping clear loop");
+      break;
+    }
+    if (r.accounting.presented > 0 && r.accounting.presented % 60 == 0 &&
+        present_result_was_presented(result)) {
+      shell_log(fmt("[vk-clear-v1] presents=%llu dropped=%llu skipped=%llu "
+                    "recreations=%llu extent=%ux%u color=0x%08x",
+                    (unsigned long long)r.accounting.presented,
+                    (unsigned long long)r.accounting.dropped,
+                    (unsigned long long)r.accounting.skipped,
+                    (unsigned long long)r.accounting.recreations,
+                    r.extent.width, r.extent.height,
+                    r.accounting.last_color_rgba8));
+      set_status(fmt("Vulkan clear: presents=%llu dropped=%llu recreations=%llu "
+                     "%ux%u on %s",
+                     (unsigned long long)r.accounting.presented,
+                     (unsigned long long)r.accounting.dropped,
+                     (unsigned long long)r.accounting.recreations,
+                     r.extent.width, r.extent.height, r.device_name.c_str()));
+    }
+  }
+  shell_log(fmt("[vk-clear-v1] loop stopped presents=%llu dropped=%llu "
+                "recreations=%llu",
+                (unsigned long long)r.accounting.presented,
+                (unsigned long long)r.accounting.dropped,
+                (unsigned long long)r.accounting.recreations));
+  destroy_all(r);
+  ANativeWindow_release(window);
+}
+
+void stop_render_thread() {
+  g_running = false;
+  if (g_thread.joinable()) g_thread.join();
+  g_window = nullptr;
+}
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT void JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceCreated(JNIEnv* env,
+                                                              jobject,
+                                                              jobject surface) {
+  stop_render_thread();
+  ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+  if (!window) {
+    shell_log("[shell-v1] ANativeWindow_fromSurface returned null; no clear loop");
+    set_status("surface error: ANativeWindow null");
+    return;
+  }
+  g_window = window;  // render thread releases it
+  g_running = true;
+  g_recreate = true;
+  shell_log(fmt("[shell-v1] surface created window=%dx%d, starting Vulkan clear thread",
+                ANativeWindow_getWidth(window), ANativeWindow_getHeight(window)));
+  g_thread = std::thread(render_thread_main, window);
+}
+
+JNIEXPORT void JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceChanged(JNIEnv*, jobject,
+                                                              jint width,
+                                                              jint height) {
+  g_desired_w = width > 0 ? (uint32_t)width : 0;
+  g_desired_h = height > 0 ? (uint32_t)height : 0;
+  g_recreate = true;
+  shell_log(fmt("[shell-v1] surface changed %dx%d (swapchain recreate queued)",
+                (int)width, (int)height));
+}
+
+JNIEXPORT void JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceDestroyed(JNIEnv*, jobject) {
+  shell_log("[shell-v1] surface destroyed; joining Vulkan clear thread");
+  stop_render_thread();
+  set_status("surface destroyed");
+}
+
+JNIEXPORT void JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativePause(JNIEnv*, jobject) {
+  g_paused = true;
+  shell_log("[shell-v1] native pause");
+}
+
+JNIEXPORT void JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeResume(JNIEnv*, jobject) {
+  g_paused = false;
+  g_recreate = true;
+  shell_log("[shell-v1] native resume");
+}
+
+JNIEXPORT void JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeLifecycle(JNIEnv* env, jobject,
+                                                         jstring event) {
+  const char* text = env->GetStringUTFChars(event, nullptr);
+  shell_log(std::string("[shell-v1] lifecycle ") + (text ? text : "?"));
+  if (text) env->ReleaseStringUTFChars(event, text);
+}
+
+JNIEXPORT void JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeOnTouch(JNIEnv*, jobject,
+                                                       jint action, jfloat x,
+                                                       jfloat y, jint pointer_id) {
+  // MotionEvent actions: 0=DOWN 1=UP 2=MOVE 3=CANCEL 5=POINTER_DOWN 6=POINTER_UP
+  static std::atomic<uint64_t> move_count{0};
+  if (action == 2) {
+    if (++move_count % 60 != 0) return;
+  }
+  uint32_t buttons = (action == 0 || action == 5 || action == 2) ? 1u : 0u;
+  bool forwarded = input_post_pointer(0, (int32_t)x, (int32_t)y, buttons);
+  shell_log(fmt("[input-v1] touch action=%d id=%d x=%.0f y=%.0f "
+                "forwarded_to_runtime=%d (hwnd 0 stub until virtual window)",
+                (int)action, (int)pointer_id, (double)x, (double)y,
+                forwarded ? 1 : 0));
+}
+
+JNIEXPORT void JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeOnKey(JNIEnv*, jobject,
+                                                     jint key_code, jboolean down,
+                                                     jint repeat) {
+  // Minimal Android->Win32 VK map for the shell; full map is Phase F work.
+  uint32_t vk = 0;
+  if (key_code >= 29 && key_code <= 54) vk = 0x41 + (uint32_t)(key_code - 29);  // A-Z
+  else if (key_code == 19) vk = 0x26;   // DPAD_UP -> VK_UP
+  else if (key_code == 20) vk = 0x28;   // DPAD_DOWN
+  else if (key_code == 21) vk = 0x25;   // DPAD_LEFT
+  else if (key_code == 22) vk = 0x27;   // DPAD_RIGHT
+  else if (key_code == 66) vk = 0x0D;   // ENTER
+  else if (key_code == 111) vk = 0x1B;  // ESCAPE
+  bool forwarded = false;
+  if (vk != 0) {
+    forwarded = input_post_key(0, vk, down == JNI_TRUE,
+                               (uint16_t)(repeat + 1));
+  }
+  shell_log(fmt("[input-v1] key android=%d vk=0x%x down=%d repeat=%d "
+                "forwarded_to_runtime=%d (hwnd 0 stub until virtual window)",
+                (int)key_code, vk, down == JNI_TRUE ? 1 : 0, (int)repeat,
+                forwarded ? 1 : 0));
+}
+
+JNIEXPORT void JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeOnPadState(JNIEnv*, jobject,
+                                                          jint buttons, jfloat lx,
+                                                          jfloat ly, jfloat rx,
+                                                          jfloat ry) {
+  static std::atomic<int32_t> last_buttons{-1};
+  PadState state;
+  state.buttons = (uint32_t)buttons;
+  state.lx = lx;
+  state.ly = ly;
+  state.rx = rx;
+  state.ry = ry;
+  input_set_pad_state(state);  // real runtime pad path
+  if (last_buttons.exchange(buttons) != buttons) {
+    shell_log(fmt("[input-v1] pad buttons=0x%x lx=%.2f ly=%.2f rx=%.2f ry=%.2f "
+                  "(runtime pad_state updated)",
+                  (unsigned)buttons, (double)lx, (double)ly, (double)rx,
+                  (double)ry));
+  }
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeStatus(JNIEnv* env, jobject) {
+  std::lock_guard<std::mutex> lock(g_status_mutex);
+  return env->NewStringUTF(g_status.c_str());
+}
+
+}  // extern "C"

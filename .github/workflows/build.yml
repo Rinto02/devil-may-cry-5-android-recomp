@@ -49,6 +49,33 @@ jobs:
           g++ -std=c++17 -Iruntime/include tests/lift_phaseb_differential_test.cpp \
             -Lbuild -ldmc5rt -o build/lift_phaseb_differential_test
           ./build/lift_phaseb_differential_test
+          for t in shim_batch vulkan_clear gen_loader audio_save; do
+            g++ -std=c++17 -Wall -Wextra -Iruntime/include tests/${t}_host_test.cpp \
+              -Lbuild -ldmc5rt -o build/${t}_host_test
+            ./build/${t}_host_test
+          done
       # APK packaging + stable signing land at M3/M4. Signing secrets:
       # DMC5_RECOMP_SIGN_KEYSTORE_B64 / DMC5_RECOMP_SIGN_PASS
       # (Actions secrets only, never committed).
+
+  android-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Install SDK/NDK/CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" "build-tools;34.0.0" \
+            "cmake;3.22.1" "ndk;26.3.11579264" >/dev/null
+      - name: Build debug APK (shell only, no game code)
+        working-directory: android
+        run: gradle :app:assembleDebug --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmc5-recomp-shell-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk

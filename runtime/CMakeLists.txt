@@ -12,6 +12,8 @@ add_library(dmc5rt STATIC
   src/input.cpp
   src/audio.cpp
   src/save.cpp
+  src/gen_loader.cpp
+  src/vulkan_clear.cpp
 )
 target_include_directories(dmc5rt PUBLIC include)
 if(ANDROID)

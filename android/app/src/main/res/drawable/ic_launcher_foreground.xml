@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Placeholder vector icon (dark red diamond on black). Replace with the
+     final own icon artwork before any public release. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#0A0A0A"
+        android:pathData="M0,0h108v108h-108z" />
+    <path
+        android:fillColor="#B3122E"
+        android:pathData="M54,18 L82,54 L54,90 L26,54 Z" />
+    <path
+        android:fillColor="#E8E8E8"
+        android:pathData="M54,34 L68,54 L54,74 L40,54 Z" />
+</vector>

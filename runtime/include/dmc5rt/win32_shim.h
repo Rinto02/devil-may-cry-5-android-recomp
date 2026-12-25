@@ -1,3 +1,15 @@
 #pragma once
 #include "dmc5rt/guest.h"
-namespace dmc5rt { void register_win32_shims(); }
+#include <cstdint>
+namespace dmc5rt {
+// Registers every Win32/CRT shim (kernel32 + api-ms-win-crt-* + user32
+// window/raw-input). Args follow Win64: rcx, rdx, r8, r9, then stack args
+// at [rsp+0x28], [rsp+0x30], ...; integer return in rax, double return in
+// xmm0 (low 64 bits of ymm[0]). Guest wchar_t is 16-bit. Unbound imports
+// stay nullptr: the caller logs and stops rather than faking success.
+void register_win32_shims();
+// Thread-local Win32 last-error shared by the shims (GetLastError /
+// SetLastError). Other runtime code may set it on shim-visible failures.
+void set_last_error(uint32_t error);
+uint32_t last_error();
+}  // namespace dmc5rt

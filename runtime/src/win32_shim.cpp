@@ -2,20 +2,72 @@
 #include "dmc5rt/window.h"
 #include "dmc5rt/raw_input.h"
 #include "dmc5rt/log.h"
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <ctime>
+#include <limits>
+#include <string>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 #include <memory>
 // M2 real shims for the census-pinned surface core. Args rcx,rdx,r8,r9
-// (+ stack), return rax. Unbound imports stay nullptr: caller logs+stops.
+// (+ stack at rsp+0x28...), return rax / xmm0 for double. Unbound imports
+// stay nullptr: caller logs+stops. Phase F batch adds the easy CRT/KERNEL32
+// surface from docs/import-matrix.json (secure strings, conversions,
+// error/thread-id, time, condition variables) with real semantics.
 namespace dmc5rt {
-static uint64_t now_ns() {
+static thread_local uint32_t tls_last_error = 0;
+void set_last_error(uint32_t error) { tls_last_error = error; }
+uint32_t last_error() { return tls_last_error; }
+namespace {
+// Win32 error codes used below.
+constexpr uint32_t kErrInvalidHandle = 6;
+constexpr uint32_t kErrInvalidParameter = 87;
+constexpr uint32_t kErrModNotFound = 126;
+constexpr uint32_t kErrTooManyPosts = 298;
+constexpr uint32_t kErrTimeout = 1460;
+// Bump-allocate zeroed guest memory (shared heap with VirtualAlloc).
+uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
+  if (!c.mem || !size) return 0;
+  if (!c.bump) c.bump = 0x100000;  // keep low guest addrs null-ish
+  uint64_t at = (c.bump + 15) & ~15ull;
+  if (at < c.bump || size > c.mem_size || at > c.mem_size - size) return 0;
+  std::memset(c.mem + at, 0, (size_t)size);
+  c.bump = at + size;
+  return at;
+}
+// Guest errno cell: one stable address per guest memory (errno identity).
+uint64_t errno_slot(GuestCtx& c) {
+  static std::mutex m;
+  static std::unordered_map<const uint8_t*, uint64_t> slots;
+  std::lock_guard<std::mutex> g(m);
+  auto it = slots.find(c.mem);
+  if (it != slots.end() && it->second + 4 <= c.mem_size) return it->second;
+  uint64_t at = alloc_guest(c, 16);
+  if (at) slots[c.mem] = at;
+  return at;
+}
+void set_guest_errno(GuestCtx& c, int e) {
+  uint64_t at = errno_slot(c);
+  if (at) guest_write(c, at, (int32_t)e);
+}
+uint64_t now_ns() {
   return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+}  // namespace
 static void s_tick(GuestCtx& c) { c.gpr[RAX] = now_ns() / 1000000; }
+static void s_tick32(GuestCtx& c) {  // GetTickCount wraps at 32 bits
+  c.gpr[RAX] = (uint32_t)(now_ns() / 1000000);
+}
 static void s_qpc(GuestCtx& c) {
   uint64_t v = now_ns() / 100;  // 10 MHz ticks
   c.gpr[RAX] = guest_write(c, c.gpr[RCX], v) ? 1 : 0;
@@ -66,17 +118,37 @@ static void s_strcmp(GuestCtx& c) {
     guest_read(c, c.gpr[RCX] + i, a); guest_read(c, c.gpr[RDX] + i, b);
     if (a != b || !a) { c.gpr[RAX] = (uint64_t)(int64_t)((int)a - (int)b); return; } }
 }
-struct SyncObj { std::mutex m; std::condition_variable cv; bool signaled = false; bool manual_reset = false; long count = 0; };
+struct SyncObj {
+  std::mutex m; std::condition_variable cv;  // event/semaphore/condvar state
+  bool signaled = false; bool manual_reset = false;
+  long count = 0; long sem_max = std::numeric_limits<long>::max();
+  // CriticalSection ownership (recursive, unlike SRW): guarded by cs_m.
+  std::mutex cs_m; std::condition_variable cs_cv;
+  bool cs_owned = false; std::thread::id cs_owner{}; int cs_recursion = 0;
+  // ConditionVariable wake tokens: a wake with no waiter is lost, as Win32.
+  int cv_waiters = 0; int cv_tokens = 0;
+};
 static std::unordered_map<uint64_t, std::shared_ptr<SyncObj>>& syncs() {
   static std::unordered_map<uint64_t, std::shared_ptr<SyncObj>> m; return m;
 }
+static std::mutex& syncs_m() { static std::mutex m; return m; }
+// Handles handed out by CreateEvent/CreateSemaphore, so CloseHandle only
+// closes real handles and never a guest-address-keyed lock that collides.
+static std::unordered_set<uint64_t>& live_handles() {
+  static std::unordered_set<uint64_t> s; return s;
+}
 static std::shared_ptr<SyncObj> sync_at(uint64_t key, bool create = true) {
+  std::lock_guard<std::mutex> g(syncs_m());
   auto& m = syncs(); auto it = m.find(key);
   if (it != m.end()) return it->second;
   if (!create) return nullptr;
   auto o = std::make_shared<SyncObj>(); m[key] = o; return o;
 }
-static uint64_t next_handle() { static uint64_t h = 0x10000; return h += 0x10; }
+static uint64_t next_handle() {
+  static uint64_t h = 0x10000;
+  std::lock_guard<std::mutex> g(syncs_m());
+  uint64_t v = h += 0x10; live_handles().insert(v); return v;
+}
 static void s_create_event(GuestCtx& c) {  // (attr, manual, initial, name)
   uint64_t h = next_handle(); auto o = sync_at(h);
   {
@@ -89,16 +161,18 @@ static void s_create_event(GuestCtx& c) {  // (attr, manual, initial, name)
 static void s_set_event(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX], false);
   if (o) { { std::lock_guard<std::mutex> g(o->m); o->signaled = true; } o->cv.notify_all(); }
+  else set_last_error(kErrInvalidHandle);
   c.gpr[RAX] = o ? 1 : 0;
 }
 static void s_reset_event(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX], false);
   if (o) { std::lock_guard<std::mutex> g(o->m); o->signaled = false; }
+  else set_last_error(kErrInvalidHandle);
   c.gpr[RAX] = o ? 1 : 0;
 }
 static void s_wait_single(GuestCtx& c) {  // (handle, timeout_ms)
   auto o = sync_at(c.gpr[RCX], false);
-  if (!o) { c.gpr[RAX] = 0xffffffffull; return; }
+  if (!o) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0xffffffffull; return; }
   uint32_t ms = (uint32_t)c.gpr[RDX];
   std::unique_lock<std::mutex> lk(o->m);
   bool ok = ms == 0xffffffffu ? (o->cv.wait(lk, [&] { return o->signaled || o->count > 0; }), true)
@@ -111,22 +185,83 @@ static void s_wait_single(GuestCtx& c) {  // (handle, timeout_ms)
   c.gpr[RAX] = ok ? 0 : 0x102;  // WAIT_OBJECT_0 / WAIT_TIMEOUT
 }
 static void s_create_sem(GuestCtx& c) {  // (attr, initial, max, name)
-  uint64_t h = next_handle(); sync_at(h)->count = (long)c.gpr[RDX];
+  long initial = (long)(int32_t)c.gpr[RDX], maximum = (long)(int32_t)c.gpr[8];
+  if (initial < 0 || maximum <= 0 || initial > maximum) {
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  uint64_t h = next_handle(); auto o = sync_at(h);
+  std::lock_guard<std::mutex> g(o->m);
+  o->count = initial; o->sem_max = maximum;
   c.gpr[RAX] = h;
 }
-static void s_release_sem(GuestCtx& c) {
+static void s_release_sem(GuestCtx& c) {  // (handle, release_count, prev_out)
   auto o = sync_at(c.gpr[RCX], false);
-  if (o) { { std::lock_guard<std::mutex> g(o->m); o->count += (long)c.gpr[RDX]; } o->cv.notify_all(); }
-  c.gpr[RAX] = o ? 1 : 0;
+  long release = (long)(int32_t)c.gpr[RDX];
+  if (!o) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return; }
+  if (release <= 0) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
+  long prev;
+  {
+    std::lock_guard<std::mutex> g(o->m);
+    if (o->count > o->sem_max - release) {
+      set_last_error(kErrTooManyPosts); c.gpr[RAX] = 0; return;
+    }
+    prev = o->count; o->count += release;
+  }
+  if (c.gpr[8]) guest_write(c, c.gpr[8], (int32_t)prev);
+  o->cv.notify_all();
+  c.gpr[RAX] = 1;
 }
 // SRWLock / CriticalSection / ConditionVariable keyed by guest address.
 static void s_srw_init(GuestCtx& c) { sync_at(c.gpr[RCX]); c.gpr[RAX] = 0; }
 static void s_srw_acq(GuestCtx& c) { sync_at(c.gpr[RCX])->m.lock(); c.gpr[RAX] = 0; }
 static void s_srw_rel(GuestCtx& c) { auto o = sync_at(c.gpr[RCX], false); if (o) o->m.unlock(); c.gpr[RAX] = 0; }
 static void s_cs_init(GuestCtx& c) { sync_at(c.gpr[RCX]); c.gpr[RAX] = 1; }
-static void s_filetime(GuestCtx& c) {  // 100ns since 1601 approx from steady clock offset
-  uint64_t v = now_ns() / 100 + 116444736000000000ull;
-  c.gpr[RAX] = guest_write(c, c.gpr[RCX], v) ? 0 : 0;
+// CriticalSection is recursive for the owning thread (SRW is not).
+static void cs_acquire(const std::shared_ptr<SyncObj>& o, int recursion) {
+  std::unique_lock<std::mutex> lk(o->cs_m);
+  auto me = std::this_thread::get_id();
+  o->cs_cv.wait(lk, [&] { return !o->cs_owned || o->cs_owner == me; });
+  o->cs_owned = true; o->cs_owner = me; o->cs_recursion = recursion;
+}
+static void s_cs_enter(GuestCtx& c) {
+  auto o = sync_at(c.gpr[RCX]);
+  {
+    std::lock_guard<std::mutex> g(o->cs_m);
+    if (o->cs_owned && o->cs_owner == std::this_thread::get_id()) {
+      o->cs_recursion++; c.gpr[RAX] = 0; return;
+    }
+  }
+  cs_acquire(o, 1); c.gpr[RAX] = 0;
+}
+static void s_cs_leave(GuestCtx& c) {
+  auto o = sync_at(c.gpr[RCX], false);
+  if (o) {
+    std::lock_guard<std::mutex> g(o->cs_m);
+    if (o->cs_owned && o->cs_owner == std::this_thread::get_id() &&
+        --o->cs_recursion <= 0) {
+      o->cs_owned = false; o->cs_recursion = 0; o->cs_cv.notify_all();
+    }
+  }
+  c.gpr[RAX] = 0;
+}
+static void s_cs_try(GuestCtx& c) {  // TryEnterCriticalSection
+  auto o = sync_at(c.gpr[RCX]);
+  std::lock_guard<std::mutex> g(o->cs_m);
+  auto me = std::this_thread::get_id();
+  if (!o->cs_owned) { o->cs_owned = true; o->cs_owner = me; o->cs_recursion = 1; c.gpr[RAX] = 1; }
+  else if (o->cs_owner == me) { o->cs_recursion++; c.gpr[RAX] = 1; }
+  else c.gpr[RAX] = 0;
+}
+static void s_cs_delete(GuestCtx& c) {
+  std::lock_guard<std::mutex> g(syncs_m());
+  syncs().erase(c.gpr[RCX]);
+  c.gpr[RAX] = 0;
+}
+static void s_filetime(GuestCtx& c) {  // 100ns ticks since 1601, wall clock
+  uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  guest_write(c, c.gpr[RCX], ns / 100 + 116444736000000000ull);
+  c.gpr[RAX] = 0;
 }
 static void s_zero(GuestCtx& c) { c.gpr[RAX] = 0; }
 static void s_heap(GuestCtx& c) { c.gpr[RAX] = 0x60000; }
@@ -135,9 +270,639 @@ static void s_heap_alloc(GuestCtx& c) {  // (heap, flags, size) -> bump
   s_valloc(g); g.gpr[RDX] = save;
 }
 
+// ================= Phase F batch: CRT string/convert/utility/time ========
+// Guest wchar_t is 16-bit; host wchar_t is not, so wide strings are handled
+// as uint16_t units throughout. Invalid pointers fail closed (EINVAL /
+// last-error) instead of faulting or pretending success.
+static uint16_t towupper16(uint16_t ch) {
+  if (ch >= 'a' && ch <= 'z') return ch - 32;
+  if (ch >= 0xE0 && ch <= 0xFE && ch != 0xF7) return ch - 32;   // Latin-1
+  if (ch == 0xFF) return 0x178;                                  // ÿ -> Ÿ
+  if (ch >= 0x3B1 && ch <= 0x3C1) return ch - 32;                // Greek
+  if (ch == 0x3C2) return 0x3A3;                                 // ς -> Σ
+  if (ch >= 0x3C3 && ch <= 0x3CB) return ch - 32;
+  if (ch >= 0x430 && ch <= 0x44F) return ch - 32;                // Cyrillic
+  if (ch == 0x451) return 0x401;                                 // ё -> Ё
+  return ch;
+}
+static uint16_t towlower16(uint16_t ch) {
+  if (ch >= 'A' && ch <= 'Z') return ch + 32;
+  if (ch >= 0xC0 && ch <= 0xDE && ch != 0xD7) return ch + 32;
+  if (ch == 0x178) return 0xFF;
+  if (ch >= 0x391 && ch <= 0x3A1) return ch + 32;
+  if (ch >= 0x3A3 && ch <= 0x3AB) return ch + 32;
+  if (ch >= 0x410 && ch <= 0x42F) return ch + 32;
+  if (ch == 0x401) return 0x451;
+  return ch;
+}
+template <typename Unit>
+static bool get_unit(GuestCtx& c, uint64_t addr, uint64_t i, Unit& v) {
+  if (i > (std::numeric_limits<uint64_t>::max)() / sizeof(Unit)) return false;
+  return guest_read(c, addr + i * sizeof(Unit), v);
+}
+template <typename Unit>
+static bool put_unit(GuestCtx& c, uint64_t addr, uint64_t i, Unit v) {
+  if (i > (std::numeric_limits<uint64_t>::max)() / sizeof(Unit)) return false;
+  return guest_write(c, addr + i * sizeof(Unit), v);
+}
+// Length in units, capped at max_units and at guest memory end.
+template <typename Unit>
+static uint64_t unit_len(GuestCtx& c, uint64_t addr, uint64_t max_units) {
+  if (!addr || addr >= c.mem_size) return 0;
+  uint64_t cap = std::min(max_units, (uint64_t)(c.mem_size - addr) / sizeof(Unit));
+  uint64_t n = 0; Unit v = 1;
+  while (n < cap && get_unit(c, addr, n, v) && v) n++;
+  return n;
+}
+template <typename Unit>
+static Unit fold_unit(Unit v) {  // case-fold for the *icmp family
+  if (sizeof(Unit) == 1) return (v >= 'A' && v <= 'Z') ? (Unit)(v + 32) : v;
+  return (Unit)towlower16((uint16_t)v);
+}
+template <typename Unit>
+static void copy_units(GuestCtx& c, uint64_t dst, uint64_t src, uint64_t n) {
+  for (uint64_t i = 0; i < n; i++) {
+    Unit v = 0; if (!get_unit(c, src, i, v)) v = 0;
+    if (!put_unit(c, dst, i, v)) return;
+  }
+}
+// Secure-string core: returns 0 or an errno code (EINVAL/ERANGE/STRUNCATE),
+// MSVC semantics including dst[0]=0 on error when dst is writable.
+template <typename Unit>
+static int secure_copy(GuestCtx& c, uint64_t dst, uint64_t dstsz, uint64_t src) {
+  if (!dst || !dstsz) return EINVAL;
+  if (!src) { put_unit<Unit>(c, dst, 0, 0); return EINVAL; }
+  uint64_t len = unit_len<Unit>(c, src, dstsz);  // >= dstsz means too long
+  if (len >= dstsz) { put_unit<Unit>(c, dst, 0, 0); return ERANGE; }
+  if (!guest_range(c, dst, (size_t)(len + 1) * sizeof(Unit))) return EINVAL;
+  copy_units<Unit>(c, dst, src, len + 1);
+  return 0;
+}
+template <typename Unit>
+static int secure_cat(GuestCtx& c, uint64_t dst, uint64_t dstsz, uint64_t src) {
+  if (!dst || !dstsz) return EINVAL;
+  if (!src) { put_unit<Unit>(c, dst, 0, 0); return EINVAL; }
+  uint64_t dlen = unit_len<Unit>(c, dst, dstsz);
+  if (dlen >= dstsz) { put_unit<Unit>(c, dst, 0, 0); return EINVAL; }  // unterminated
+  uint64_t slen = unit_len<Unit>(c, src, dstsz);
+  if (dlen + slen >= dstsz) { put_unit<Unit>(c, dst, 0, 0); return ERANGE; }
+  if (!guest_range(c, dst, (size_t)(dlen + slen + 1) * sizeof(Unit))) return EINVAL;
+  copy_units<Unit>(c, dst + dlen * sizeof(Unit), src, slen + 1);
+  return 0;
+}
+template <typename Unit>
+static int secure_ncopy(GuestCtx& c, uint64_t dst, uint64_t dstsz,
+                        uint64_t src, uint64_t count) {
+  if (!dst || !dstsz) return EINVAL;
+  if (!src) { put_unit<Unit>(c, dst, 0, 0); return EINVAL; }
+  bool truncate = count == (std::numeric_limits<uint64_t>::max)();  // _TRUNCATE
+  uint64_t slen = unit_len<Unit>(c, src, truncate ? dstsz : count);
+  uint64_t n = truncate ? slen : std::min(count, slen);
+  if (n >= dstsz) {
+    if (!truncate) { put_unit<Unit>(c, dst, 0, 0); return ERANGE; }
+    if (!guest_range(c, dst, (size_t)dstsz * sizeof(Unit))) return EINVAL;
+    copy_units<Unit>(c, dst, src, dstsz - 1);
+    put_unit<Unit>(c, dst, dstsz - 1, 0);
+    return 80;  // STRUNCATE
+  }
+  if (!guest_range(c, dst, (size_t)(n + 1) * sizeof(Unit))) return EINVAL;
+  copy_units<Unit>(c, dst, src, n);
+  put_unit<Unit>(c, dst, n, 0);
+  return 0;
+}
+template <typename Unit>
+static int secure_ncat(GuestCtx& c, uint64_t dst, uint64_t dstsz,
+                       uint64_t src, uint64_t count) {
+  if (!dst || !dstsz) return EINVAL;
+  if (!src) { put_unit<Unit>(c, dst, 0, 0); return EINVAL; }
+  uint64_t dlen = unit_len<Unit>(c, dst, dstsz);
+  if (dlen >= dstsz) { put_unit<Unit>(c, dst, 0, 0); return EINVAL; }
+  bool truncate = count == (std::numeric_limits<uint64_t>::max)();
+  uint64_t room = dstsz - dlen - 1;  // units that fit before the NUL
+  uint64_t slen = unit_len<Unit>(c, src, truncate ? room + 1 : count);
+  uint64_t n = truncate ? slen : std::min(count, slen);
+  if (n > room) {
+    if (!truncate) { put_unit<Unit>(c, dst, 0, 0); return ERANGE; }
+    copy_units<Unit>(c, dst + dlen * sizeof(Unit), src, room);
+    put_unit<Unit>(c, dst, dstsz - 1, 0);
+    return 80;  // STRUNCATE
+  }
+  copy_units<Unit>(c, dst + dlen * sizeof(Unit), src, n);
+  put_unit<Unit>(c, dst, dlen + n, 0);
+  return 0;
+}
+static void secure_result(GuestCtx& c, int e) {
+  if (e) set_guest_errno(c, e);
+  c.gpr[RAX] = (uint64_t)(int64_t)e;
+}
+static void s_strcpy_s(GuestCtx& c) { secure_result(c, secure_copy<uint8_t>(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8])); }
+static void s_wcscpy_s(GuestCtx& c) { secure_result(c, secure_copy<uint16_t>(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8])); }
+static void s_strcat_s(GuestCtx& c) { secure_result(c, secure_cat<uint8_t>(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8])); }
+static void s_wcscat_s(GuestCtx& c) { secure_result(c, secure_cat<uint16_t>(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8])); }
+static void s_strncpy_s(GuestCtx& c) { secure_result(c, secure_ncopy<uint8_t>(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8], c.gpr[9])); }
+static void s_wcsncpy_s(GuestCtx& c) { secure_result(c, secure_ncopy<uint16_t>(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8], c.gpr[9])); }
+static void s_wcsncat_s(GuestCtx& c) { secure_result(c, secure_ncat<uint16_t>(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8], c.gpr[9])); }
+// Plain bounded strings.
+template <typename Unit>
+static int64_t cmp_units(GuestCtx& c, uint64_t a, uint64_t b,
+                         uint64_t n, bool fold) {
+  if (!a || !b) return (!a && !b) ? 0 : (!a ? -1 : 1);
+  for (uint64_t i = 0; i < n; i++) {
+    Unit x = 0, y = 0;
+    get_unit(c, a, i, x); get_unit(c, b, i, y);
+    if (fold) { x = fold_unit(x); y = fold_unit(y); }
+    if (x != y) return (int64_t)x - (int64_t)y;
+    if (!x) return 0;
+  }
+  return 0;
+}
+static void s_strncmp(GuestCtx& c) { c.gpr[RAX] = (uint64_t)cmp_units<uint8_t>(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8], false); }
+static void s_wcsncmp(GuestCtx& c) { c.gpr[RAX] = (uint64_t)cmp_units<uint16_t>(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8], false); }
+static void s_strnicmp(GuestCtx& c) { c.gpr[RAX] = (uint64_t)cmp_units<uint8_t>(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8], true); }
+static void s_wcsnicmp(GuestCtx& c) { c.gpr[RAX] = (uint64_t)cmp_units<uint16_t>(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8], true); }
+static void s_stricmp(GuestCtx& c) { c.gpr[RAX] = (uint64_t)cmp_units<uint8_t>(c, c.gpr[RCX], c.gpr[RDX], ~0ull, true); }
+static void s_wcsicmp(GuestCtx& c) { c.gpr[RAX] = (uint64_t)cmp_units<uint16_t>(c, c.gpr[RCX], c.gpr[RDX], ~0ull, true); }
+template <typename Unit>
+static void ncopy_plain(GuestCtx& c) {  // strncpy/wcsncpy: zero-pad to n
+  uint64_t dst = c.gpr[RCX], src = c.gpr[RDX], n = c.gpr[8];
+  if (dst && src && n && guest_range(c, dst, (size_t)std::min<uint64_t>(n, c.mem_size) * sizeof(Unit))) {
+    uint64_t len = std::min(n, unit_len<Unit>(c, src, n));
+    copy_units<Unit>(c, dst, src, len);
+    for (uint64_t i = len; i < n; i++) if (!put_unit<Unit>(c, dst, i, 0)) break;
+  }
+  c.gpr[RAX] = dst;
+}
+static void s_strncpy(GuestCtx& c) { ncopy_plain<uint8_t>(c); }
+static void s_wcsncpy(GuestCtx& c) { ncopy_plain<uint16_t>(c); }
+static void s_wcsncat(GuestCtx& c) {  // append at most n units + NUL
+  uint64_t dst = c.gpr[RCX], src = c.gpr[RDX], n = c.gpr[8];
+  if (dst && src) {
+    uint64_t dlen = unit_len<uint16_t>(c, dst, ~0ull);
+    uint64_t add = std::min(n, unit_len<uint16_t>(c, src, n));
+    copy_units<uint16_t>(c, dst + dlen * 2, src, add);
+    put_unit<uint16_t>(c, dst, dlen + add, 0);
+  }
+  c.gpr[RAX] = dst;
+}
+static void s_strnlen(GuestCtx& c) { c.gpr[RAX] = unit_len<uint8_t>(c, c.gpr[RCX], c.gpr[RDX]); }
+static void s_wcsnlen(GuestCtx& c) { c.gpr[RAX] = unit_len<uint16_t>(c, c.gpr[RCX], c.gpr[RDX]); }
+static void wcs_case_inplace(GuestCtx& c, bool upper) {
+  uint64_t s = c.gpr[RCX];
+  if (s) {
+    uint64_t len = unit_len<uint16_t>(c, s, ~0ull);
+    for (uint64_t i = 0; i < len; i++) {
+      uint16_t v = 0; get_unit(c, s, i, v);
+      put_unit<uint16_t>(c, s, i, upper ? towupper16(v) : towlower16(v));
+    }
+  }
+  c.gpr[RAX] = s;  // nullptr in, nullptr out (MSVC would invoke invalid-param)
+}
+static void s_wcsupr(GuestCtx& c) { wcs_case_inplace(c, true); }
+static void s_wcslwr(GuestCtx& c) { wcs_case_inplace(c, false); }
+// Character classification / case (C locale; wide adds Latin-1/Greek/Cyrillic).
+static void s_toupper(GuestCtx& c) {
+  int32_t ch = (int32_t)c.gpr[RCX];
+  c.gpr[RAX] = (uint64_t)(int64_t)((ch >= 'a' && ch <= 'z') ? ch - 32 : ch);
+}
+static void s_towupper(GuestCtx& c) {
+  int32_t ch = (int32_t)c.gpr[RCX];
+  c.gpr[RAX] = (uint64_t)(int64_t)(ch < 0 ? ch : towupper16((uint16_t)ch));
+}
+static void s_towlower(GuestCtx& c) {
+  int32_t ch = (int32_t)c.gpr[RCX];
+  c.gpr[RAX] = (uint64_t)(int64_t)(ch < 0 ? ch : towlower16((uint16_t)ch));
+}
+static void s_isalpha(GuestCtx& c) {
+  int32_t ch = (int32_t)c.gpr[RCX];
+  c.gpr[RAX] = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ? 1 : 0;
+}
+static void s_isdigit(GuestCtx& c) {
+  int32_t ch = (int32_t)c.gpr[RCX];
+  c.gpr[RAX] = (ch >= '0' && ch <= '9') ? 1 : 0;
+}
+static void s_iswspace(GuestCtx& c) {
+  uint32_t ch = (uint32_t)c.gpr[RCX];
+  bool ws = ch == ' ' || (ch >= '\t' && ch <= '\r') || ch == 0x85 || ch == 0xA0 ||
+            ch == 0x1680 || (ch >= 0x2000 && ch <= 0x200A) || ch == 0x2028 ||
+            ch == 0x2029 || ch == 0x202F || ch == 0x205F || ch == 0x3000;
+  c.gpr[RAX] = ws ? 1 : 0;
+}
+// ---- Conversions. Windows long/unsigned long are 32-bit. ----
+template <typename Unit>
+static uint64_t parse_int(GuestCtx& c, uint64_t str, uint64_t endptr_arg,
+                          int base, bool is_signed, int bits) {
+  auto finish = [&](uint64_t result, uint64_t consumed) {
+    if (endptr_arg) guest_write(c, endptr_arg, str + consumed * sizeof(Unit));
+    return result;
+  };
+  if (!str) { set_guest_errno(c, EINVAL); return finish(0, 0); }
+  if (base == 1 || base < 0 || base > 36) {
+    set_guest_errno(c, EINVAL); return finish(0, 0);
+  }
+  uint64_t i = 0; Unit v = 0;
+  auto peek = [&](uint64_t k) -> uint32_t {
+    Unit u = 0; return get_unit(c, str, k, u) ? (uint32_t)u : 0;
+  };
+  while (peek(i) == ' ' || (peek(i) >= '\t' && peek(i) <= '\r')) i++;
+  bool neg = false;
+  if (peek(i) == '+' || peek(i) == '-') { neg = peek(i) == '-'; i++; }
+  if ((base == 0 || base == 16) && peek(i) == '0' &&
+      (peek(i + 1) == 'x' || peek(i + 1) == 'X')) {
+    uint32_t d = peek(i + 2);
+    bool hex = (d >= '0' && d <= '9') || (d >= 'a' && d <= 'f') || (d >= 'A' && d <= 'F');
+    if (hex) { base = 16; i += 2; }
+  }
+  if (base == 0) base = peek(i) == '0' ? 8 : 10;
+  uint64_t pos_limit = bits == 64 ? (uint64_t)INT64_MAX : (uint64_t)INT32_MAX;
+  uint64_t limit = is_signed ? (neg ? pos_limit + 1 : pos_limit)
+                             : (bits == 64 ? ~0ull : 0xFFFFFFFFull);
+  uint64_t mag = 0; bool any = false, overflow = false;
+  for (;; i++) {
+    uint32_t ch = peek(i); int digit;
+    if (ch >= '0' && ch <= '9') digit = (int)ch - '0';
+    else if (ch >= 'a' && ch <= 'z') digit = (int)ch - 'a' + 10;
+    else if (ch >= 'A' && ch <= 'Z') digit = (int)ch - 'A' + 10;
+    else break;
+    if (digit >= base) break;
+    any = true;
+    if (!overflow) {
+      if (mag > (limit - (uint64_t)digit) / (uint64_t)base) { overflow = true; mag = limit; }
+      else mag = mag * (uint64_t)base + (uint64_t)digit;
+    }
+  }
+  (void)v;
+  if (!any) return finish(0, 0);  // endptr = original, errno untouched
+  if (overflow) set_guest_errno(c, ERANGE);
+  uint64_t result;
+  if (is_signed) result = neg ? (uint64_t)(-(int64_t)mag) : mag;
+  else result = neg ? (bits == 64 ? ~mag + 1 : (uint64_t)(uint32_t)(0u - (uint32_t)mag)) : mag;
+  if (bits == 32 && is_signed) result = (uint64_t)(int64_t)(int32_t)result;
+  return finish(result, i);
+}
+static void s_strtol(GuestCtx& c) { c.gpr[RAX] = parse_int<uint8_t>(c, c.gpr[RCX], c.gpr[RDX], (int32_t)c.gpr[8], true, 32); }
+static void s_wcstol(GuestCtx& c) { c.gpr[RAX] = parse_int<uint16_t>(c, c.gpr[RCX], c.gpr[RDX], (int32_t)c.gpr[8], true, 32); }
+static void s_strtoul(GuestCtx& c) { c.gpr[RAX] = parse_int<uint8_t>(c, c.gpr[RCX], c.gpr[RDX], (int32_t)c.gpr[8], false, 32); }
+static void s_wcstoul(GuestCtx& c) { c.gpr[RAX] = parse_int<uint16_t>(c, c.gpr[RCX], c.gpr[RDX], (int32_t)c.gpr[8], false, 32); }
+static void s_strtoui64(GuestCtx& c) { c.gpr[RAX] = parse_int<uint8_t>(c, c.gpr[RCX], c.gpr[RDX], (int32_t)c.gpr[8], false, 64); }
+static void s_wcstoui64(GuestCtx& c) { c.gpr[RAX] = parse_int<uint16_t>(c, c.gpr[RCX], c.gpr[RDX], (int32_t)c.gpr[8], false, 64); }
+static void s_wcstoi64(GuestCtx& c) { c.gpr[RAX] = parse_int<uint16_t>(c, c.gpr[RCX], c.gpr[RDX], (int32_t)c.gpr[8], true, 64); }
+static void s_atoi(GuestCtx& c) {  // overflow clamps (C leaves it undefined)
+  c.gpr[RAX] = parse_int<uint8_t>(c, c.gpr[RCX], 0, 10, true, 32);
+}
+static void s_atol(GuestCtx& c) { s_atoi(c); }
+template <typename Unit>
+static void atof_impl(GuestCtx& c) {
+  std::string s;
+  for (uint64_t i = 0; c.gpr[RCX] && i < 8192; i++) {
+    Unit v = 0;
+    if (!get_unit(c, c.gpr[RCX], i, v) || !v || v >= 128) break;
+    s.push_back((char)v);
+  }
+  errno = 0;
+  double d = std::strtod(s.c_str(), nullptr);
+  if (errno == ERANGE) set_guest_errno(c, ERANGE);
+  std::memset(c.ymm[0], 0, 32);
+  std::memcpy(c.ymm[0], &d, sizeof(d));  // Win64 double return: xmm0
+}
+static void s_atof(GuestCtx& c) { atof_impl<uint8_t>(c); }
+static void s_wtof(GuestCtx& c) { atof_impl<uint16_t>(c); }
+static void s_itow_s(GuestCtx& c) {  // (value, buf, size, radix)
+  int32_t value = (int32_t)c.gpr[RCX];
+  uint64_t buf = c.gpr[RDX], size = c.gpr[8];
+  int radix = (int32_t)c.gpr[9];
+  if (!buf || !size || radix < 2 || radix > 36) {
+    if (buf && size) put_unit<uint16_t>(c, buf, 0, 0);
+    secure_result(c, EINVAL); return;
+  }
+  bool neg = radix == 10 && value < 0;  // other radices: value is unsigned
+  uint32_t mag = neg ? (uint32_t)(-(int64_t)value) : (uint32_t)value;
+  char digits[40]; int nd = 0;
+  do {
+    int d = (int)(mag % (uint32_t)radix);
+    digits[nd++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+    mag /= (uint32_t)radix;
+  } while (mag);
+  uint64_t need = (uint64_t)nd + (neg ? 1 : 0) + 1;
+  if (need > size) { put_unit<uint16_t>(c, buf, 0, 0); secure_result(c, ERANGE); return; }
+  uint64_t at = 0;
+  if (neg) put_unit<uint16_t>(c, buf, at++, '-');
+  while (nd) put_unit<uint16_t>(c, buf, at++, (uint16_t)digits[--nd]);
+  put_unit<uint16_t>(c, buf, at, 0);
+  secure_result(c, 0);
+}
+// ---- Utility / math / runtime ----
+static uint64_t xmm0_bits(GuestCtx& c) {
+  uint64_t bits; std::memcpy(&bits, c.ymm[0], 8); return bits;
+}
+static void s_fpclass(GuestCtx& c) {  // _FPCLASS_* flags for double in xmm0
+  uint64_t b = xmm0_bits(c);
+  bool sign = (b >> 63) != 0;
+  uint64_t exp = (b >> 52) & 0x7FF, frac = b & ((1ull << 52) - 1);
+  int r;
+  if (exp == 0x7FF)
+    r = frac ? ((frac & (1ull << 51)) ? 0x0002 : 0x0001)  // QNAN / SNAN
+             : (sign ? 0x0004 : 0x0200);                  // NINF / PINF
+  else if (exp == 0)
+    r = frac ? (sign ? 0x0010 : 0x0080)                   // ND / PD
+             : (sign ? 0x0020 : 0x0040);                  // NZ / PZ
+  else
+    r = sign ? 0x0008 : 0x0100;                           // NN / PN
+  c.gpr[RAX] = (uint64_t)r;
+}
+static void s_finite(GuestCtx& c) {
+  c.gpr[RAX] = (((xmm0_bits(c) >> 52) & 0x7FF) != 0x7FF) ? 1 : 0;
+}
+static void s_ldiv(GuestCtx& c) {  // ldiv_t {long quot, rem} packs into rax
+  int32_t a = (int32_t)c.gpr[RCX], b = (int32_t)c.gpr[RDX];
+  int32_t quot = 0, rem = 0;
+  if (b == 0) set_guest_errno(c, EDOM);  // C: undefined; fail soft, no trap
+  else if (a == INT32_MIN && b == -1) { quot = INT32_MIN; rem = 0; }
+  else { quot = a / b; rem = a % b; }    // truncates toward zero
+  c.gpr[RAX] = (uint64_t)(uint32_t)quot | ((uint64_t)(uint32_t)rem << 32);
+}
+static void s_rand(GuestCtx& c) {  // MSVC UCRT rand: per-thread LCG, seed 1
+  static thread_local uint32_t seed = 1;
+  seed = seed * 214013u + 2531011u;
+  c.gpr[RAX] = (seed >> 16) & 0x7FFF;
+}
+static void s_errno(GuestCtx& c) { c.gpr[RAX] = errno_slot(c); }
+// Guest comparator callbacks for bsearch/qsort: resolve a guest VA or RVA
+// to a registered lifted function. No registered comparator = honest
+// failure (log + no result), never a guessed ordering.
+static GuestFn resolve_guest_fn(GuestCtx& c, uint64_t addr) {
+  if (GuestFn f = find_guest_fn(addr)) return f;
+  if (c.image_base && addr >= c.image_base)
+    return find_guest_fn(addr - c.image_base);
+  return nullptr;
+}
+static int call_cmp(GuestCtx& c, GuestFn cmp, uint64_t a, uint64_t b) {
+  uint64_t saved_gpr[16]; uint8_t saved_ymm[16][32]; uint32_t saved_flags = c.eflags;
+  std::memcpy(saved_gpr, c.gpr, sizeof(saved_gpr));
+  std::memcpy(saved_ymm, c.ymm, sizeof(saved_ymm));
+  c.gpr[RCX] = a; c.gpr[RDX] = b;
+  cmp(c);
+  int32_t r = (int32_t)c.gpr[RAX];
+  std::memcpy(c.gpr, saved_gpr, sizeof(saved_gpr));
+  std::memcpy(c.ymm, saved_ymm, sizeof(saved_ymm));
+  c.eflags = saved_flags;
+  return r;
+}
+static void s_bsearch(GuestCtx& c) {  // (key, base, num, size, cmp[stack])
+  uint64_t key = c.gpr[RCX], base = c.gpr[RDX], num = c.gpr[8], size = c.gpr[9];
+  uint64_t cmp_addr = 0;
+  guest_read(c, c.gpr[RSP] + 0x28, cmp_addr);
+  GuestFn cmp = resolve_guest_fn(c, cmp_addr);
+  c.gpr[RAX] = 0;
+  if (!cmp || !key || !base || !size || num > c.mem_size / size ||
+      !guest_range(c, base, (size_t)(num * size))) {
+    if (!cmp) DMC5RT_LOG("dmc5rt", "[shim] bsearch: comparator not a registered guest fn");
+    return;
+  }
+  uint64_t lo = 0, hi = num;
+  while (lo < hi) {
+    uint64_t mid = lo + (hi - lo) / 2;
+    int r = call_cmp(c, cmp, key, base + mid * size);
+    if (r == 0) { c.gpr[RAX] = base + mid * size; return; }
+    if (r < 0) hi = mid; else lo = mid + 1;
+  }
+}
+static void s_qsort(GuestCtx& c) {  // (base, num, size, cmp)
+  uint64_t base = c.gpr[RCX], num = c.gpr[RDX], size = c.gpr[8];
+  GuestFn cmp = resolve_guest_fn(c, c.gpr[9]);
+  c.gpr[RAX] = 0;
+  if (!cmp || !base || !size || num < 2) {
+    if (!cmp && num >= 2)
+      DMC5RT_LOG("dmc5rt", "[shim] qsort: comparator not a registered guest fn");
+    return;
+  }
+  if (num > c.mem_size / size || !guest_range(c, base, (size_t)(num * size))) return;
+  std::vector<uint64_t> idx((size_t)num);
+  for (uint64_t i = 0; i < num; i++) idx[(size_t)i] = i;
+  std::sort(idx.begin(), idx.end(), [&](uint64_t a, uint64_t b) {
+    return call_cmp(c, cmp, base + a * size, base + b * size) < 0;
+  });
+  std::vector<uint8_t> tmp(c.mem + base, c.mem + base + num * size);
+  for (uint64_t i = 0; i < num; i++)
+    std::memcpy(c.mem + base + i * size, tmp.data() + idx[(size_t)i] * size, (size_t)size);
+}
+// ---- Time ----
+static int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  int64_t era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = (unsigned)(y - era * 400);
+  unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (int64_t)doe - 719468;  // days since 1970-01-01
+}
+static void civil_from_days(int64_t z, int64_t& y, unsigned& m, unsigned& d) {
+  z += 719468;
+  int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  unsigned doe = (unsigned)(z - era * 146097);
+  unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  y = (int64_t)yoe + era * 400;
+  unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  unsigned mp = (5 * doy + 2) / 153;
+  d = doy - (153 * mp + 2) / 5 + 1;
+  m = mp + (mp < 10 ? 3 : -9);
+  y += m <= 2;
+}
+static void s_time64(GuestCtx& c) {
+  int64_t sec = (int64_t)std::chrono::duration_cast<std::chrono::seconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  if (c.gpr[RCX]) guest_write(c, c.gpr[RCX], sec);
+  c.gpr[RAX] = (uint64_t)sec;
+}
+static void s_gmtime64(GuestCtx& c) {  // MSVC range: 1970..3000, else nullptr
+  int64_t t = 0;
+  if (!c.gpr[RCX] || !guest_read(c, c.gpr[RCX], t) || t < 0) {
+    set_guest_errno(c, EINVAL); c.gpr[RAX] = 0; return;
+  }
+  std::time_t tt = (std::time_t)t;
+  std::tm tm{};
+#ifdef _WIN32
+  if (gmtime_s(&tm, &tt) != 0) { set_guest_errno(c, EINVAL); c.gpr[RAX] = 0; return; }
+#else
+  if (!gmtime_r(&tt, &tm)) { set_guest_errno(c, EINVAL); c.gpr[RAX] = 0; return; }
+#endif
+  if (tm.tm_year + 1900 > 3000) { set_guest_errno(c, EINVAL); c.gpr[RAX] = 0; return; }
+  uint64_t at = alloc_guest(c, 64);
+  if (!at) { set_guest_errno(c, ENOMEM); c.gpr[RAX] = 0; return; }
+  int32_t fields[9] = {tm.tm_sec, tm.tm_min, tm.tm_hour, tm.tm_mday, tm.tm_mon,
+                       tm.tm_year, tm.tm_wday, tm.tm_yday, tm.tm_isdst};
+  for (int i = 0; i < 9; i++) guest_write(c, at + i * 4, fields[i]);
+  c.gpr[RAX] = at;
+}
+static void s_filetime_to_systime(GuestCtx& c) {
+  uint64_t ft = 0;
+  if (!c.gpr[RCX] || !c.gpr[RDX] || !guest_read(c, c.gpr[RCX], ft) ||
+      !guest_range(c, c.gpr[RDX], 16)) {
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  uint64_t days = ft / 864000000000ull, rem = ft % 864000000000ull;
+  int64_t year; unsigned month, day;
+  civil_from_days((int64_t)days - 134774, year, month, day);  // 1601 -> 1970 epoch
+  uint16_t st[8] = {(uint16_t)year, (uint16_t)month,
+                    (uint16_t)((days + 1) % 7),  // 1601-01-01 was a Monday
+                    (uint16_t)day, (uint16_t)(rem / 36000000000ull),
+                    (uint16_t)((rem / 600000000ull) % 60),
+                    (uint16_t)((rem / 10000000ull) % 60),
+                    (uint16_t)((rem % 10000000ull) / 10000)};
+  for (int i = 0; i < 8; i++) guest_write(c, c.gpr[RDX] + i * 2, st[i]);
+  c.gpr[RAX] = 1;
+}
+static bool local_offset_seconds(int64_t unix_sec, int64_t& offset) {
+  std::time_t tt = (std::time_t)unix_sec;
+  std::tm tm{};
+#ifdef _WIN32
+  if (localtime_s(&tm, &tt) != 0) return false;
+#else
+  if (!localtime_r(&tt, &tm)) return false;
+#endif
+  int64_t local = days_from_civil(tm.tm_year + 1900, (unsigned)tm.tm_mon + 1,
+                                  (unsigned)tm.tm_mday) * 86400 +
+                  tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec;
+  offset = local - unix_sec;
+  return true;
+}
+static bool ft_add_seconds(uint64_t ft, int64_t delta_sec, uint64_t& out) {
+  int64_t ticks = delta_sec * 10000000ll;
+  if (ticks < 0 && ft < (uint64_t)(-ticks)) return false;
+  if (ticks > 0 && ft > ~0ull - (uint64_t)ticks) return false;
+  out = ft + (uint64_t)ticks;
+  return true;
+}
+static void ft_convert_local(GuestCtx& c, bool to_local) {
+  uint64_t ft = 0, out = 0;
+  int64_t offset = 0;
+  bool ok = c.gpr[RCX] && c.gpr[RDX] && guest_read(c, c.gpr[RCX], ft) &&
+            guest_range(c, c.gpr[RDX], 8);
+  if (ok) {
+    int64_t unix_sec = (int64_t)(ft / 10000000ull) - 11644473600ll;
+    ok = local_offset_seconds(unix_sec, offset);
+    if (ok && !to_local) {  // refine: offset at the UTC instant, not local
+      uint64_t guess = 0;
+      if (ft_add_seconds(ft, -offset, guess)) {
+        int64_t unix2 = (int64_t)(guess / 10000000ull) - 11644473600ll;
+        int64_t offset2 = offset;
+        if (local_offset_seconds(unix2, offset2)) offset = offset2;
+      }
+    }
+    if (ok) ok = ft_add_seconds(ft, to_local ? offset : -offset, out);
+  }
+  if (!ok) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
+  guest_write(c, c.gpr[RDX], out);
+  c.gpr[RAX] = 1;
+}
+static void s_ft_to_local(GuestCtx& c) { ft_convert_local(c, true); }
+static void s_local_to_ft(GuestCtx& c) { ft_convert_local(c, false); }
+// ---- KERNEL32 error / thread / handle / module ----
+static void s_get_last_error(GuestCtx& c) { c.gpr[RAX] = last_error(); }
+static void s_set_last_error(GuestCtx& c) {
+  set_last_error((uint32_t)c.gpr[RCX]); c.gpr[RAX] = 0;
+}
+static void s_current_process(GuestCtx& c) { c.gpr[RAX] = ~0ull; }   // pseudo-handle -1
+static void s_current_thread(GuestCtx& c) { c.gpr[RAX] = ~1ull; }    // pseudo-handle -2
+static void s_close_handle(GuestCtx& c) {
+  std::lock_guard<std::mutex> g(syncs_m());
+  if (live_handles().erase(c.gpr[RCX])) {
+    syncs().erase(c.gpr[RCX]);  // waiters keep the object via shared_ptr
+    c.gpr[RAX] = 1;
+  } else {
+    set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0;
+  }
+}
+static void s_sleep_ex(GuestCtx& c) {  // (ms, alertable); APCs not modeled,
+  uint32_t ms = (uint32_t)c.gpr[RCX];  // same 100ms cap policy as Sleep
+  if (ms && ms != 0xffffffffu)
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms > 100 ? 100 : ms));
+  c.gpr[RAX] = 0;  // WAIT_OBJECT_0 (not WAIT_IO_COMPLETION: no APC queue)
+}
+template <typename Unit>
+static void module_handle(GuestCtx& c) {
+  if (!c.gpr[RCX]) {  // main module
+    c.gpr[RAX] = c.image_base ? c.image_base : 0x140000000ull;
+    return;
+  }
+  std::string name;
+  for (uint64_t i = 0; i < 512; i++) {
+    Unit v = 0;
+    if (!get_unit(c, c.gpr[RCX], i, v)) { name.clear(); break; }
+    if (!v) break;
+    name.push_back(v < 128 ? (char)std::tolower((int)v) : '?');
+  }
+  size_t slash = name.find_last_of("\\/");
+  if (slash != std::string::npos) name = name.substr(slash + 1);
+  static const char* known[] = {
+      "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "ole32.dll",
+      "oleaut32.dll", "shell32.dll", "winmm.dll", "ws2_32.dll", "winhttp.dll",
+      "d3d11.dll", "d3d12.dll", "dxgi.dll", "vcruntime140.dll",
+      "msvcp140.dll", "concrt140.dll", "ucrtbase.dll"};
+  bool ok = name.rfind("api-ms-win-", 0) == 0 || name.rfind("ext-ms-win-", 0) == 0;
+  for (const char* k : known) ok = ok || name == k;
+  if (!ok) { set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return; }
+  uint64_t hash = 1469598103934665603ull;  // stable pseudo-base per module
+  for (char ch : name) { hash ^= (uint8_t)ch; hash *= 1099511628211ull; }
+  c.gpr[RAX] = 0x7FF000000000ull | (hash & 0xFFFFF000ull);
+}
+static void s_module_handle_w(GuestCtx& c) { module_handle<uint16_t>(c); }
+static void s_module_handle_a(GuestCtx& c) { module_handle<uint8_t>(c); }
+// ---- Condition variables (paired with CriticalSection) ----
+static void s_condvar_init(GuestCtx& c) {
+  auto o = sync_at(c.gpr[RCX]);
+  std::lock_guard<std::mutex> g(o->m);
+  o->cv_waiters = 0; o->cv_tokens = 0;
+  c.gpr[RAX] = 0;
+}
+static void s_condvar_wake(GuestCtx& c) {
+  auto o = sync_at(c.gpr[RCX]);
+  {
+    std::lock_guard<std::mutex> g(o->m);
+    if (o->cv_tokens < o->cv_waiters) o->cv_tokens++;  // lost if no waiter
+  }
+  o->cv.notify_one();
+  c.gpr[RAX] = 0;
+}
+static void s_condvar_wake_all(GuestCtx& c) {
+  auto o = sync_at(c.gpr[RCX]);
+  {
+    std::lock_guard<std::mutex> g(o->m);
+    o->cv_tokens = o->cv_waiters;
+  }
+  o->cv.notify_all();
+  c.gpr[RAX] = 0;
+}
+static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)
+  auto cv = sync_at(c.gpr[RCX]);
+  auto cs = sync_at(c.gpr[RDX]);
+  uint32_t ms = (uint32_t)c.gpr[8];
+  int saved_recursion = 0;
+  bool signaled;
+  {
+    std::unique_lock<std::mutex> lk(cv->m);
+    {
+      std::lock_guard<std::mutex> g(cs->cs_m);
+      if (!cs->cs_owned || cs->cs_owner != std::this_thread::get_id()) {
+        set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+      }
+      saved_recursion = cs->cs_recursion;
+      cs->cs_owned = false; cs->cs_recursion = 0;  // atomically release CS
+      cs->cs_cv.notify_all();
+    }
+    cv->cv_waiters++;
+    auto ready = [&] { return cv->cv_tokens > 0; };
+    if (ms == 0xffffffffu) { cv->cv.wait(lk, ready); signaled = true; }
+    else signaled = cv->cv.wait_for(lk, std::chrono::milliseconds(ms), ready);
+    if (signaled) cv->cv_tokens--;
+    cv->cv_waiters--;
+  }
+  cs_acquire(cs, saved_recursion);  // reacquired on both paths, as Win32
+  if (!signaled) set_last_error(kErrTimeout);
+  c.gpr[RAX] = signaled ? 1 : 0;
+}
+
 void register_win32_shims() {
   register_shim("kernel32.dll", "GetTickCount64", s_tick);
-  register_shim("kernel32.dll", "GetTickCount", s_tick);
+  register_shim("kernel32.dll", "GetTickCount", s_tick32);
   register_shim("kernel32.dll", "QueryPerformanceCounter", s_qpc);
   register_shim("kernel32.dll", "QueryPerformanceFrequency", s_qpf);
   register_shim("kernel32.dll", "GetCurrentThreadId", s_tid);
@@ -165,17 +930,82 @@ void register_win32_shims() {
   register_shim("kernel32.dll", "ReleaseSRWLockShared", s_srw_rel);
   register_shim("kernel32.dll", "InitializeCriticalSection", s_cs_init);
   register_shim("kernel32.dll", "InitializeCriticalSectionAndSpinCount", s_cs_init);
-  register_shim("kernel32.dll", "EnterCriticalSection", s_srw_acq);
-  register_shim("kernel32.dll", "LeaveCriticalSection", s_srw_rel);
-  register_shim("kernel32.dll", "DeleteCriticalSection", s_zero);
+  register_shim("kernel32.dll", "EnterCriticalSection", s_cs_enter);
+  register_shim("kernel32.dll", "LeaveCriticalSection", s_cs_leave);
+  register_shim("kernel32.dll", "DeleteCriticalSection", s_cs_delete);
   register_shim("kernel32.dll", "GetSystemTimeAsFileTime", s_filetime);
   register_shim("kernel32.dll", "IsDebuggerPresent", s_zero);
   register_shim("kernel32.dll", "GetProcessHeap", s_heap);
   register_shim("kernel32.dll", "HeapAlloc", s_heap_alloc);
   register_shim("kernel32.dll", "HeapFree", s_vfree);
+  // Phase F batch (docs/import-matrix.json missing imports). Literal
+  // dll/name pairs so tools/import_matrix.py counts them exactly.
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "wcsncpy_s", s_wcsncpy_s);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "strncpy_s", s_strncpy_s);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "strncmp", s_strncmp);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "towupper", s_towupper);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "wcscpy_s", s_wcscpy_s);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "wcsncat", s_wcsncat);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "wcsncmp", s_wcsncmp);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "wcscat_s", s_wcscat_s);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "towlower", s_towlower);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "_wcsnicmp", s_wcsnicmp);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "toupper", s_toupper);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "iswspace", s_iswspace);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "wcsncpy", s_wcsncpy);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "_wcsicmp", s_wcsicmp);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "_wcsupr", s_wcsupr);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "_stricmp", s_stricmp);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "_wcslwr", s_wcslwr);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "strcpy_s", s_strcpy_s);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "strncpy", s_strncpy);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "strcat_s", s_strcat_s);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "strnlen", s_strnlen);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "wcsncat_s", s_wcsncat_s);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "_strnicmp", s_strnicmp);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "isalpha", s_isalpha);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "isdigit", s_isdigit);
+  register_shim("api-ms-win-crt-string-l1-1-0.dll", "wcsnlen", s_wcsnlen);
+  register_shim("api-ms-win-crt-convert-l1-1-0.dll", "atof", s_atof);
+  register_shim("api-ms-win-crt-convert-l1-1-0.dll", "wcstoul", s_wcstoul);
+  register_shim("api-ms-win-crt-convert-l1-1-0.dll", "wcstol", s_wcstol);
+  register_shim("api-ms-win-crt-convert-l1-1-0.dll", "strtoul", s_strtoul);
+  register_shim("api-ms-win-crt-convert-l1-1-0.dll", "atoi", s_atoi);
+  register_shim("api-ms-win-crt-convert-l1-1-0.dll", "_wtof", s_wtof);
+  register_shim("api-ms-win-crt-convert-l1-1-0.dll", "_strtoui64", s_strtoui64);
+  register_shim("api-ms-win-crt-convert-l1-1-0.dll", "_itow_s", s_itow_s);
+  register_shim("api-ms-win-crt-convert-l1-1-0.dll", "_wcstoui64", s_wcstoui64);
+  register_shim("api-ms-win-crt-convert-l1-1-0.dll", "atol", s_atol);
+  register_shim("api-ms-win-crt-convert-l1-1-0.dll", "strtol", s_strtol);
+  register_shim("api-ms-win-crt-convert-l1-1-0.dll", "_wcstoi64", s_wcstoi64);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "_fpclass", s_fpclass);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "_finite", s_finite);
+  register_shim("api-ms-win-crt-utility-l1-1-0.dll", "ldiv", s_ldiv);
+  register_shim("api-ms-win-crt-utility-l1-1-0.dll", "bsearch", s_bsearch);
+  register_shim("api-ms-win-crt-utility-l1-1-0.dll", "qsort", s_qsort);
+  register_shim("api-ms-win-crt-utility-l1-1-0.dll", "rand", s_rand);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_errno", s_errno);
+  register_shim("api-ms-win-crt-time-l1-1-0.dll", "_time64", s_time64);
+  register_shim("api-ms-win-crt-time-l1-1-0.dll", "_gmtime64", s_gmtime64);
+  register_shim("kernel32.dll", "CloseHandle", s_close_handle);
+  register_shim("kernel32.dll", "GetLastError", s_get_last_error);
+  register_shim("kernel32.dll", "SetLastError", s_set_last_error);
+  register_shim("kernel32.dll", "GetCurrentProcess", s_current_process);
+  register_shim("kernel32.dll", "GetCurrentThread", s_current_thread);
+  register_shim("kernel32.dll", "TryEnterCriticalSection", s_cs_try);
+  register_shim("kernel32.dll", "SleepEx", s_sleep_ex);
+  register_shim("kernel32.dll", "GetModuleHandleW", s_module_handle_w);
+  register_shim("kernel32.dll", "GetModuleHandleA", s_module_handle_a);
+  register_shim("kernel32.dll", "FileTimeToSystemTime", s_filetime_to_systime);
+  register_shim("kernel32.dll", "FileTimeToLocalFileTime", s_ft_to_local);
+  register_shim("kernel32.dll", "LocalFileTimeToFileTime", s_local_to_ft);
+  register_shim("kernel32.dll", "InitializeConditionVariable", s_condvar_init);
+  register_shim("kernel32.dll", "WakeConditionVariable", s_condvar_wake);
+  register_shim("kernel32.dll", "WakeAllConditionVariable", s_condvar_wake_all);
+  register_shim("kernel32.dll", "SleepConditionVariableCS", s_condvar_sleep_cs);
   register_user32_window_shims();
   register_user32_raw_input_shims();
-  DMC5RT_LOG("dmc5rt", "[win32-shim-v4] crt+sync+user32 shims bound");
+  DMC5RT_LOG("dmc5rt", "[win32-shim-v5] crt+sync+user32+phaseF shims bound");
 
 }
 }  // namespace dmc5rt

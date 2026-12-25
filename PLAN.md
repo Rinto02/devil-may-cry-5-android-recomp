@@ -104,7 +104,21 @@ Phase B — M1/M2 qualification:
 - ⬜ Caller-path tracing (`path_class` still unknown for all imports)
 - ⬜ Gate B — **HOLD**; Phase C must not start before Gate B evidence
 
-Phases C–I: ⬜ not started (gated behind Gate B).
+Phases C–I prep (owner order 2026-12-25: all steps except lift testing,
+parallel; prep only, gates unchanged):
+- ✅ Phase C shell source: Gradle Android app `dev.rinto02.dmc5recomp`,
+  lifecycle/touch/gamepad/key forwarding, honest status overlay; CI
+  `android-apk` job builds debug APK artifact. Device D1 proof ⬜.
+- ✅ Phase D synthetic loader: RVA registry/dispatch, unresolved honest
+  error + checkpoint (`gen_loader`, host test). Real generated code ⬜.
+- ✅ Phase E prep: Vulkan clear/present loop in shell + host-tested
+  swapchain choosers/accounting (`vulkan_clear`). D3D11→Vulkan real ⬜,
+  device clear/present proof ⬜.
+- ✅ Phase F batch 1: +63 exact import pairs (122/553 implemented,
+  431 missing), 197-check host test. MSVCP140/USER32/WS2 batches ⬜.
+- ✅ Phase G prep: audio ring buffer + atomic private save write/read
+  (host test); AAudio device open, save import/export UI, remap ⬜.
+- ⬜ Phase H title / Phase I gameplay: need lift output + device proof.
 
 ## 3. Work sequence and gates
 

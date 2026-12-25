@@ -1,0 +1,60 @@
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "dev.rinto02.dmc5recomp"
+    compileSdk 34
+    // Pinned NDK: Vulkan headers/libvulkan + CMake toolchain come from here.
+    ndkVersion "26.3.11579264"
+
+    defaultConfig {
+        applicationId "dev.rinto02.dmc5recomp"
+        // 26 = first release with a stable Vulkan loader + adaptive icons.
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "0.1.0-shell"
+
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags "-std=c++17 -Wall -Wextra"
+                arguments "-DANDROID_STL=c++_static"
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path "src/main/cpp/CMakeLists.txt"
+            version "3.22.1"
+        }
+    }
+
+    buildTypes {
+        debug {
+            // Diagnostic shell build; debug signing only, installs as-is.
+            debuggable true
+        }
+        release {
+            minifyEnabled false
+            // No signing config in-repo. Stable release signing comes from
+            // CI secrets (DMC5_RECOMP_SIGN_KEYSTORE_B64 / _PASS) when the
+            // APK job lands; never commit a keystore.
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging false
+        }
+    }
+}
