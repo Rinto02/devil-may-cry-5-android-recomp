@@ -151,6 +151,41 @@ run this test. Until that CI run passes, this implementation is not
 considered build-verified. Android integration and game startup remain
 unverified.
 
+
+## Step 5 — census-backed USER32 Raw Input (2026-12-25)
+
+The pinned executable's IAT reference report identifies these USER32 callsites:
+
+| Import | IAT instruction references | Attributed functions |
+|---|---:|---:|
+| `RegisterRawInputDevices` | 3 | 2 |
+| `GetRegisteredRawInputDevices` | 1 | 1 |
+| `GetRawInputDeviceList` | 2 | 1 |
+| `GetRawInputDeviceInfoW` | 2 | 1 |
+| `GetRawInputData` | 4 | 2 |
+| `RegisterDeviceNotificationW` | 2 | 2 |
+| `UnregisterDeviceNotification` | 2 | 2 |
+
+The counts are from `dmc5-iat-functions.json`; attribution is by containing
+`.pdata` function range and is not a semantic proof that each call executes.
+
+The runtime now registers all seven imports. It models virtual keyboard and
+mouse devices, Win64 RAWINPUTDEVICE/RAWINPUTDEVICELIST layouts, registered
+device enumeration, RIDI_DEVICENAME and RIDI_DEVICEINFO, RID_INPUT and
+RID_HEADER retrieval, and opaque device-notification registration handles.
+Platform keyboard and pointer injection now also creates RAWINPUT records and
+queues WM_INPUT for matching Generic Desktop keyboard/mouse registrations.
+Raw records are bounded to the most recent 256 events.
+
+This is a host-side compatibility model, not a Windows HID stack. The
+virtual device list is fixed to one keyboard and one mouse; HID collections,
+preparsed data, physical device identity, device arrival/removal broadcasts,
+full RIDEV flag semantics, wheel/horizontal-wheel details, and per-device
+multiple-registration edge cases are not implemented. Device notification
+handles are tracked, but no WM_DEVICECHANGE broadcasts are synthesized.
+Android frontend integration and actual executable call-path behavior remain
+unverified.
+
 ## Step 4 — platform input injection boundary (2026-12-25)
 
 The native runtime now exposes a platform-neutral input seam for the future
