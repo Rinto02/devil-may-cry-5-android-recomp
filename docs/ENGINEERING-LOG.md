@@ -139,3 +139,17 @@ other resource creation return E_NOTIMPL honestly until the Vulkan
 backend lands. MSVCP140 ctype::id data symbols still unbound (data
 import binding needs the loader). 104-check host test; full host
 suite + clean-tree + import-matrix + lift mock pass locally.
+
+## 2026-12-25 compile complete + Gate B PASS + link checkpoint
+Owner phone compile-summary: 179/179 chunks compiled, 0 failed,
+TODO 478 (div/idiv true-bit-numerator kinds dominate, pmulld xmm),
+error_kinds empty. Gate B PASS as lifter qualification (criteria:
+compiles, differential 46/46, semantics known/explicit TODO,
+unresolved explicit, no bypass) — not boot/title. TODO div/idiv
+helpers not yet patched: macro definition + kind counts are probed
+by tools/link_entry.sh first, patch follows from that evidence
+(guessing expansion semantics would risk wrong arithmetic).
+link_entry.sh: shared-lib link of all objects, defined/undefined
+census (top undefined = import-binding work list), entry RVA
+0x4492134 symbol discovery, dlopen checkpoint, ENTRY_CALL=1
+optional timeout-guarded call with zeroed cpu buffer. Mock CI.

@@ -14,9 +14,10 @@ jobs:
           python3 tests/test_census.py
           python3 tests/test_iat_function_report.py
           python3 tests/test_import_matrix.py
-          bash -n tools/lift_pipeline.sh tools/compile_generated.sh
+          bash -n tools/lift_pipeline.sh tools/compile_generated.sh tools/link_entry.sh
           bash tests/test_lift_pipeline_mock.sh
           bash tests/test_compile_generated_mock.sh
+          bash tests/test_link_entry_mock.sh
           mkdir -p /tmp/liftmock && printf "func_1 RECOMP_TODO unresolved\n" > /tmp/liftmock/a.c && python3 tools/lift_summary.py /tmp/liftmock /tmp/liftmock/s.json
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1

@@ -108,12 +108,23 @@ Phase B — M1/M2 qualification:
 - ✅ Compile-integration script (`tools/compile_generated.sh`, mock
   test CI): parallel ARM64 compile of generated chunks on Termux,
   resume skips compiled, error-kind + TODO-kind counts,
-  `compile-summary.json` only sent back. Real compile run ⬜
+  `compile-summary.json` only sent back.
+- ✅ **Whole-image compile COMPLETE (owner phone, 2026-12-25):**
+  chunks **179/179 compiled, 0 failed** (guest-TEB gs: patch,
+  -O0), TODO **478** triaged: div/idiv 128-bit numerator kinds
+  dominate + pmulld xmm; error_kinds empty, stop `complete`.
+- ✅ Link+entry checkpoint script (`tools/link_entry.sh`, mock CI):
+  link objects to shared lib, defined/undefined census, entry-RVA
+  `0x4492134` symbol discovery, dlopen checkpoint, optional
+  `ENTRY_CALL=1` guarded call, TODO macro/kind probe,
+  `link-summary.json` only. Real link run ⬜
 - ⬜ Caller-path tracing (`path_class` still unknown for all imports)
-- ⬜ Gate B — **CONDITIONAL HOLD**: lift closure proven (179/179,
-  unresolved 0), differential 46/46, VEX/x87/GS small; Gate B PASS
-  still needs generated-chunk compile result + TODO-kind triage.
-  No protection bypass used or needed so far.
+- ✅ **Gate B PASS (2026-12-25):** representative+whole-image lift
+  compiles ARM64 (179/179, 0 failed), differential 46/46, required
+  semantics known (VEX 19/x87 269/GS 136; TODO 478 = div/idiv/pmulld
+  helper gaps, explicit not silent), unresolved 0/explicit, no
+  protection bypass used or needed. PASS = lifter qualification
+  only; link/entry/title (D4/D5) still ⬜, TODO helpers still ⬜.
 
 Phases C–I prep (owner order 2026-12-25: all steps except lift testing,
 parallel; prep only, gates unchanged):
