@@ -7,6 +7,7 @@ add_library(dmc5rt STATIC
   src/guest.cpp
   src/win32_shim.cpp
   src/win32_window.cpp
+  src/win32_raw_input.cpp
   src/dx11_vulkan.cpp
   src/input.cpp
   src/audio.cpp
