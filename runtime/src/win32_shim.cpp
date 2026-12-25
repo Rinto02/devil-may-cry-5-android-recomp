@@ -1180,6 +1180,7 @@ void register_win32_shims() {
   register_shim("kernel32.dll", "SetProcessAffinityMask", s_set_process_affinity);
   register_shim("kernel32.dll", "ExitProcess", s_exit_process);
   register_batch3_shims();
+  register_batch4_shims();
   register_msvcp_shims();
   register_user32_window_shims();
   register_user32_raw_input_shims();

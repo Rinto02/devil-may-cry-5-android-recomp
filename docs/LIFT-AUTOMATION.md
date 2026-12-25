@@ -14,12 +14,23 @@ cd ~/dmc5
 git pull
 bash tools/lift_pipeline.sh /sdcard/Download/DevilMayCry5.exe
 ```
-Stage 1 counts (skipped, already done), stage 2 disasm64 catalog
-(minutes), stage 3 lift 1000 funcs/chunk, 10 chunks/run, 600s/chunk.
-Stop conditions: RAM available <800MB or thermal >40C stops before
-next chunk; rerun same command to resume. Charger + cool phone.
-Send only `~/dmc5-lift-local/insn-counts.json` + `lift-summary.json`
-(chunks_done/total, catalog_functions, TODO/unresolved counts).
+Stage 1 counts, stage 2 disasm64 catalog, stage 3 lift
+1000 funcs/chunk, WORKERS=8 parallel, all chunks one run, resume
+skips finished. RAM/temp log-only, no guard (owner order).
+**Result 2026-12-25: catalog 178,664, chunks 179/179, TODO 956,
+unresolved 0, complete.**
+Send only `~/dmc5-lift-local/insn-counts.json` + `lift-summary.json`.
+
+## Compile integration (next, owner Termux)
+```sh
+cd ~/dmc5
+git pull
+bash tools/compile_generated.sh
+```
+Parallel clang compile of `~/dmc5-lift-local/generated/chunk-*.c`
+to ARM64 objects (resume skips compiled), error-kind + TODO-kind
+classification. Send ONLY `~/dmc5-lift-local/compile-summary.json`;
+generated code/objects/logs stay on phone.
 pcrecomp MIT rev `8988811`, cloned owner-local, not vendored.
 Verified flags: `disasm64.py IMAGE -o catalog.json --funcs-txt funcs.txt`;
 `lift64_cpu.py PE funcs.txt out.c ADDR_HEX...` (no flags).

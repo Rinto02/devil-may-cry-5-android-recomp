@@ -10,6 +10,7 @@ namespace dmc5rt {
 void register_win32_shims();
 void register_msvcp_shims();
 void register_batch3_shims();  // Phase F batch 3 (kernel32/crt/dxgi/d3d11)
+void register_batch4_shims();  // Phase F batch 4 (sockets/winhttp/steam/ags/eh)
 // CloseHandle fallback for batch-3 handles (files/find/thread objects).
 bool batch3_close_handle(uint64_t handle);
 // Thread-local Win32 last-error shared by the shims (GetLastError /

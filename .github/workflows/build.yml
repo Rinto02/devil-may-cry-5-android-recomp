@@ -14,8 +14,9 @@ jobs:
           python3 tests/test_census.py
           python3 tests/test_iat_function_report.py
           python3 tests/test_import_matrix.py
-          bash -n tools/lift_pipeline.sh
+          bash -n tools/lift_pipeline.sh tools/compile_generated.sh
           bash tests/test_lift_pipeline_mock.sh
+          bash tests/test_compile_generated_mock.sh
           mkdir -p /tmp/liftmock && printf "func_1 RECOMP_TODO unresolved\n" > /tmp/liftmock/a.c && python3 tools/lift_summary.py /tmp/liftmock /tmp/liftmock/s.json
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1
@@ -49,7 +50,7 @@ jobs:
           g++ -std=c++17 -Iruntime/include tests/lift_phaseb_differential_test.cpp \
             -Lbuild -ldmc5rt -o build/lift_phaseb_differential_test
           ./build/lift_phaseb_differential_test
-          for t in shim_batch shim_batch2 shim_batch3 vulkan_clear gen_loader audio_save; do
+          for t in shim_batch shim_batch2 shim_batch3 shim_batch4 vulkan_clear gen_loader audio_save; do
             g++ -std=c++17 -Wall -Wextra -Iruntime/include tests/${t}_host_test.cpp \
               -Lbuild -ldmc5rt -o build/${t}_host_test
             ./build/${t}_host_test

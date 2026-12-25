@@ -86,7 +86,7 @@ Phase B — M1/M2 qualification:
   RVA `0x27fd840` Raw Input cleanup order, RVA `0x2802900`
   raw-input scan + register + TLS gs:[0x58] static-init guard tail
   (whole function, ret 0x2802abd). No game assembly/code in repo.
-  pcrecomp itself still not executed ⬜
+  pcrecomp executed on owner phone 2026-12-25 (below) ✅
 - ✅ Lift automation pipeline prepared (`tools/lift_pipeline.sh`,
   `tools/lift_summary.py`, CI mock test): owner-local pcrecomp
   rev `8988811`, SHA fail-fast, objdump VEX/x87/GS counts, summary
@@ -100,9 +100,20 @@ Phase B — M1/M2 qualification:
   `lift64_cpu.py PE funcs.txt out.c ADDR...`, 1000 funcs/chunk,
   10 chunks/run, 600s/chunk timeout, RAM/temp log-only (no guard, owner order), resume
   skips finished chunks, summary TODO/unresolved/chunks. Mock test CI.
-  Real disasm+lift run on owner phone ⬜
+- ✅ **Whole-image lift COMPLETE (owner phone, 2026-12-25):**
+  catalog **178,664** functions, chunks **179/179**, generated files
+  179, **TODO 956**, **unresolved 0**, stop_reason `complete`
+  (WORKERS=8 parallel, no guard). Generated code stays on phone.
+  TODO 956 = lifter gaps to classify at compile time, not zero-risk.
+- ✅ Compile-integration script (`tools/compile_generated.sh`, mock
+  test CI): parallel ARM64 compile of generated chunks on Termux,
+  resume skips compiled, error-kind + TODO-kind counts,
+  `compile-summary.json` only sent back. Real compile run ⬜
 - ⬜ Caller-path tracing (`path_class` still unknown for all imports)
-- ⬜ Gate B — **HOLD**; Phase C must not start before Gate B evidence
+- ⬜ Gate B — **CONDITIONAL HOLD**: lift closure proven (179/179,
+  unresolved 0), differential 46/46, VEX/x87/GS small; Gate B PASS
+  still needs generated-chunk compile result + TODO-kind triage.
+  No protection bypass used or needed so far.
 
 Phases C–I prep (owner order 2026-12-25: all steps except lift testing,
 parallel; prep only, gates unchanged):
@@ -134,13 +145,22 @@ parallel; prep only, gates unchanged):
   creation E_NOTIMPL until Vulkan backend). 104-check host test
   (`shim_batch3`). Remaining: WS2_32 25, amd_ags 15, WINHTTP 13,
   steam_api64 12, kernel32 process/toolhelp 7, VCRUNTIME EH/setjmp 7,
-  ole32/HID/SETUPAPI/IPHLPAPI/MFPlat/d3d12/MSVCP id data symbols ⬜.
+  ole32/HID/SETUPAPI/IPHLPAPI/MFPlat/d3d12/MSVCP id data symbols.
+- ✅ Phase F batch 4: remaining 104 registered (**553/553 exact
+  pairs, 0 missing**) — WS2_32 real POSIX sockets (loopback tested),
+  WinHTTP/Steam offline honest failure, AMD AGS failure codes,
+  kernel32 process/toolhelp self snapshot, VCRUNTIME EH/setjmp/
+  longjmp, HID/SetupAPI/IPHLPAPI/MF/DInput/D3D12/OLE honest errors,
+  OLEAUT32 BSTR, MSVCP ctype id. 75-check host test (`shim_batch4`).
+  Registered != semantics-validated for every path; caller tracing
+  and device proof still ⬜.
 - ✅ Lift pipeline parallel: WORKERS=8 (xargs -P) chunk lift, resume
   skips finished chunks, progress rate func/min + ETA log, MAX_CHUNKS
   default all; mock test proves max concurrency >= 2.
 - ✅ Phase G prep: audio ring buffer + atomic private save write/read
   (host test); AAudio device open, save import/export UI, remap ⬜.
-- ⬜ Phase H title / Phase I gameplay: need lift output + device proof.
+- ⬜ Phase H title / Phase I gameplay: lift output done; need compile
+  + link + entry run + device proof.
 
 ## 3. Work sequence and gates
 
