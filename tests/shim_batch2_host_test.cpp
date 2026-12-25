@@ -1,0 +1,158 @@
+// Phase F batch 2: USER32 remaining + MSVCP140 iostream semantics.
+#include "dmc5rt/guest.h"
+#include "dmc5rt/win32_shim.h"
+#include "dmc5rt/window.h"
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+using namespace dmc5rt;
+static GuestCtx ctx;
+static int checks = 0, fails = 0;
+#define CHECK(c) do { checks++; if (!(c)) { fails++; \
+  std::printf("FAIL %d: %s\n", __LINE__, #c); } } while (0)
+static uint64_t call(const char* dll, const char* name, uint64_t a=0,
+                     uint64_t b=0, uint64_t c=0, uint64_t d=0) {
+  ShimFn fn = find_shim(dll, name);
+  if (!fn) { checks++; fails++; std::printf("FAIL missing %s!%s\n", dll, name); return 0; }
+  ctx.gpr[RCX]=a; ctx.gpr[RDX]=b; ctx.gpr[8]=c; ctx.gpr[9]=d; fn(ctx);
+  return ctx.gpr[RAX];
+}
+static void put16(uint64_t at, const char* s) {
+  for (size_t i=0;;i++){ guest_write(ctx, at+i*2, (uint16_t)s[i]); if(!s[i]) break; }
+}
+enum : uint64_t { A=0x2000,B=0x2400,C=0x2800,D=0x2C00,E=0x3000,F=0x3400 };
+int main() {
+  if (!guest_init(ctx, 4<<20)) return 1;
+  ctx.image_base = 0x140000000ull; ctx.gpr[RSP] = 0x8000;
+  register_win32_shims(); reset_virtual_windows_for_test();
+  const char* U = "user32.dll"; const char* M = "msvcp140.dll";
+  // Register class + create window at (100,50) 800x600 via existing shims.
+  std::memset(ctx.mem+A,0,128); guest_write(ctx,A,(uint32_t)80);
+  put16(B,"Cls"); guest_write(ctx,A+64,B);
+  CHECK(call(U,"RegisterClassExW",A)!=0);
+  put16(C,"Cls"); put16(D,"Title");
+  guest_write(ctx,0x8000+0x28,(uint64_t)100); guest_write(ctx,0x8000+0x30,(uint64_t)50);
+  guest_write(ctx,0x8000+0x38,(uint64_t)800); guest_write(ctx,0x8000+0x40,(uint64_t)600);
+  guest_write(ctx,0x8000+0x48,(uint64_t)0); guest_write(ctx,0x8000+0x50,(uint64_t)0);
+  guest_write(ctx,0x8000+0x58,(uint64_t)0);
+  uint64_t hwnd = call(U,"CreateWindowExW",0,C,D,0x10cf0000);
+  CHECK(hwnd!=0);
+  // Coordinates round-trip.
+  guest_write(ctx,E,(int32_t)150); guest_write(ctx,E+4,(int32_t)80);
+  CHECK(call(U,"ScreenToClient",hwnd,E)==1);
+  int32_t x=0,y=0; guest_read(ctx,E,x); guest_read(ctx,E+4,y);
+  CHECK(x==50 && y==30);
+  CHECK(call(U,"ClientToScreen",hwnd,E)==1);
+  guest_read(ctx,E,x); guest_read(ctx,E+4,y); CHECK(x==150 && y==80);
+  CHECK(call(U,"ScreenToClient",0xdead,E)==0);
+  // Cursor + clip + show count.
+  CHECK(call(U,"SetCursorPos",10,20)==1);
+  CHECK(call(U,"GetCursorPos",E)==1);
+  guest_read(ctx,E,x); guest_read(ctx,E+4,y); CHECK(x==10&&y==20);
+  guest_write(ctx,E,(int32_t)0); guest_write(ctx,E+4,(int32_t)0);
+  guest_write(ctx,E+8,(int32_t)5); guest_write(ctx,E+12,(int32_t)5);
+  CHECK(call(U,"ClipCursor",E)==1);
+  call(U,"SetCursorPos",100,100); call(U,"GetCursorPos",F);
+  guest_read(ctx,F,x); guest_read(ctx,F+4,y); CHECK(x==4&&y==4);
+  CHECK(call(U,"ClipCursor",0)==1);
+  CHECK((int64_t)call(U,"ShowCursor",1)==1);
+  CHECK((int64_t)call(U,"ShowCursor",0)==0);
+  // Props, active/foreground/capture, parent/desktop/enabled/iconic.
+  put16(B,"MyProp"); CHECK(call(U,"SetPropW",hwnd,B,0x1234)==1);
+  CHECK(call(U,"GetPropW",hwnd,B)==0x1234);
+  put16(B,"Nope"); CHECK(call(U,"GetPropW",hwnd,B)==0);
+  CHECK(call(U,"GetDesktopWindow")!=0);
+  CHECK(call(U,"SetActiveWindow",hwnd)==0);
+  CHECK(call(U,"GetActiveWindow")==hwnd);
+  CHECK(call(U,"GetForegroundWindow")==hwnd);
+  CHECK(call(U,"GetParent",hwnd)==0);
+  CHECK(call(U,"IsWindowEnabled",hwnd)==1);
+  CHECK(call(U,"IsIconic",hwnd)==0);
+  CHECK(call(U,"SetCapture",hwnd)==0);
+  CHECK(call(U,"ReleaseCapture")==1);
+  CHECK(call(U,"GetLastActivePopup",hwnd)==hwnd);
+  // Rect helpers + display + workarea.
+  guest_write(ctx,0x8000+0x28,(uint64_t)40);
+  CHECK(call(U,"SetRect",E,1,2,3)==1);
+  int32_t r[4]; for(int i=0;i<4;i++) guest_read(ctx,E+i*4,r[i]);
+  CHECK(r[0]==1&&r[1]==2&&r[2]==3&&r[3]==40);
+  CHECK(call(U,"AdjustWindowRect",E,0x00cf0000,0)==1);
+  for(int i=0;i<4;i++) guest_read(ctx,E+i*4,r[i]);
+  CHECK(r[0]==-7&&r[2]==11&&r[3]==48);  // thick frame 8, caption 32 top
+  CHECK(call(U,"SystemParametersInfoW",0x30,0,E,0)==1);
+  for(int i=0;i<4;i++) guest_read(ctx,E+i*4,r[i]);
+  CHECK(r[2]==2620&&r[3]==1215);
+  std::memset(ctx.mem+E,0,256); guest_write(ctx,E+68,(uint16_t)220);
+  CHECK(call(U,"EnumDisplaySettingsW",0,0xffffffff,E)==1);
+  uint32_t w=0,h=0,f=0; guest_read(ctx,E+172,w); guest_read(ctx,E+176,h);
+  guest_read(ctx,E+184,f); CHECK(w==2620&&h==1215&&f==120);
+  CHECK(call(U,"EnumDisplaySettingsW",0,5,E)==0);
+  // Hooks + map vk + load cursor/icon + messagebox honest fail.
+  uint64_t hook = call(U,"SetWindowsHookExW",13,0x140001000,0,0);
+  CHECK(hook!=0); CHECK(call(U,"CallNextHookEx",hook,0,0,0)==0);
+  CHECK(call(U,"UnhookWindowsHookEx",hook)==1);
+  CHECK(call(U,"UnhookWindowsHookEx",hook)==0);
+  CHECK(call(U,"MapVirtualKeyW",'A',2)=='A');
+  CHECK(call(U,"MapVirtualKeyW",0x1b,0)==1);
+  CHECK(call(U,"LoadCursorW",0,32512)!=0);
+  CHECK(call(U,"LoadIconW",0,32512)!=0);
+  put16(B,"hi"); CHECK(call(U,"MessageBoxW",0,B,B,0)==0);
+  // SendInput keyboard -> key state + queue.
+  std::memset(ctx.mem+E,0,40); guest_write(ctx,E,(uint32_t)1);
+  guest_write(ctx,E+8,(uint16_t)'W'); guest_write(ctx,E+12,(uint32_t)0);
+  CHECK(call(U,"SendInput",1,E,40)==1);
+  CHECK(call(U,"GetAsyncKeyState",'W')==0x8000);
+  CHECK((call(U,"GetKeyState",'W')&0x8001)==0x8001);
+  guest_write(ctx,E+12,(uint32_t)2);
+  CHECK(call(U,"SendInput",1,E,40)==1);
+  CHECK(call(U,"GetAsyncKeyState",'W')==0);
+  CHECK(call(U,"SendInput",1,E,10)==0);
+  // MSVCP streambuf wchar: setg/sgetc/snextc/xsgetn/gbump.
+  const uint64_t buf1=0x5000, ios1=0x5100, data=0x6000, out=0x6800;
+  put16(data,"3.5x");
+  call(M,"??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",buf1);
+  call(M,"?setg@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z",
+       buf1,data,data,data+8);
+  CHECK(call(M,"?gptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ",buf1)==data);
+  CHECK(call(M,"?sgetc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAGXZ",buf1)=='3');
+  CHECK(call(M,"?snextc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAGXZ",buf1)=='.');
+  CHECK(call(M,"?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z",
+             buf1,out,10)==3);  // ".5x" remaining after snextc consumed '3'
+  CHECK(call(M,"?sgetc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAGXZ",buf1)
+        ==(uint64_t)-1);
+  // Put area: setp/sputc/sputn/pptr.
+  call(M,"?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W0@Z",
+       buf1,out,out+16);
+  CHECK(call(M,"?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z",buf1,'Q')=='Q');
+  put16(data,"ab");
+  CHECK(call(M,"?sputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA_JPEB_W_J@Z",
+             buf1,data,2)==2);
+  CHECK(call(M,"?pptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ",buf1)==out+6);
+  uint16_t ch=0; guest_read(ctx,out,ch); CHECK(ch=='Q');
+  // ios state/precision/width/flags/extract double.
+  call(M,"??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z",ios1,buf1,0);
+  CHECK(call(M,"?rdbuf@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBAPEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@2@XZ",ios1)==buf1);
+  CHECK(call(M,"?good@ios_base@std@@QEBA_NXZ",ios1)==1);
+  CHECK(call(M,"?precision@ios_base@std@@QEAA_J_J@Z",ios1,9)==6);
+  CHECK(call(M,"?width@ios_base@std@@QEAA_J_J@Z",ios1,12)==0);
+  CHECK(call(M,"?width@ios_base@std@@QEBA_JXZ",ios1)==12);
+  uint64_t fl=call(M,"?flags@ios_base@std@@QEBAHXZ",ios1);
+  CHECK(call(M,"?unsetf@ios_base@std@@QEAAXH@Z",ios1,1)==fl);
+  put16(data," 2.25z");
+  call(M,"?setg@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z",
+       buf1,data,data,data+12);
+  CHECK(call(M,"??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAN@Z",
+             ios1,out)==ios1);
+  double dv=0; guest_read(ctx,out,dv); CHECK(std::fabs(dv-2.25)<1e-9);
+  call(M,"?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z",ios1,2,0);
+  CHECK(call(M,"?fail@ios_base@std@@QEBA_NXZ",ios1)==1);
+  CHECK(call(M,"??Bios_base@std@@QEBA_NXZ",ios1)==0);
+  // ctype + lockit.
+  CHECK(call(M,"?is@?$ctype@D@std@@QEBA_NFD@Z",0x5200,0x18,'A')==1);
+  CHECK(call(M,"?is@?$ctype@D@std@@QEBA_NFD@Z",0x5200,0x01,' ')==1);
+  call(M,"??0_Lockit@std@@QEAA@H@Z",0x5300,0);
+  call(M,"??1_Lockit@std@@QEAA@XZ",0x5300);
+  std::printf("[shim-batch2] %d checks, %d fails\n", checks, fails);
+  return fails ? 1 : 0;
+}

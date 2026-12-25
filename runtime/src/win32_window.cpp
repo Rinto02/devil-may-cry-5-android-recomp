@@ -1,5 +1,6 @@
 #include "dmc5rt/window.h"
 #include "dmc5rt/log.h"
+#include "dmc5rt/win32_shim.h"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -43,6 +44,7 @@ struct VirtualWindow {
   uint32_t ex_style = 0;
   int32_t x = 0, y = 0, width = 0, height = 0;
   bool visible = false;
+  std::unordered_map<std::string, uint64_t> props;
 };
 struct VirtualMessage {
   uint64_t hwnd = 0;
@@ -60,6 +62,17 @@ std::unordered_map<uint64_t, VirtualWindow> g_windows;
 std::deque<VirtualMessage> g_messages;
 std::atomic<uint64_t> g_next_window{kFirstWindowHandle};
 std::atomic<uint16_t> g_next_atom{kFirstClassAtom};
+// Phase F batch 2 USER32 state: cursor, keys, focus/capture, hooks.
+int32_t g_cursor_x = 0, g_cursor_y = 0;
+int32_t g_cursor_show = 0;
+uint64_t g_capture = 0, g_active = 0, g_foreground = 0;
+bool g_clip = false; int32_t g_clip_rect[4] = {0,0,0,0};
+uint8_t g_key_down[256] = {}; uint8_t g_key_toggled[256] = {};
+struct Hook { uint64_t proc = 0; int32_t id = 0; };
+std::unordered_map<uint64_t, Hook> g_hooks;
+uint64_t g_next_hook = 0x71000000ull;
+constexpr uint64_t kDesktop = 0x7000ffffull;
+constexpr int32_t kDisplayW = 2620, kDisplayH = 1215;  // owner panel (D3 proof)
 
 std::string utf8_ascii(GuestCtx& c, uint64_t address) {
   std::string out;
@@ -393,10 +406,276 @@ void s_set_window_pos(GuestCtx& c) {
   }
   c.gpr[RAX] = 1;
 }
+void s_call_window_proc_shim(GuestCtx& c) {  // (proc,hwnd,msg,wparam,lparam)
+  uint64_t lparam = 0;
+  if (!stack_arg(c, 0x28, lparam)) { c.gpr[RAX] = 0; return; }
+  c.gpr[RAX] = call_window_proc(c, c.gpr[RCX],
+      VirtualMessage{c.gpr[RDX], (uint32_t)c.gpr[8], c.gpr[9], lparam});
+}
+// --- Phase F batch 2: remaining USER32 imports, stateful semantics ---
+bool read_point(GuestCtx& c, uint64_t at, int32_t& x, int32_t& y) {
+  return guest_read(c, at, x) && guest_read(c, at + 4, y);
+}
+bool write_point(GuestCtx& c, uint64_t at, int32_t x, int32_t y) {
+  return guest_write(c, at, x) && guest_write(c, at + 4, y);
+}
+void s_screen_to_client(GuestCtx& c) {
+  int32_t x = 0, y = 0;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  auto it = g_windows.find(c.gpr[RCX]);
+  if (it == g_windows.end() || !read_point(c, c.gpr[RDX], x, y)) { c.gpr[RAX] = 0; return; }
+  c.gpr[RAX] = write_point(c, c.gpr[RDX], x - it->second.x, y - it->second.y) ? 1 : 0;
+}
+void s_client_to_screen(GuestCtx& c) {
+  int32_t x = 0, y = 0;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  auto it = g_windows.find(c.gpr[RCX]);
+  if (it == g_windows.end() || !read_point(c, c.gpr[RDX], x, y)) { c.gpr[RAX] = 0; return; }
+  c.gpr[RAX] = write_point(c, c.gpr[RDX], x + it->second.x, y + it->second.y) ? 1 : 0;
+}
+void s_get_cursor_pos(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  c.gpr[RAX] = write_point(c, c.gpr[RCX], g_cursor_x, g_cursor_y) ? 1 : 0;
+}
+void s_set_cursor_pos(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_cursor_x = (int32_t)c.gpr[RCX]; g_cursor_y = (int32_t)c.gpr[RDX];
+  if (g_clip) {
+    g_cursor_x = std::max(g_clip_rect[0], std::min(g_cursor_x, g_clip_rect[2] - 1));
+    g_cursor_y = std::max(g_clip_rect[1], std::min(g_cursor_y, g_clip_rect[3] - 1));
+  }
+  c.gpr[RAX] = 1;
+}
+void s_clip_cursor(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!c.gpr[RCX]) { g_clip = false; c.gpr[RAX] = 1; return; }
+  int32_t r[4];
+  for (int i = 0; i < 4; i++)
+    if (!guest_read(c, c.gpr[RCX] + i * 4, r[i])) { c.gpr[RAX] = 0; return; }
+  std::copy(std::begin(r), std::end(r), g_clip_rect);
+  g_clip = true; c.gpr[RAX] = 1;
+}
+void s_show_cursor(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_cursor_show += (int32_t)c.gpr[RCX] ? 1 : -1;
+  c.gpr[RAX] = (uint64_t)(int64_t)g_cursor_show;
+}
+void s_async_key(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  uint64_t vk = c.gpr[RCX] & 0xff;
+  c.gpr[RAX] = g_key_down[vk] ? 0x8000 : 0;
+}
+void s_key_state(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  uint64_t vk = c.gpr[RCX] & 0xff;
+  c.gpr[RAX] = (g_key_down[vk] ? 0x8000 : 0) | (g_key_toggled[vk] ? 1 : 0);
+}
+void s_system_params(GuestCtx& c) {  // (action,param,pvParam,winini)
+  uint32_t action = (uint32_t)c.gpr[RCX];
+  if (action == 0x0030) {  // SPI_GETWORKAREA
+    c.gpr[RAX] = write_rect(c, c.gpr[8], 0, 0, kDisplayW, kDisplayH) ? 1 : 0;
+  } else if (action == 0x0003) {  // SPI_GETBEEP
+    c.gpr[RAX] = guest_write(c, c.gpr[8], (uint32_t)0) ? 1 : 0;
+  } else if (action == 0x0068) {  // SPI_GETMOUSESPEED
+    c.gpr[RAX] = guest_write(c, c.gpr[8], (uint32_t)10) ? 1 : 0;
+  } else { set_last_error(87); c.gpr[RAX] = 0; }
+}
+void s_enum_display(GuestCtx& c) {  // (device,modeNum,DEVMODEW*)
+  if ((uint32_t)c.gpr[RDX] != 0 && (uint32_t)c.gpr[RDX] != 0xffffffffu) {
+    set_last_error(87); c.gpr[RAX] = 0; return;
+  }
+  uint64_t dm = c.gpr[8];
+  uint16_t size = 0;
+  if (!guest_read(c, dm + 68, size) || size < 156) { c.gpr[RAX] = 0; return; }
+  // DEVMODEW x64: dmSize@68 dmDriverExtra@70 dmFields@72, position@76,
+  // dmPelsWidth@172 dmPelsHeight@176 dmDisplayFrequency@184 (dmSize>=188
+  // for frequency; write only within declared size).
+  bool ok = guest_write(c, dm + 72, (uint32_t)0x000c0000u) &&  // WIDTH|HEIGHT
+            guest_write(c, dm + 172, (uint32_t)kDisplayW) &&
+            guest_write(c, dm + 176, (uint32_t)kDisplayH);
+  if (ok && size >= 188) ok = guest_write(c, dm + 184, (uint32_t)120);
+  c.gpr[RAX] = ok ? 1 : 0;
+}
+void s_adjust_rect(GuestCtx& c) {  // (rect,style,menu) no caption metrics model:
+  int32_t r[4];                    // border = WS_BORDER/THICKFRAME frame 8px
+  for (int i = 0; i < 4; i++)
+    if (!guest_read(c, c.gpr[RCX] + i * 4, r[i])) { c.gpr[RAX] = 0; return; }
+  uint32_t style = (uint32_t)c.gpr[RDX];
+  int32_t frame = (style & 0x00040000u) ? 8 : ((style & 0x00800000u) ? 1 : 0);
+  int32_t caption = (style & 0x00c00000u) == 0x00c00000u ? 32 : 0;
+  int32_t menu = c.gpr[8] ? 20 : 0;
+  c.gpr[RAX] = write_rect(c, c.gpr[RCX], r[0] - frame, r[1] - frame - caption - menu,
+                          r[2] + frame, r[3] + frame) ? 1 : 0;
+}
+void s_set_rect(GuestCtx& c) {
+  uint64_t bottom = 0;
+  if (!stack_arg(c, 0x28, bottom)) { c.gpr[RAX] = 0; return; }
+  c.gpr[RAX] = write_rect(c, c.gpr[RCX], (int32_t)c.gpr[RDX], (int32_t)c.gpr[8],
+                          (int32_t)c.gpr[9], (int32_t)bottom) ? 1 : 0;
+}
+void s_set_prop(GuestCtx& c) {
+  std::string name = fold(utf8_ascii(c, c.gpr[RDX]));
+  std::lock_guard<std::mutex> lock(g_mutex);
+  auto it = g_windows.find(c.gpr[RCX]);
+  if (it == g_windows.end() || name.empty()) { c.gpr[RAX] = 0; return; }
+  it->second.props[name] = c.gpr[8];
+  c.gpr[RAX] = 1;
+}
+void s_get_prop(GuestCtx& c) {
+  std::string name = fold(utf8_ascii(c, c.gpr[RDX]));
+  std::lock_guard<std::mutex> lock(g_mutex);
+  auto it = g_windows.find(c.gpr[RCX]);
+  if (it == g_windows.end()) { c.gpr[RAX] = 0; return; }
+  auto p = it->second.props.find(name);
+  c.gpr[RAX] = p == it->second.props.end() ? 0 : p->second;
+}
+void s_set_dlg_text(GuestCtx& c) {  // (dlg,id,text): child title by id
+  std::string text = utf8_ascii(c, c.gpr[8]);
+  std::lock_guard<std::mutex> lock(g_mutex);
+  for (auto& kv : g_windows)
+    if (kv.second.parent == c.gpr[RCX] && kv.second.id == c.gpr[RDX]) {
+      kv.second.title = text; c.gpr[RAX] = 1; return;
+    }
+  auto it = g_windows.find(c.gpr[RCX]);
+  if (it != g_windows.end()) { it->second.title = text; c.gpr[RAX] = 1; return; }
+  c.gpr[RAX] = 0;
+}
+void s_desktop(GuestCtx& c) { c.gpr[RAX] = kDesktop; }
+void s_foreground(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  c.gpr[RAX] = g_foreground ? g_foreground : g_active;
+}
+void s_active(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex); c.gpr[RAX] = g_active;
+}
+void s_set_active(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_windows.count(c.gpr[RCX])) { c.gpr[RAX] = 0; return; }
+  c.gpr[RAX] = g_active; g_active = g_foreground = c.gpr[RCX];
+}
+void s_parent(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  auto it = g_windows.find(c.gpr[RCX]);
+  c.gpr[RAX] = it == g_windows.end() ? 0 : it->second.parent;
+}
+void s_get_window(GuestCtx& c) {  // GW_HWNDNEXT=2 PREV=3 OWNER=4 CHILD=5
+  std::lock_guard<std::mutex> lock(g_mutex);
+  uint32_t cmd = (uint32_t)c.gpr[RDX];
+  auto it = g_windows.find(c.gpr[RCX]);
+  if (it == g_windows.end()) { c.gpr[RAX] = 0; return; }
+  if (cmd == 4) { c.gpr[RAX] = it->second.parent; return; }
+  if (cmd == 5) {
+    for (auto& kv : g_windows)
+      if (kv.second.parent == c.gpr[RCX]) { c.gpr[RAX] = kv.first; return; }
+    c.gpr[RAX] = 0; return;
+  }
+  bool past = false;
+  for (auto& kv : g_windows) {
+    if (past && kv.second.parent == it->second.parent) { c.gpr[RAX] = kv.first; return; }
+    if (kv.first == c.gpr[RCX]) past = true;
+  }
+  c.gpr[RAX] = 0;
+}
+void s_last_active_popup(GuestCtx& c) { c.gpr[RAX] = c.gpr[RCX]; }
+void s_is_iconic(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  auto it = g_windows.find(c.gpr[RCX]);
+  c.gpr[RAX] = it != g_windows.end() && (it->second.style & 0x20000000u) ? 1 : 0;
+}
+void s_is_enabled(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  auto it = g_windows.find(c.gpr[RCX]);
+  c.gpr[RAX] = it != g_windows.end() && !(it->second.style & 0x08000000u) ? 1 : 0;
+}
+void s_set_capture(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_windows.count(c.gpr[RCX])) { c.gpr[RAX] = 0; return; }
+  c.gpr[RAX] = g_capture; g_capture = c.gpr[RCX];
+}
+void s_release_capture(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  c.gpr[RAX] = g_capture ? 1 : 0; g_capture = 0;
+}
+void s_load_cursor(GuestCtx& c) {  // pseudo handle by resource id/name hash
+  c.gpr[RAX] = 0x72000000ull | (c.gpr[RDX] & 0xffff);
+}
+void s_load_icon(GuestCtx& c) { c.gpr[RAX] = 0x73000000ull | (c.gpr[RDX] & 0xffff); }
+void s_message_box(GuestCtx& c) {  // no UI yet: honest failure, log text
+  DMC5RT_LOG("dmc5rt", ("[user32] MessageBoxW (no UI): " +
+             utf8_ascii(c, c.gpr[RDX])).c_str());
+  set_last_error(87); c.gpr[RAX] = 0;
+}
+void s_set_hook(GuestCtx& c) {  // (id,proc,instance,thread)
+  std::lock_guard<std::mutex> lock(g_mutex);
+  uint64_t h = g_next_hook += 0x10;
+  g_hooks[h] = Hook{c.gpr[RDX], (int32_t)c.gpr[RCX]};
+  c.gpr[RAX] = h;
+}
+void s_unhook(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  c.gpr[RAX] = g_hooks.erase(c.gpr[RCX]) ? 1 : 0;
+}
+void s_call_next_hook(GuestCtx& c) {  // (hook,code,wparam,lparam): chain end
+  c.gpr[RAX] = 0;
+}
+void s_map_vk(GuestCtx& c) {  // (code,mapType) VK<->scan for common keys
+  uint32_t code = (uint32_t)c.gpr[RCX], type = (uint32_t)c.gpr[RDX];
+  static const uint8_t vk2scan[256] = {};
+  (void)vk2scan;
+  // Letters/digits: VK = ASCII; scan codes differ, use identity for
+  // MAPVK_VK_TO_CHAR(2)/CHAR_TO_VK(3) subset, 0 = unmapped otherwise.
+  if (type == 2 || type == 3) {
+    c.gpr[RAX] = (code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') ||
+                 code == 0x20 ? code : 0;
+  } else if (type == 0) {  // VK_TO_VSC: ESC=1, space=0x39, enter=0x1c
+    c.gpr[RAX] = code == 0x1b ? 1 : code == 0x20 ? 0x39 : code == 0x0d ? 0x1c : 0;
+  } else if (type == 1) {
+    c.gpr[RAX] = code == 1 ? 0x1b : code == 0x39 ? 0x20 : code == 0x1c ? 0x0d : 0;
+  } else c.gpr[RAX] = 0;
+}
+void s_send_input(GuestCtx& c) {  // (count, INPUT*, size) x64 INPUT=40 bytes
+  uint32_t count = (uint32_t)c.gpr[RCX];
+  uint32_t size = (uint32_t)c.gpr[8];
+  if (size < 40) { set_last_error(87); c.gpr[RAX] = 0; return; }
+  uint32_t done = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    uint64_t at = c.gpr[RDX] + (uint64_t)i * size;
+    uint32_t type = 0;
+    if (!guest_read(c, at, type)) break;
+    if (type == 1) {  // INPUT_KEYBOARD: wVk@8 wScan@10 dwFlags@12
+      uint16_t vk = 0; uint32_t flags = 0;
+      guest_read(c, at + 8, vk); guest_read(c, at + 12, flags);
+      bool up = flags & 2;
+      { std::lock_guard<std::mutex> lock(g_mutex);
+        if (vk < 256) { g_key_down[vk] = up ? 0 : 1; if (!up) g_key_toggled[vk] ^= 1; } }
+      enqueue(VirtualMessage{g_active, up ? WM_KEYUP : WM_KEYDOWN, vk, 0});
+      done++;
+    } else if (type == 0) {  // INPUT_MOUSE: dx@8 dy@12 mouseData@16 flags@20
+      int32_t dx = 0, dy = 0; uint32_t flags = 0;
+      guest_read(c, at + 8, dx); guest_read(c, at + 12, dy);
+      guest_read(c, at + 20, flags);
+      { std::lock_guard<std::mutex> lock(g_mutex);
+        if (flags & 0x8000) { g_cursor_x = dx * kDisplayW / 65535;
+                              g_cursor_y = dy * kDisplayH / 65535; }
+        else { g_cursor_x += dx; g_cursor_y += dy; } }
+      if (flags & 0x0002) enqueue(VirtualMessage{g_active, WM_LBUTTONDOWN, 1, 0});
+      if (flags & 0x0004) enqueue(VirtualMessage{g_active, WM_LBUTTONUP, 0, 0});
+      if (flags & 0x0008) enqueue(VirtualMessage{g_active, WM_RBUTTONDOWN, 2, 0});
+      if (flags & 0x0010) enqueue(VirtualMessage{g_active, WM_RBUTTONUP, 0, 0});
+      done++;
+    } else break;
+  }
+  c.gpr[RAX] = done;
+}
 }  // namespace
 
 bool post_virtual_message(uint64_t hwnd, uint32_t message,
                           uint64_t wparam, uint64_t lparam) {
+  if ((message == WM_KEYDOWN || message == WM_KEYUP) && wparam < 256) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_key_down[wparam] = message == WM_KEYDOWN ? 1 : 0;
+    if (message == WM_KEYDOWN) g_key_toggled[wparam] ^= 1;
+  }
   if (hwnd) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_windows.count(hwnd)) return false;
@@ -412,6 +691,11 @@ void reset_virtual_windows_for_test() {
   g_messages.clear();
   g_next_window.store(kFirstWindowHandle);
   g_next_atom.store(kFirstClassAtom);
+  g_cursor_x = g_cursor_y = g_cursor_show = 0;
+  g_capture = g_active = g_foreground = 0; g_clip = false;
+  std::memset(g_key_down, 0, sizeof(g_key_down));
+  std::memset(g_key_toggled, 0, sizeof(g_key_toggled));
+  g_hooks.clear(); g_next_hook = 0x71000000ull;
 }
 
 void register_user32_window_shims() {
@@ -439,6 +723,41 @@ void register_user32_window_shims() {
   register_shim("user32.dll", "GetWindowRect", s_get_window_rect);
   register_shim("user32.dll", "GetClientRect", s_get_client_rect);
   register_shim("user32.dll", "SetWindowPos", s_set_window_pos);
+  register_shim("user32.dll", "ScreenToClient", s_screen_to_client);
+  register_shim("user32.dll", "ClientToScreen", s_client_to_screen);
+  register_shim("user32.dll", "GetCursorPos", s_get_cursor_pos);
+  register_shim("user32.dll", "SetCursorPos", s_set_cursor_pos);
+  register_shim("user32.dll", "ClipCursor", s_clip_cursor);
+  register_shim("user32.dll", "ShowCursor", s_show_cursor);
+  register_shim("user32.dll", "GetAsyncKeyState", s_async_key);
+  register_shim("user32.dll", "GetKeyState", s_key_state);
+  register_shim("user32.dll", "SystemParametersInfoW", s_system_params);
+  register_shim("user32.dll", "EnumDisplaySettingsW", s_enum_display);
+  register_shim("user32.dll", "AdjustWindowRect", s_adjust_rect);
+  register_shim("user32.dll", "SetRect", s_set_rect);
+  register_shim("user32.dll", "SetPropW", s_set_prop);
+  register_shim("user32.dll", "GetPropW", s_get_prop);
+  register_shim("user32.dll", "SetDlgItemTextW", s_set_dlg_text);
+  register_shim("user32.dll", "GetDesktopWindow", s_desktop);
+  register_shim("user32.dll", "GetForegroundWindow", s_foreground);
+  register_shim("user32.dll", "GetActiveWindow", s_active);
+  register_shim("user32.dll", "SetActiveWindow", s_set_active);
+  register_shim("user32.dll", "GetParent", s_parent);
+  register_shim("user32.dll", "GetWindow", s_get_window);
+  register_shim("user32.dll", "GetLastActivePopup", s_last_active_popup);
+  register_shim("user32.dll", "IsIconic", s_is_iconic);
+  register_shim("user32.dll", "IsWindowEnabled", s_is_enabled);
+  register_shim("user32.dll", "SetCapture", s_set_capture);
+  register_shim("user32.dll", "ReleaseCapture", s_release_capture);
+  register_shim("user32.dll", "LoadCursorW", s_load_cursor);
+  register_shim("user32.dll", "LoadIconW", s_load_icon);
+  register_shim("user32.dll", "MessageBoxW", s_message_box);
+  register_shim("user32.dll", "SetWindowsHookExW", s_set_hook);
+  register_shim("user32.dll", "UnhookWindowsHookEx", s_unhook);
+  register_shim("user32.dll", "CallNextHookEx", s_call_next_hook);
+  register_shim("user32.dll", "MapVirtualKeyW", s_map_vk);
+  register_shim("user32.dll", "SendInput", s_send_input);
+  register_shim("user32.dll", "CallWindowProcW", s_call_window_proc_shim);
   DMC5RT_LOG("dmc5rt", "[user32] virtual windows and message queue registered");
 }
 }  // namespace dmc5rt

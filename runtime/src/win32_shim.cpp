@@ -1003,6 +1003,7 @@ void register_win32_shims() {
   register_shim("kernel32.dll", "WakeConditionVariable", s_condvar_wake);
   register_shim("kernel32.dll", "WakeAllConditionVariable", s_condvar_wake_all);
   register_shim("kernel32.dll", "SleepConditionVariableCS", s_condvar_sleep_cs);
+  register_msvcp_shims();
   register_user32_window_shims();
   register_user32_raw_input_shims();
   DMC5RT_LOG("dmc5rt", "[win32-shim-v5] crt+sync+user32+phaseF shims bound");

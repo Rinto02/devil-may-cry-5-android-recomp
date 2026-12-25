@@ -8,6 +8,7 @@ namespace dmc5rt {
 // xmm0 (low 64 bits of ymm[0]). Guest wchar_t is 16-bit. Unbound imports
 // stay nullptr: the caller logs and stops rather than faking success.
 void register_win32_shims();
+void register_msvcp_shims();
 // Thread-local Win32 last-error shared by the shims (GetLastError /
 // SetLastError). Other runtime code may set it on shim-visible failures.
 void set_last_error(uint32_t error);

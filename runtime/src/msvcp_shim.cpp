@@ -1,0 +1,379 @@
+#include "dmc5rt/win32_shim.h"
+#include "dmc5rt/log.h"
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+// MSVCP140 iostream surface (Phase F batch 2). MSVC object layout is not
+// guessed: per-object state lives host-side keyed by guest `this`, so guest
+// code calling the imported methods gets real streambuf/ios semantics
+// (get/put areas, state bits, width/precision/flags, tie/rdbuf) without us
+// inventing field offsets guest inline code might read. Char (D) and wchar
+// (_W, 16-bit) instantiations share the state; element size differs.
+// Unimplemented MSVCP imports stay unbound (caller logs + stops).
+namespace dmc5rt {
+namespace {
+struct Buf {
+  uint64_t eback = 0, gptr = 0, egptr = 0;
+  uint64_t pbase = 0, pptr = 0, epptr = 0;
+  std::recursive_mutex lock;
+};
+struct Ios {
+  int32_t state = 0;        // goodbit=0 eofbit=1 failbit=2 badbit=4
+  int32_t flags = 0x201;    // skipws | dec (MSVC default fmtflags)
+  int64_t precision = 6;
+  int64_t width = 0;
+  uint64_t tie = 0, rdbuf = 0;
+};
+std::mutex g_m;
+std::unordered_map<uint64_t, Buf*> g_bufs;
+std::unordered_map<uint64_t, Ios> g_ios;
+Buf& buf(uint64_t self) {
+  std::lock_guard<std::mutex> g(g_m);
+  auto it = g_bufs.find(self);
+  if (it == g_bufs.end()) it = g_bufs.emplace(self, new Buf()).first;
+  return *it->second;
+}
+Ios& ios(uint64_t self) {
+  std::lock_guard<std::mutex> g(g_m);
+  return g_ios[self];
+}
+uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
+  if (!c.mem || !size) return 0;
+  if (!c.bump) c.bump = 0x100000;
+  uint64_t at = (c.bump + 15) & ~15ull;
+  if (size > c.mem_size || at > c.mem_size - size) return 0;
+  std::memset(c.mem + at, 0, (size_t)size);
+  c.bump = at + size;
+  return at;
+}
+// --- streambuf core (elem = 1 or 2 bytes) ---
+int64_t sgetc_impl(GuestCtx& c, uint64_t self, int elem) {
+  Buf& b = buf(self);
+  if (b.gptr && b.gptr < b.egptr) {
+    if (elem == 1) { uint8_t v = 0; return guest_read(c, b.gptr, v) ? v : -1; }
+    uint16_t v = 0; return guest_read(c, b.gptr, v) ? v : -1;
+  }
+  return -1;  // underflow() of base streambuf: EOF
+}
+int64_t sbumpc_impl(GuestCtx& c, uint64_t self, int elem) {
+  int64_t v = sgetc_impl(c, self, elem);
+  if (v >= 0) buf(self).gptr += elem;
+  return v;
+}
+void s_buf_ctor(GuestCtx& c) { Buf& b = buf(c.gpr[RCX]); b.eback=b.gptr=b.egptr=b.pbase=b.pptr=b.epptr=0; c.gpr[RAX] = c.gpr[RCX]; }
+void s_buf_dtor(GuestCtx& c) {
+  std::lock_guard<std::mutex> g(g_m);
+  auto it = g_bufs.find(c.gpr[RCX]);
+  if (it != g_bufs.end()) { delete it->second; g_bufs.erase(it); }
+  c.gpr[RAX] = c.gpr[RCX];
+}
+void s_setg(GuestCtx& c) {
+  Buf& b = buf(c.gpr[RCX]);
+  b.eback = c.gpr[RDX]; b.gptr = c.gpr[8]; b.egptr = c.gpr[9];
+  c.gpr[RAX] = 0;
+}
+void s_setp(GuestCtx& c) {  // (first,last)
+  Buf& b = buf(c.gpr[RCX]);
+  b.pbase = b.pptr = c.gpr[RDX]; b.epptr = c.gpr[8];
+  c.gpr[RAX] = 0;
+}
+void s_setp3(GuestCtx& c) {  // (first,next,last) wchar overload
+  Buf& b = buf(c.gpr[RCX]);
+  b.pbase = c.gpr[RDX]; b.pptr = c.gpr[8]; b.epptr = c.gpr[9];
+  c.gpr[RAX] = 0;
+}
+void s_eback(GuestCtx& c) { c.gpr[RAX] = buf(c.gpr[RCX]).eback; }
+void s_gptr(GuestCtx& c) { c.gpr[RAX] = buf(c.gpr[RCX]).gptr; }
+void s_egptr(GuestCtx& c) { c.gpr[RAX] = buf(c.gpr[RCX]).egptr; }
+void s_pptr(GuestCtx& c) { c.gpr[RAX] = buf(c.gpr[RCX]).pptr; }
+void s_epptr(GuestCtx& c) { c.gpr[RAX] = buf(c.gpr[RCX]).epptr; }
+template <int E> void s_gbump_t(GuestCtx& c) {
+  Buf& b = buf(c.gpr[RCX]);
+  b.gptr += (uint64_t)(int64_t)(int32_t)c.gpr[RDX] * E;
+  c.gpr[RAX] = 0;
+}
+template <int E> void s_pninc(GuestCtx& c) {  // _Pninc: return pptr++
+  Buf& b = buf(c.gpr[RCX]);
+  c.gpr[RAX] = b.pptr;
+  if (b.pptr) b.pptr += E;
+}
+template <int E> void s_sgetc(GuestCtx& c) {
+  c.gpr[RAX] = (uint64_t)sgetc_impl(c, c.gpr[RCX], E);
+}
+template <int E> void s_snextc(GuestCtx& c) {
+  if (sbumpc_impl(c, c.gpr[RCX], E) < 0) { c.gpr[RAX] = (uint64_t)-1; return; }
+  c.gpr[RAX] = (uint64_t)sgetc_impl(c, c.gpr[RCX], E);
+}
+template <int E> void s_sputc(GuestCtx& c) {
+  Buf& b = buf(c.gpr[RCX]);
+  if (b.pptr && b.pptr < b.epptr) {
+    bool ok = E == 1 ? guest_write(c, b.pptr, (uint8_t)c.gpr[RDX])
+                     : guest_write(c, b.pptr, (uint16_t)c.gpr[RDX]);
+    if (ok) { b.pptr += E; c.gpr[RAX] = c.gpr[RDX]; return; }
+  }
+  c.gpr[RAX] = (uint64_t)-1;  // overflow() base: EOF
+}
+template <int E> void s_xsgetn(GuestCtx& c) {  // (dst,count) -> copied
+  Buf& b = buf(c.gpr[RCX]);
+  int64_t want = (int64_t)c.gpr[8];
+  int64_t avail = b.gptr && b.egptr > b.gptr ? (int64_t)((b.egptr - b.gptr) / E) : 0;
+  int64_t n = want < avail ? want : avail;
+  if (n < 0) n = 0;
+  if (n && guest_range(c, c.gpr[RDX], (size_t)n * E) &&
+      guest_range(c, b.gptr, (size_t)n * E)) {
+    std::memcpy(c.mem + c.gpr[RDX], c.mem + b.gptr, (size_t)n * E);
+    b.gptr += (uint64_t)n * E;
+  } else n = 0;
+  c.gpr[RAX] = (uint64_t)n;
+}
+template <int E> void s_xsputn(GuestCtx& c) {  // (src,count) -> copied
+  Buf& b = buf(c.gpr[RCX]);
+  int64_t want = (int64_t)c.gpr[8];
+  int64_t avail = b.pptr && b.epptr > b.pptr ? (int64_t)((b.epptr - b.pptr) / E) : 0;
+  int64_t n = want < avail ? want : avail;
+  if (n < 0) n = 0;
+  if (n && guest_range(c, c.gpr[RDX], (size_t)n * E) &&
+      guest_range(c, b.pptr, (size_t)n * E)) {
+    std::memcpy(c.mem + b.pptr, c.mem + c.gpr[RDX], (size_t)n * E);
+    b.pptr += (uint64_t)n * E;
+  } else n = 0;
+  c.gpr[RAX] = (uint64_t)n;
+}
+void s_eof(GuestCtx& c) { c.gpr[RAX] = (uint64_t)-1; }  // overflow/underflow/uflow/pbackfail base
+void s_sync(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_showmanyc(GuestCtx& c) {
+  Buf& b = buf(c.gpr[RCX]);
+  c.gpr[RAX] = b.gptr && b.egptr > b.gptr ? b.egptr - b.gptr : 0;
+}
+void s_setbuf(GuestCtx& c) { c.gpr[RAX] = c.gpr[RCX]; }  // returns this
+void s_imbue(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_buf_lock(GuestCtx& c) { buf(c.gpr[RCX]).lock.lock(); c.gpr[RAX] = 0; }
+void s_buf_unlock(GuestCtx& c) { buf(c.gpr[RCX]).lock.unlock(); c.gpr[RAX] = 0; }
+// --- ios_base / basic_ios ---
+void s_ios_ctor(GuestCtx& c) { ios(c.gpr[RCX]) = Ios(); c.gpr[RAX] = c.gpr[RCX]; }
+void s_ios_dtor(GuestCtx& c) {
+  std::lock_guard<std::mutex> g(g_m); g_ios.erase(c.gpr[RCX]);
+  c.gpr[RAX] = c.gpr[RCX];
+}
+void s_stream_ctor(GuestCtx& c) {  // (streambuf*, bool) istream/ostream
+  Ios& i = ios(c.gpr[RCX]); i = Ios(); i.rdbuf = c.gpr[RDX];
+  c.gpr[RAX] = c.gpr[RCX];
+}
+void s_fail(GuestCtx& c) { c.gpr[RAX] = (ios(c.gpr[RCX]).state & 6) ? 1 : 0; }
+void s_good(GuestCtx& c) { c.gpr[RAX] = ios(c.gpr[RCX]).state == 0 ? 1 : 0; }
+void s_bool(GuestCtx& c) { c.gpr[RAX] = (ios(c.gpr[RCX]).state & 6) ? 0 : 1; }
+void s_precision(GuestCtx& c) {
+  Ios& i = ios(c.gpr[RCX]);
+  c.gpr[RAX] = (uint64_t)i.precision; i.precision = (int64_t)c.gpr[RDX];
+}
+void s_width_get(GuestCtx& c) { c.gpr[RAX] = (uint64_t)ios(c.gpr[RCX]).width; }
+void s_width_set(GuestCtx& c) {
+  Ios& i = ios(c.gpr[RCX]);
+  c.gpr[RAX] = (uint64_t)i.width; i.width = (int64_t)c.gpr[RDX];
+}
+void s_flags(GuestCtx& c) { c.gpr[RAX] = (uint32_t)ios(c.gpr[RCX]).flags; }
+void s_unsetf(GuestCtx& c) {
+  Ios& i = ios(c.gpr[RCX]);
+  c.gpr[RAX] = (uint32_t)i.flags; i.flags &= ~(int32_t)c.gpr[RDX];
+}
+void s_setstate(GuestCtx& c) {  // (bits, reraise)
+  ios(c.gpr[RCX]).state |= (int32_t)c.gpr[RDX];
+  c.gpr[RAX] = 0;
+}
+void s_rdbuf(GuestCtx& c) { c.gpr[RAX] = ios(c.gpr[RCX]).rdbuf; }
+void s_tie(GuestCtx& c) { c.gpr[RAX] = ios(c.gpr[RCX]).tie; }
+void s_getloc(GuestCtx& c) {  // locale by value: rcx=hidden ret, rdx=this
+  uint64_t loc = alloc_guest(c, 16);
+  guest_write(c, c.gpr[RCX], loc);
+  c.gpr[RAX] = c.gpr[RCX];
+}
+void s_ipfx(GuestCtx& c) {  // _Ipfx(bool): true if stream good
+  c.gpr[RAX] = ios(c.gpr[RCX]).state == 0 ? 1 : 0;
+}
+void s_osfx(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_flush(GuestCtx& c) { c.gpr[RAX] = c.gpr[RCX]; }
+template <int E> void s_istream_get(GuestCtx& c) {
+  Ios& i = ios(c.gpr[RCX]);
+  int64_t v = i.rdbuf ? sbumpc_impl(c, i.rdbuf, E) : -1;
+  if (v < 0) i.state |= 3;  // eofbit|failbit
+  c.gpr[RAX] = (uint64_t)v;
+}
+template <int E> void s_extract_real(GuestCtx& c) {  // operator>>(float/double&)
+  Ios& i = ios(c.gpr[RCX]);
+  std::string text;
+  if (i.rdbuf) {
+    Buf& b = buf(i.rdbuf);
+    while (b.gptr && b.gptr < b.egptr) {
+      int64_t ch = sgetc_impl(c, i.rdbuf, E);
+      if (ch < 0) break;
+      if (text.empty() && std::isspace((int)ch)) { b.gptr += E; continue; }
+      if (!(std::isdigit((int)ch) || ch == '.' || ch == '-' || ch == '+' ||
+            ch == 'e' || ch == 'E')) break;
+      text.push_back((char)ch); b.gptr += E;
+    }
+  }
+  if (text.empty()) { i.state |= 2; }
+  else {
+    double v = std::strtod(text.c_str(), nullptr);
+    // float overload is distinguished by registration thunk wrapper below.
+    guest_write(c, c.gpr[RDX], v);
+  }
+  c.gpr[RAX] = c.gpr[RCX];
+}
+void s_extract_float(GuestCtx& c) {
+  uint64_t save_rdx = c.gpr[RDX];
+  uint64_t tmp = alloc_guest(c, 16);
+  c.gpr[RDX] = tmp;
+  s_extract_real<2>(c);
+  double v = 0; guest_read(c, tmp, v);
+  guest_write(c, save_rdx, (float)v);
+  c.gpr[RAX] = c.gpr[RCX];
+}
+// --- _Lockit / locale / ctype / errors ---
+std::recursive_mutex g_lockit_mutex;
+std::unordered_map<uint64_t, int> g_lockit_held;
+void s_lockit_ctor(GuestCtx& c) {
+  g_lockit_mutex.lock();
+  std::lock_guard<std::mutex> g(g_m); g_lockit_held[c.gpr[RCX]]++;
+  c.gpr[RAX] = c.gpr[RCX];
+}
+void s_lockit_dtor(GuestCtx& c) {
+  bool held = false;
+  { std::lock_guard<std::mutex> g(g_m);
+    auto it = g_lockit_held.find(c.gpr[RCX]);
+    if (it != g_lockit_held.end() && it->second > 0) { it->second--; held = true; } }
+  if (held) g_lockit_mutex.unlock();
+  c.gpr[RAX] = c.gpr[RCX];
+}
+void s_locale_bid(GuestCtx& c) {  // locale::id::operator size_t-ish: stable nonzero
+  c.gpr[RAX] = 1 + (c.gpr[RCX] >> 4) % 64;
+}
+void s_getgloballocale(GuestCtx& c) { c.gpr[RAX] = alloc_guest(c, 64); }
+void s_getcat(GuestCtx& c) {  // _Getcat(facet**, locale*): category bits
+  guest_write(c, c.gpr[RCX], (uint64_t)0);
+  c.gpr[RAX] = 0x10;  // _M_ctype category bit (MSVC _CATMASK)
+}
+template <int E> void s_ctype_is(GuestCtx& c) {  // is(mask, ch)
+  uint32_t mask = (uint32_t)c.gpr[RDX];
+  int ch = (int)c.gpr[8];
+  uint32_t got = 0;
+  if (std::isspace(ch)) got |= 0x01;
+  if (std::isprint(ch)) got |= 0x02;
+  if (std::iscntrl(ch)) got |= 0x04;
+  if (std::isupper(ch)) got |= 0x08;
+  if (std::islower(ch)) got |= 0x10;
+  if (std::isalpha(ch)) got |= 0x18;
+  if (std::isdigit(ch)) got |= 0x20;
+  if (std::ispunct(ch)) got |= 0x40;
+  if (std::isxdigit(ch)) got |= 0x80;
+  c.gpr[RAX] = (got & mask) ? 1 : 0;
+}
+void s_xthrow(GuestCtx& c) {
+  DMC5RT_LOG("dmc5rt", "[msvcp] std exception throw shim reached; terminating guest");
+  std::abort();
+}
+}  // namespace
+
+void register_msvcp_shims() {
+  // streambuf wchar + char
+  register_shim("msvcp140.dll", "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ", s_buf_ctor);
+  register_shim("msvcp140.dll", "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ", s_buf_ctor);
+  register_shim("msvcp140.dll", "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", s_buf_dtor);
+  register_shim("msvcp140.dll", "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ", s_buf_dtor);
+  register_shim("msvcp140.dll", "?setg@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", s_setg);
+  register_shim("msvcp140.dll", "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", s_setp3);
+  register_shim("msvcp140.dll", "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W0@Z", s_setp);
+  register_shim("msvcp140.dll", "?eback@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", s_eback);
+  register_shim("msvcp140.dll", "?gptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", s_gptr);
+  register_shim("msvcp140.dll", "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", s_gptr);
+  register_shim("msvcp140.dll", "?egptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", s_egptr);
+  register_shim("msvcp140.dll", "?pptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", s_pptr);
+  register_shim("msvcp140.dll", "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", s_pptr);
+  register_shim("msvcp140.dll", "?epptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", s_epptr);
+  register_shim("msvcp140.dll", "?gbump@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXH@Z", s_gbump_t<2>);
+  register_shim("msvcp140.dll", "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z", s_gbump_t<1>);
+  register_shim("msvcp140.dll", "?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ", s_pninc<2>);
+  register_shim("msvcp140.dll", "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", s_pninc<1>);
+  register_shim("msvcp140.dll", "?sgetc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAGXZ", s_sgetc<2>);
+  register_shim("msvcp140.dll", "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", s_sgetc<1>);
+  register_shim("msvcp140.dll", "?snextc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAGXZ", s_snextc<2>);
+  register_shim("msvcp140.dll", "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", s_snextc<1>);
+  register_shim("msvcp140.dll", "?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z", s_sputc<2>);
+  register_shim("msvcp140.dll", "?sputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA_JPEB_W_J@Z", s_xsputn<2>);
+  register_shim("msvcp140.dll", "?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z", s_xsgetn<2>);
+  register_shim("msvcp140.dll", "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z", s_xsgetn<1>);
+  register_shim("msvcp140.dll", "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z", s_xsputn<2>);
+  register_shim("msvcp140.dll", "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z", s_xsputn<1>);
+  register_shim("msvcp140.dll", "?overflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGG@Z", s_eof);
+  register_shim("msvcp140.dll", "?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z", s_eof);
+  register_shim("msvcp140.dll", "?pbackfail@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGG@Z", s_eof);
+  register_shim("msvcp140.dll", "?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z", s_eof);
+  register_shim("msvcp140.dll", "?underflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ", s_eof);
+  register_shim("msvcp140.dll", "?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", s_eof);
+  register_shim("msvcp140.dll", "?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ", s_eof);
+  register_shim("msvcp140.dll", "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", s_eof);
+  register_shim("msvcp140.dll", "?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ", s_sync);
+  register_shim("msvcp140.dll", "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", s_sync);
+  register_shim("msvcp140.dll", "?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ", s_showmanyc);
+  register_shim("msvcp140.dll", "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ", s_showmanyc);
+  register_shim("msvcp140.dll", "?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z", s_setbuf);
+  register_shim("msvcp140.dll", "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z", s_setbuf);
+  register_shim("msvcp140.dll", "?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z", s_imbue);
+  register_shim("msvcp140.dll", "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z", s_imbue);
+  register_shim("msvcp140.dll", "?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ", s_buf_lock);
+  register_shim("msvcp140.dll", "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", s_buf_lock);
+  register_shim("msvcp140.dll", "?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ", s_buf_unlock);
+  register_shim("msvcp140.dll", "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", s_buf_unlock);
+  // ios_base / basic_ios / istream / ostream
+  register_shim("msvcp140.dll", "??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ", s_ios_ctor);
+  register_shim("msvcp140.dll", "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ", s_ios_ctor);
+  register_shim("msvcp140.dll", "??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", s_ios_dtor);
+  register_shim("msvcp140.dll", "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ", s_ios_dtor);
+  register_shim("msvcp140.dll", "??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z", s_stream_ctor);
+  register_shim("msvcp140.dll", "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", s_stream_ctor);
+  register_shim("msvcp140.dll", "??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z", s_stream_ctor);
+  register_shim("msvcp140.dll", "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", s_stream_ctor);
+  register_shim("msvcp140.dll", "??1?$basic_ostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", s_ios_dtor);
+  register_shim("msvcp140.dll", "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", s_ios_dtor);
+  register_shim("msvcp140.dll", "??_D?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", s_ios_dtor);
+  register_shim("msvcp140.dll", "??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ", s_ios_dtor);
+  register_shim("msvcp140.dll", "?fail@ios_base@std@@QEBA_NXZ", s_fail);
+  register_shim("msvcp140.dll", "?good@ios_base@std@@QEBA_NXZ", s_good);
+  register_shim("msvcp140.dll", "??Bios_base@std@@QEBA_NXZ", s_bool);
+  register_shim("msvcp140.dll", "?precision@ios_base@std@@QEAA_J_J@Z", s_precision);
+  register_shim("msvcp140.dll", "?width@ios_base@std@@QEBA_JXZ", s_width_get);
+  register_shim("msvcp140.dll", "?width@ios_base@std@@QEAA_J_J@Z", s_width_set);
+  register_shim("msvcp140.dll", "?flags@ios_base@std@@QEBAHXZ", s_flags);
+  register_shim("msvcp140.dll", "?unsetf@ios_base@std@@QEAAXH@Z", s_unsetf);
+  register_shim("msvcp140.dll", "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z", s_setstate);
+  register_shim("msvcp140.dll", "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z", s_setstate);
+  register_shim("msvcp140.dll", "?rdbuf@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBAPEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@2@XZ", s_rdbuf);
+  register_shim("msvcp140.dll", "?tie@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBAPEAV?$basic_ostream@_WU?$char_traits@_W@std@@@2@XZ", s_tie);
+  register_shim("msvcp140.dll", "?getloc@ios_base@std@@QEBA?AVlocale@2@XZ", s_getloc);
+  register_shim("msvcp140.dll", "?_Ipfx@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA_N_N@Z", s_ipfx);
+  register_shim("msvcp140.dll", "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z", s_ipfx);
+  register_shim("msvcp140.dll", "?_Osfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", s_osfx);
+  register_shim("msvcp140.dll", "?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ", s_flush);
+  register_shim("msvcp140.dll", "?get@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAGXZ", s_istream_get<2>);
+  register_shim("msvcp140.dll", "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ", s_istream_get<1>);
+  register_shim("msvcp140.dll", "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAN@Z", s_extract_real<2>);
+  register_shim("msvcp140.dll", "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAM@Z", s_extract_float);
+  // _Lockit / locale / ctype / throws
+  register_shim("msvcp140.dll", "??0_Lockit@std@@QEAA@H@Z", s_lockit_ctor);
+  register_shim("msvcp140.dll", "??1_Lockit@std@@QEAA@XZ", s_lockit_dtor);
+  register_shim("msvcp140.dll", "??Bid@locale@std@@QEAA_KXZ", s_locale_bid);
+  register_shim("msvcp140.dll", "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ", s_getgloballocale);
+  register_shim("msvcp140.dll", "?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", s_getcat);
+  register_shim("msvcp140.dll", "?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", s_getcat);
+  register_shim("msvcp140.dll", "?is@?$ctype@_W@std@@QEBA_NF_W@Z", s_ctype_is<2>);
+  register_shim("msvcp140.dll", "?is@?$ctype@D@std@@QEBA_NFD@Z", s_ctype_is<1>);
+  register_shim("msvcp140.dll", "?_Xbad_function_call@std@@YAXXZ", s_xthrow);
+  register_shim("msvcp140.dll", "?_Xlength_error@std@@YAXPEBD@Z", s_xthrow);
+  register_shim("msvcp140.dll", "?_Xout_of_range@std@@YAXPEBD@Z", s_xthrow);
+  DMC5RT_LOG("dmc5rt", "[msvcp] iostream batch registered");
+}
+}  // namespace dmc5rt

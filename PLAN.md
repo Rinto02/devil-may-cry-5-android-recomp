@@ -108,14 +108,22 @@ Phases C–I prep (owner order 2026-12-25: all steps except lift testing,
 parallel; prep only, gates unchanged):
 - ✅ Phase C shell source: Gradle Android app `dev.rinto02.dmc5recomp`,
   lifecycle/touch/gamepad/key forwarding, honest status overlay; CI
-  `android-apk` job builds debug APK artifact. Device D1 proof ⬜.
+  `android-apk` job builds debug APK artifact.
+  ✅ **D1 device proof (2026-12-25):** owner installed shell APK on
+  REDMI Turbo 4 Pro (Adreno 825), screenshots show diagnostic overlay.
 - ✅ Phase D synthetic loader: RVA registry/dispatch, unresolved honest
   error + checkpoint (`gen_loader`, host test). Real generated code ⬜.
 - ✅ Phase E prep: Vulkan clear/present loop in shell + host-tested
-  swapchain choosers/accounting (`vulkan_clear`). D3D11→Vulkan real ⬜,
-  device clear/present proof ⬜.
+  swapchain choosers/accounting (`vulkan_clear`).
+  ✅ **D3 device proof (2026-12-25):** owner screenshots, random clear
+  colors changing, `presents=1200/1380/1860 dropped=0 recreations=1
+  2620x1215 on Adreno (TM) 825`. Clear/present only, no game code.
+  D3D11→Vulkan real ⬜.
 - ✅ Phase F batch 1: +63 exact import pairs (122/553 implemented,
-  431 missing), 197-check host test. MSVCP140/USER32/WS2 batches ⬜.
+  431 missing), 197-check host test.
+- ✅ Phase F batch 2: USER32 remaining 35 + MSVCP140 iostream 92
+  (**249/553 implemented, 304 missing**; MSVCP140 left: 2 ctype::id data
+  symbols), 73-check host test (`shim_batch2`). KERNEL32/WS2/math ⬜.
 - ✅ Phase G prep: audio ring buffer + atomic private save write/read
   (host test); AAudio device open, save import/export UI, remap ⬜.
 - ⬜ Phase H title / Phase I gameplay: need lift output + device proof.

@@ -62,3 +62,23 @@ No Android shell, no generated game code, no boot claim.
 Next exact task: item 1+2 above (owner-local), then M2 GO/HOLD
 re-decision in `docs/M2-LIFTER.md`. Do not start the Android shell
 (Phase C) before Gate B evidence exists.
+
+### D1/D3 device proof + Phase F batch 2 (2026-12-25)
+
+Owner device screenshots (REDMI Turbo 4 Pro, Adreno 825): shell diagnostic
+overlay, random Vulkan clear colors changing between shots,
+`presents=1200/1380/1860 dropped=0 recreations=1 2620x1215 on
+Adreno (TM) 825`.
+
+- ✅ **D1** Android shell launches on target phone.
+- ✅ **D3** Vulkan clear + present loop on target phone (clear only,
+  no game code, not a game frame, not boot).
+- ✅ Phase F batch 2: USER32 remaining 35 (cursor/clip/props/focus/
+  capture/hooks/SendInput/display/rect/key state) + MSVCP140 iostream
+  92 (streambuf get/put areas, ios state/width/precision/flags,
+  istream get/extract, _Lockit, ctype; host-side per-object state, MSVC
+  layout not guessed). Import matrix **249/553 implemented, 304
+  missing**. 73-check host test; full host suite + clean-tree +
+  import-matrix tests pass locally.
+- ⬜ Next gate: owner Termux lift pipeline run (Gate B), then
+  KERNEL32/WS2_32/math shim batches and real D3D11→Vulkan.

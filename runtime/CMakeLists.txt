@@ -6,6 +6,7 @@ add_library(dmc5rt STATIC
   src/log.cpp
   src/guest.cpp
   src/win32_shim.cpp
+  src/msvcp_shim.cpp
   src/win32_window.cpp
   src/win32_raw_input.cpp
   src/dx11_vulkan.cpp
