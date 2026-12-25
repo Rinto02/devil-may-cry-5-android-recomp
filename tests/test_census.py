@@ -63,19 +63,28 @@ def build_pe():
             struct.pack_into("<Q", rdata, off + i * 8, put_hint_name(fn))
         return 0x2000 + off
 
+    def put_thunk_tables(fns):
+        ilt = put_thunks(fns)
+        size = 8 * (len(fns) + 1)
+        iat_off = cursor[0]
+        cursor[0] += size
+        ilt_off = ilt - 0x2000
+        rdata[iat_off:iat_off + size] = rdata[ilt_off:ilt_off + size]
+        return ilt, 0x2000 + iat_off
+
     dlls = [("KERNEL32.dll", ["CreateThread", "VirtualAlloc",
                               "QueryPerformanceCounter"]),
             ("d3d11.dll", ["D3D11CreateDevice"]),
             ("steam_api64.dll", ["SteamAPI_Init"]),
             ("mystery.dll", ["DoThing"])]
     for i, (dll, fns) in enumerate(dlls):
-        ilt = put_thunks(fns)
+        ilt, iat = put_thunk_tables(fns)
         struct.pack_into("<IIIII", rdata, i * 20,
-                         ilt, 0, 0, put_name(dll), ilt)
+                         ilt, 0, 0, put_name(dll), iat)
     # Delay import: xaudio2_9.dll / XAudio2Create (RVA form, attrs=1)
-    ilt = put_thunks(["XAudio2Create"])
+    ilt, iat = put_thunk_tables(["XAudio2Create"])
     struct.pack_into("<IIIII", rdata, 0x64, 1, put_name("xaudio2_9.dll"),
-                     0, ilt, ilt)
+                     0, iat, ilt)
     # .pdata: func1 (EH handler), func2 (plain)
     f1_end = 0x1000 + len(FUNC1)
     f2_begin, f2_end = f1_end, f1_end + len(FUNC2)
@@ -131,7 +140,51 @@ def test_instruction_census_excludes_bind():
     assert instructions["executable_bytes"] == text_sec["raw_size"], instructions
 
 
+def test_import_slots_use_iat_not_ilt():
+    pe = census_mod.PE(build_pe())
+    desc_off = pe.rva2off(pe.dirs["import"][0])
+    oft, _, _, _, ft = struct.unpack_from("<IIIII", pe.data, desc_off)
+
+    assert oft != ft, (hex(oft), hex(ft))
+    slots = census_mod.parse_import_slots(pe)
+    assert slots[0]["name"] == "CreateThread", slots[0]
+    assert slots[0]["iat_rva"] == ft, (slots[0], hex(ft))
+    assert slots[1]["iat_rva"] == ft + 8, slots[1]
+    print("separate ILT/IAT parser test OK")
+
+
+
+def test_objdump_iat_reference_parser():
+    slots = [
+        dict(source="import", name="CreateThread",
+             dll="KERNEL32.dll", iat_rva=0x2180),
+        dict(source="delay_import", name="XAudio2Create",
+             dll="xaudio2_9.dll", iat_rva=0x226c),
+    ]
+    lines = [
+        "140001043: ff 15 37 11 00 00 call qword ptr [rip + 0x1137] # 0x140002180",
+        "140001050: 48 8b 05 15 12 00 00 mov rax, qword ptr [rip + 0x1215] # 0x14000226c",
+        "140001060: 48 8d 05 19 00 00 00 lea rax, [rip + 0x19] # 0x140001080",
+        "140001070: e8 00 00 00 00 call 0x140001075",
+    ]
+    result = census_mod.parse_objdump_iat_refs(
+        lines, slots, 0x140000000,
+        [(0x1000, 0x1060, 0), (0x1060, 0x1080, 0)])
+    assert result["slots_scanned"] == 2, result
+    assert result["referenced_slots"] == 2, result
+    assert result["total_references"] == 2, result
+    assert result["references"][0]["name"] == "CreateThread", result
+    assert result["references"][0]["instruction_rvas"] == ["0x1043"], result
+    assert result["references"][0]["function_rvas"] == ["0x1000"], result
+    assert result["references"][0]["unique_function_count"] == 1, result
+    assert result["references"][1]["name"] == "XAudio2Create", result
+    assert result["references"][1]["instruction_rvas"] == ["0x1050"], result
+    assert result["references"][1]["function_rvas"] == ["0x1000"], result
+    print("objdump IAT reference parser test OK")
+
 def main():
+    test_import_slots_use_iat_not_ilt()
+    test_objdump_iat_reference_parser()
     with tempfile.NamedTemporaryFile(suffix=".exe", delete=False) as fh:
         fh.write(build_pe())
         path = fh.name
