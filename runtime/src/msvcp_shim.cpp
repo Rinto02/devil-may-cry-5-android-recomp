@@ -111,6 +111,7 @@ void init_tables() {
   g_locale_obj[0] = (uint64_t)(uintptr_t)g_locimp;
 }
 void dump_obj(const char* kind, uint64_t self, int qwords) {
+  if (!self) { std::fprintf(stderr, "checkpoint msvcp_dump %s this=0x0 (null, skipped)\n", kind); return; }
   std::fprintf(stderr, "checkpoint msvcp_dump %s this=0x%llx:", kind,
                (unsigned long long)self);
   for (int i = 0; i < qwords; i++) {
