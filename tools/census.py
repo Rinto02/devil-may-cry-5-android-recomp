@@ -14,7 +14,8 @@ What it censuses:
     debug/CodeView identity (PDB basename only)
   * .pdata function boundaries: count, size distribution, coverage,
     unwind/EH handler surface
-  * instruction census of executable sections (needs `capstone`;
+  * instruction census of the executable `.text` section only (needs
+    `capstone`; other executable sections such as `.bind` are excluded;
     without it a clearly-labelled degraded byte-pattern scan runs):
     VEX/EVEX (AVX/AVX2/AVX-512), FMA, BMI, SSE, lock-prefixed atomics,
     GS-segment (TLS/TEB) accesses, cpuid/rdtsc/syscall sites,
@@ -427,7 +428,10 @@ X87_PREFIXES = ("fadd", "fmul", "fcom", "fsub", "fdiv", "fld", "fst",
 
 
 def instruction_census(pe, funcs, max_insns=None):
-    exec_secs = [s for s in pe.sections if "execute" in s["flags"]]
+    # Only scan the main code section. Other executable sections (notably
+    # DMC5's high-entropy .bind) are intentionally excluded.
+    exec_secs = [s for s in pe.sections
+                 if s["name"] == ".text" and "execute" in s["flags"]]
     try:
         from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_MODE_32
     except ImportError:
