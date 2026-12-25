@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Synthetic mock: fake pcrecomp tools, no game files. Verifies staged
+# catalog -> chunked lift -> resume -> summary wiring.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+mkdir -p "$T/pc/tools"
+cat > "$T/pc/tools/disasm64.py" <<'PY'
+import sys
+a=sys.argv[1:]
+assert a[1]=='-o' and a[3]=='--funcs-txt', a
+open(a[2],'w').write('{}')
+with open(a[4],'w') as f:
+    for i in range(25): f.write('0x%X 10 sub_%x\n' % (0x140001000+i*16, i))
+print('[*] functions: 25')
+PY
+cat > "$T/pc/tools/lift64_cpu.py" <<'PY'
+import sys
+pe,funcs,out=sys.argv[1],sys.argv[2],sys.argv[3]; addrs=sys.argv[4:]
+assert addrs, 'chunk addresses required'
+with open(out,'w') as f:
+    for a in addrs: f.write('func_%s RECOMP_TODO unresolved\n' % a[2:])
+PY
+printf 'MZ fake' > "$T/fake.exe"
+mkdir -p "$T/out"; echo '{"vex_ymm_zmm":0}' > "$T/out/insn-counts.json"
+run() { DMC5_LIFT_SKIP_SHA=1 LIFT_OUT="$T/out" PCRECOMP_DIR="$T/pc" \
+  MIN_FREE_MB=0 CHUNK=10 MAX_CHUNKS=2 bash "$ROOT/tools/lift_pipeline.sh" "$T/fake.exe"; }
+run > "$T/run1.log"; grep -q 'chunks done 2/3' "$T/run1.log"
+run > "$T/run2.log"; grep -q 'chunks done 3/3' "$T/run2.log"
+python3 - "$T/out/lift-summary.json" <<'PY'
+import json,sys
+s=json.load(open(sys.argv[1]))
+assert s['chunks_done']==3 and s['chunks_total']==3, s
+assert s['catalog_functions']==25 and s['generated_files']==3, s
+assert s['todo_count']>=25 and s['unresolved_count']==25, s
+print('lift pipeline mock: ok', s)
+PY

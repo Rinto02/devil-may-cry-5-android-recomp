@@ -91,7 +91,16 @@ Phase B — M1/M2 qualification:
   `tools/lift_summary.py`, CI mock test): owner-local pcrecomp
   rev `8988811`, SHA fail-fast, objdump VEX/x87/GS counts, summary
   only — generated code stays on device
-- ⬜ Function-scoped x87/VEX/GS/EH measurement — owner Termux run pending
+- ✅ Instruction counts (owner Termux objdump linear sweep, upper bound):
+  VEX/YMM/ZMM **19** (tiny — AVX not mandatory in bulk code), x87 **269**,
+  GS operands **136**, lock-prefixed 114737, indirect calls 31061.
+  Function-scoped x87/VEX/GS/EH attribution still ⬜
+- ✅ Staged lift pipeline (`tools/lift_pipeline.sh`): disasm64 catalog
+  (`-o/--funcs-txt`, flags verified rev `8988811`) → chunked
+  `lift64_cpu.py PE funcs.txt out.c ADDR...`, 1000 funcs/chunk,
+  10 chunks/run, 600s/chunk timeout, RAM<800MB / >40C guard, resume
+  skips finished chunks, summary TODO/unresolved/chunks. Mock test CI.
+  Real disasm+lift run on owner phone ⬜
 - ⬜ Caller-path tracing (`path_class` still unknown for all imports)
 - ⬜ Gate B — **HOLD**; Phase C must not start before Gate B evidence
 
