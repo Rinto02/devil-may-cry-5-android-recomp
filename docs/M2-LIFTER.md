@@ -113,3 +113,40 @@ Next evidence required:
 Do not add 523 placeholder shims from the import list. Do not claim that
 the 30 name matches are operationally validated. Step 2 is not complete
 until caller-level evidence and offline-path validation exist.
+
+## Step 3 — virtual USER32 window/message layer (2026-12-25)
+
+The runtime now has a deliberately limited virtual-window layer rather than
+placeholder registrations for every USER32 import:
+
+- RegisterClassExW stores the guest WndProc VA and class instance.
+- CreateWindowExW allocates monotonically increasing virtual HWND values;
+  no host HWND or Android native window is exposed as a guest handle.
+- DestroyWindow, ShowWindow, IsWindow, IsWindowVisible,
+  GetWindowLong[Ptr]W, SetWindowLong[Ptr]W, GetWindowRect,
+  GetClientRect, and SetWindowPos operate on virtual window state.
+- PostMessageW / PostThreadMessageW feed a synchronized queue.
+  PeekMessageW, blocking GetMessageW, TranslateMessage,
+  DispatchMessageW, SendMessageW, PostQuitMessage, and
+  DefWindowProcW provide the initial message-loop path.
+- DispatchMessageW resolves the class WndProc VA against GuestCtx::image_base
+  and invokes a registered lifted function by RVA. The WndProc receives
+  hwnd, message, wParam, and lParam in the Win64 argument registers.
+
+This is a host-side virtual model only. It does not create an Android
+surface, translate Android touch/key events into Win32 messages, implement
+all USER32 APIs, or reproduce every Windows message lifecycle detail.
+PostThreadMessageW currently uses one process-wide queue rather than
+per-thread queues. TranslateMessage is a no-op success path, and
+DefWindowProcW currently returns zero. Window class atoms, ANSI APIs,
+atom-based class lookup, menu/dialog behavior, hooks, raw input, and
+device notifications remain unimplemented. CreateWindowExW currently
+supports registered class-name strings and does not yet synthesize the
+full WM_NCCREATE / WM_CREATE creation sequence.
+
+A synthetic host test covers class registration, virtual handle creation,
+message post/peek/get, WndProc dispatch, synchronous send, visibility,
+geometry, quit messages, and destruction. CI is configured to build and
+run this test. Until that CI run passes, this implementation is not
+considered build-verified. Android integration and game startup remain
+unverified.
