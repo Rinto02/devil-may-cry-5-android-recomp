@@ -21,6 +21,14 @@ static std::unordered_map<std::string, ShimFn>& shims() {
 void register_shim(const char* dll, const char* name, ShimFn fn) {
   shims()[std::string(dll) + "!" + name] = fn;
 }
+ShimFn find_shim_by_name(const char* name) {
+  std::string suffix = std::string("!") + name;
+  for (auto& kv : shims())
+    if (kv.first.size() > suffix.size() &&
+        kv.first.compare(kv.first.size() - suffix.size(), suffix.size(), suffix) == 0)
+      return kv.second;
+  return nullptr;
+}
 size_t shim_count() { return shims().size(); }
 ShimFn find_shim(const char* dll, const char* name) {
   auto it = shims().find(std::string(dll) + "!" + name);

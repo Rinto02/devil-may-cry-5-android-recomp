@@ -807,6 +807,8 @@ static void s_close_handle(GuestCtx& c) {
   if (live_handles().erase(c.gpr[RCX])) {
     syncs().erase(c.gpr[RCX]);  // waiters keep the object via shared_ptr
     c.gpr[RAX] = 1;
+  } else if (batch3_close_handle(c.gpr[RCX])) {
+    c.gpr[RAX] = 1;
   } else {
     set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0;
   }
@@ -899,6 +901,169 @@ static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)
   if (!signaled) set_last_error(kErrTimeout);
   c.gpr[RAX] = signaled ? 1 : 0;
 }
+
+// ---- Batch 3: threads / wait-multiple / duplicate / exit ----
+struct ThreadInfo {
+  uint32_t exit_code = 259;  // STILL_ACTIVE
+  int priority = 0; uint64_t affinity = 0; bool boost_disabled = false;
+};
+static std::unordered_map<uint64_t, ThreadInfo>& thread_infos() {
+  static std::unordered_map<uint64_t, ThreadInfo> m; return m;
+}
+static uint64_t cpu_mask() {
+  unsigned n = std::thread::hardware_concurrency();
+  if (!n) n = 8;
+  return n >= 64 ? ~0ull : ((1ull << n) - 1);
+}
+static void s_create_thread(GuestCtx& c) {
+  // (attr, stackSize, startAddress, parameter, flags, threadIdOut)
+  uint64_t start = c.gpr[8], param = c.gpr[9];
+  uint32_t flags = (uint32_t)0;
+  guest_read(c, c.gpr[RSP] + 0x28, flags);
+  uint64_t id_out = 0; guest_read(c, c.gpr[RSP] + 0x30, id_out);
+  GuestFn fn = find_guest_fn(start);
+  if (!fn && c.image_base && start >= c.image_base)
+    fn = find_guest_fn(start - c.image_base);
+  if (!fn) {  // start routine not lifted/registered: fail loudly
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  uint64_t h = next_handle();
+  auto obj = sync_at(h);
+  { std::lock_guard<std::mutex> g(syncs_m()); thread_infos()[h] = ThreadInfo{}; }
+  if (id_out) guest_write(c, id_out, (uint32_t)(h & 0x7fffffff));
+  if (!(flags & 4)) {  // not CREATE_SUSPENDED
+    GuestCtx tc = c;
+    std::thread([tc, fn, param, h, obj]() mutable {
+      tc.gpr[RCX] = param;
+      uint32_t code = 0;
+      try { fn(tc); code = (uint32_t)tc.gpr[RAX]; }
+      catch (const GuestExit& e) { code = (uint32_t)e.code; }
+      catch (const GuestException& e) { code = e.code; }
+      {
+        std::lock_guard<std::mutex> g(syncs_m());
+        thread_infos()[h].exit_code = code;
+      }
+      { std::lock_guard<std::mutex> g(obj->m); obj->signaled = true; }
+      obj->cv.notify_all();
+    }).detach();
+  }
+  c.gpr[RAX] = h;
+}
+static void s_exit_code_thread(GuestCtx& c) {
+  std::lock_guard<std::mutex> g(syncs_m());
+  auto it = thread_infos().find(c.gpr[RCX]);
+  if (it == thread_infos().end() || !c.gpr[RDX]) {
+    set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return;
+  }
+  guest_write(c, c.gpr[RDX], it->second.exit_code);
+  c.gpr[RAX] = 1;
+}
+static void s_exit_code_process(GuestCtx& c) {
+  if (!c.gpr[RDX]) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
+  guest_write(c, c.gpr[RDX], (uint32_t)259);  // current process: STILL_ACTIVE
+  c.gpr[RAX] = 1;
+}
+static void s_wait_multiple(GuestCtx& c) {
+  // (count, handles, waitAll, timeoutMs, alertable)
+  uint32_t count = (uint32_t)c.gpr[RCX];
+  uint32_t timeout = 0; guest_read(c, c.gpr[RSP] + 0x28, timeout);
+  if (!count || count > 64 || !c.gpr[RDX]) {
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0xffffffffull; return;
+  }
+  std::vector<std::shared_ptr<SyncObj>> objs;
+  for (uint32_t i = 0; i < count; i++) {
+    uint64_t h = 0;
+    if (!guest_read(c, c.gpr[RDX] + i * 8, h)) {
+      set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0xffffffffull; return;
+    }
+    auto o = sync_at(h, false);
+    if (!o) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0xffffffffull; return; }
+    objs.push_back(o);
+  }
+  bool wait_all = c.gpr[8] != 0;
+  auto deadline = std::chrono::steady_clock::now() +
+                  std::chrono::milliseconds(timeout == 0xffffffffu ? 3600000 : timeout);
+  while (true) {
+    int ready = -1; bool all = true;
+    for (size_t i = 0; i < objs.size(); i++) {
+      std::lock_guard<std::mutex> g(objs[i]->m);
+      bool r = objs[i]->signaled || objs[i]->count > 0;
+      if (r && ready < 0) ready = (int)i;
+      if (!r) all = false;
+    }
+    if (wait_all ? all : ready >= 0) {
+      // Consume auto-reset/semaphore state like WaitForSingleObject.
+      for (size_t i = 0; i < objs.size(); i++) {
+        if (!wait_all && (int)i != ready) continue;
+        std::lock_guard<std::mutex> g(objs[i]->m);
+        if (objs[i]->count > 0) objs[i]->count--;
+        else if (objs[i]->signaled && !objs[i]->manual_reset)
+          objs[i]->signaled = false;
+      }
+      c.gpr[RAX] = wait_all ? 0 : (uint64_t)ready;
+      return;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      c.gpr[RAX] = 0x102; return;  // WAIT_TIMEOUT
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+static void s_duplicate_handle(GuestCtx& c) {
+  // (srcProc, srcHandle, tgtProc, outHandle, access, inherit, options)
+  uint64_t out = 0; guest_read(c, c.gpr[RSP] + 0x28, out);
+  uint32_t options = 0; guest_read(c, c.gpr[RSP] + 0x38, options);
+  auto o = sync_at(c.gpr[RDX], false);
+  if (!o || !out) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return; }
+  uint64_t h = next_handle();
+  {
+    std::lock_guard<std::mutex> g(syncs_m());
+    syncs()[h] = o;
+    auto ti = thread_infos().find(c.gpr[RDX]);
+    if (ti != thread_infos().end()) thread_infos()[h] = ti->second;
+  }
+  guest_write(c, out, h);
+  if (options & 1) {  // DUPLICATE_CLOSE_SOURCE
+    std::lock_guard<std::mutex> g(syncs_m());
+    live_handles().erase(c.gpr[RDX]); syncs().erase(c.gpr[RDX]);
+  }
+  c.gpr[RAX] = 1;
+}
+static void s_set_thread_priority(GuestCtx& c) {
+  std::lock_guard<std::mutex> g(syncs_m());
+  thread_infos()[c.gpr[RCX]].priority = (int32_t)c.gpr[RDX];
+  c.gpr[RAX] = 1;
+}
+static void s_set_thread_boost(GuestCtx& c) {
+  std::lock_guard<std::mutex> g(syncs_m());
+  thread_infos()[c.gpr[RCX]].boost_disabled = c.gpr[RDX] != 0;
+  c.gpr[RAX] = 1;
+}
+static void s_set_thread_affinity(GuestCtx& c) {
+  std::lock_guard<std::mutex> g(syncs_m());
+  ThreadInfo& t = thread_infos()[c.gpr[RCX]];
+  uint64_t prev = t.affinity ? t.affinity : cpu_mask();
+  t.affinity = c.gpr[RDX] & cpu_mask();
+  c.gpr[RAX] = t.affinity ? prev : 0;
+  if (!t.affinity) set_last_error(kErrInvalidParameter);
+}
+static uint64_t g_process_affinity = 0;
+static void s_get_process_affinity(GuestCtx& c) {
+  if (!c.gpr[RDX] || !c.gpr[8]) {
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  guest_write(c, c.gpr[RDX], g_process_affinity ? g_process_affinity : cpu_mask());
+  guest_write(c, c.gpr[8], cpu_mask());
+  c.gpr[RAX] = 1;
+}
+static void s_set_process_affinity(GuestCtx& c) {
+  uint64_t m = c.gpr[RDX] & cpu_mask();
+  if (!m) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
+  g_process_affinity = m;
+  c.gpr[RAX] = 1;
+}
+static void s_exit_process(GuestCtx& c) { throw GuestExit{(int)(uint32_t)c.gpr[RCX]}; }
+
 
 void register_win32_shims() {
   register_shim("kernel32.dll", "GetTickCount64", s_tick);
@@ -1003,10 +1168,22 @@ void register_win32_shims() {
   register_shim("kernel32.dll", "WakeConditionVariable", s_condvar_wake);
   register_shim("kernel32.dll", "WakeAllConditionVariable", s_condvar_wake_all);
   register_shim("kernel32.dll", "SleepConditionVariableCS", s_condvar_sleep_cs);
+  register_shim("kernel32.dll", "CreateThread", s_create_thread);
+  register_shim("kernel32.dll", "GetExitCodeThread", s_exit_code_thread);
+  register_shim("kernel32.dll", "GetExitCodeProcess", s_exit_code_process);
+  register_shim("kernel32.dll", "WaitForMultipleObjectsEx", s_wait_multiple);
+  register_shim("kernel32.dll", "DuplicateHandle", s_duplicate_handle);
+  register_shim("kernel32.dll", "SetThreadPriority", s_set_thread_priority);
+  register_shim("kernel32.dll", "SetThreadPriorityBoost", s_set_thread_boost);
+  register_shim("kernel32.dll", "SetThreadAffinityMask", s_set_thread_affinity);
+  register_shim("kernel32.dll", "GetProcessAffinityMask", s_get_process_affinity);
+  register_shim("kernel32.dll", "SetProcessAffinityMask", s_set_process_affinity);
+  register_shim("kernel32.dll", "ExitProcess", s_exit_process);
+  register_batch3_shims();
   register_msvcp_shims();
   register_user32_window_shims();
   register_user32_raw_input_shims();
-  DMC5RT_LOG("dmc5rt", "[win32-shim-v5] crt+sync+user32+phaseF shims bound");
+  DMC5RT_LOG("dmc5rt", "[win32-shim-v6] crt+sync+user32+phaseF batch3 shims bound");
 
 }
 }  // namespace dmc5rt

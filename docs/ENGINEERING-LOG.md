@@ -104,3 +104,38 @@ battery threshold. `log_status()` records MemAvailable + max thermal
 zone to `logs/status.log` only and never stops; `stop_reason` is now
 lift_fail/max_chunks_reached/complete. Mock test: absurd MIN_FREE_MB
 no longer stops (2/3 chunks, rc=0). Nothing deleted.
+
+### Phase F batch 3 + parallel lift (2026-12-25)
+
+Owner lift rate ~100 func/~3min sequential too slow: pipeline now
+WORKERS=8 parallel chunk lift (xargs -P, per-chunk log/.fail marker,
+sibling chunks continue on failure), resume skips finished chunks,
+progress lines carry rate func/min + ETA, MAX_CHUNKS default all
+(no more 10-chunk enter spam). Mock test records max concurrency >= 2.
+Pushed first (`42e5415`) so owner can pull while shims continue.
+
+Shim batch 3: +200 exact import pairs, **449/553 implemented, 104
+missing**. KERNEL32: file APIs over guest-root sandbox
+($DMC5RT_GUEST_ROOT, drive/.. clamped), FindFirst/Next, INI profile,
+LoadLibrary/GetProcAddress (pseudo host addrs dispatch to shims),
+CreateThread (registered guest fn, exit code, waitable handle),
+WaitForMultipleObjectsEx, DuplicateHandle, thread/process affinity +
+priority, version/locale/timezone/system-info, UTF-8 conversions,
+FormatMessage, RtlCaptureContext, RaiseException -> GuestException,
+ExitProcess -> GuestExit. CRT: math 40 (host libm, xmm0/xmm1), heap
+malloc/calloc/realloc/free + LocalAlloc, stdio fopen/fread/fwrite +
+__stdio_common_vsprintf/vswprintf/vfprintf/vswscanf core, runtime
+initterm/atexit/exit/abort/strerror. VCRUNTIME string search, CONCRT
+concurrent_queue FIFO, OLE CoTaskMem/GUID/init, SHELL folder/argv,
+ADVAPI user name + honest registry-not-found, XInput disconnected,
+dbghelp PE directory parse, HID GUID, MFStartup/Shutdown.
+DXGI/D3D11 COM prep: CreateDXGIFactory1 + D3D11CreateDevice create
+guest-memory factory/adapter/swapchain/device/context objects with
+real vtable slot layout dispatching through guest-fn registry;
+QueryInterface/AddRef/Release, EnumAdapters (one Adreno 825 adapter),
+GetDesc1, CreateSwapChain, Present -> present accounting, GetDesc/
+ResizeBuffers, GetFeatureLevel/GetImmediateContext; CreateBuffer and
+other resource creation return E_NOTIMPL honestly until the Vulkan
+backend lands. MSVCP140 ctype::id data symbols still unbound (data
+import binding needs the loader). 104-check host test; full host
+suite + clean-tree + import-matrix + lift mock pass locally.

@@ -64,6 +64,10 @@ inline void ymm_zeroupper(GuestCtx& c, int r) {
   std::memset(c.ymm[r] + 16, 0, 16);
 }
 using ShimFn = void (*)(GuestCtx&);
+// Guest process exit / SEH raise unwind the host call stack as exceptions;
+// the generated-code entry point catches them (ExitProcess/exit/abort).
+struct GuestExit { int code; };
+struct GuestException { uint32_t code; uint32_t flags; uint64_t info[4]; };
 // Lifted-function dispatch by guest RVA (generated code registers here).
 using GuestFn = void (*)(GuestCtx&);
 void register_guest_fn(uint64_t rva, GuestFn fn);
@@ -71,5 +75,7 @@ GuestFn find_guest_fn(uint64_t rva);
 size_t guest_fn_count();
 void register_shim(const char* dll, const char* name, ShimFn fn);
 ShimFn find_shim(const char* dll, const char* name);
+// Any-DLL lookup for GetProcAddress (exact symbol name).
+ShimFn find_shim_by_name(const char* name);
 size_t shim_count();
 }  // namespace dmc5rt

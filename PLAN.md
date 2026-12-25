@@ -122,8 +122,22 @@ parallel; prep only, gates unchanged):
 - ✅ Phase F batch 1: +63 exact import pairs (122/553 implemented,
   431 missing), 197-check host test.
 - ✅ Phase F batch 2: USER32 remaining 35 + MSVCP140 iostream 92
-  (**249/553 implemented, 304 missing**; MSVCP140 left: 2 ctype::id data
-  symbols), 73-check host test (`shim_batch2`). KERNEL32/WS2/math ⬜.
+  (249/553 implemented; MSVCP140 left: 2 ctype::id data symbols),
+  73-check host test (`shim_batch2`).
+- ✅ Phase F batch 3: +200 exact pairs (**449/553 implemented, 104
+  missing**) — KERNEL32 file/module/thread/wait-multiple/duplicate/
+  version/locale/conversion, CRT math 40 + heap + stdio printf/scanf
+  core + runtime initterm/atexit/exit, VCRUNTIME strings, CONCRT
+  concurrent_queue, OLE/SHELL/ADVAPI/XInput/dbghelp, DXGI
+  CreateDXGIFactory1 + D3D11CreateDevice COM objects (factory/adapter/
+  swapchain/device/context vtables, Present accounting; resource
+  creation E_NOTIMPL until Vulkan backend). 104-check host test
+  (`shim_batch3`). Remaining: WS2_32 25, amd_ags 15, WINHTTP 13,
+  steam_api64 12, kernel32 process/toolhelp 7, VCRUNTIME EH/setjmp 7,
+  ole32/HID/SETUPAPI/IPHLPAPI/MFPlat/d3d12/MSVCP id data symbols ⬜.
+- ✅ Lift pipeline parallel: WORKERS=8 (xargs -P) chunk lift, resume
+  skips finished chunks, progress rate func/min + ETA log, MAX_CHUNKS
+  default all; mock test proves max concurrency >= 2.
 - ✅ Phase G prep: audio ring buffer + atomic private save write/read
   (host test); AAudio device open, save import/export UI, remap ⬜.
 - ⬜ Phase H title / Phase I gameplay: need lift output + device proof.

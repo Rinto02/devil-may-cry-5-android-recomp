@@ -1,0 +1,292 @@
+// Phase F batch 3: KERNEL32 file/module + CRT math/heap/stdio/runtime
+// + CONCRT queue + DXGI/D3D11 COM prep. Guest FS in a temp root.
+#include "dmc5rt/guest.h"
+#include "dmc5rt/win32_shim.h"
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+using namespace dmc5rt;
+static GuestCtx ctx;
+static int checks = 0, fails = 0;
+#define CHECK(c) do { checks++; if (!(c)) { fails++; \
+  std::printf("FAIL %d: %s\n", __LINE__, #c); } } while (0)
+static uint64_t call(const char* dll, const char* name, uint64_t a=0,
+                     uint64_t b=0, uint64_t c=0, uint64_t d=0) {
+  ShimFn fn = find_shim(dll, name);
+  if (!fn) { checks++; fails++; std::printf("FAIL missing %s!%s\n", dll, name); return 0; }
+  ctx.gpr[RCX]=a; ctx.gpr[RDX]=b; ctx.gpr[8]=c; ctx.gpr[9]=d; fn(ctx);
+  return ctx.gpr[RAX];
+}
+static void stack(int idx, uint64_t v) {
+  guest_write(ctx, ctx.gpr[RSP] + 0x28 + idx * 8, v);
+}
+static void put16(uint64_t at, const char* s) {
+  for (size_t i=0;;i++){ guest_write(ctx, at+i*2, (uint16_t)s[i]); if(!s[i]) break; }
+}
+static void put8(uint64_t at, const char* s) {
+  std::memcpy(ctx.mem+at, s, std::strlen(s)+1);
+}
+static std::string get16(uint64_t at) {
+  std::string s; uint16_t v=1;
+  for (size_t i=0; guest_read(ctx, at+i*2, v) && v; i++) s.push_back((char)v);
+  return s;
+}
+static void set_d(double v, int reg=0) { std::memcpy(ctx.ymm[reg], &v, 8); }
+static double get_d() { double v; std::memcpy(&v, ctx.ymm[0], 8); return v; }
+static void set_f(float v, int reg=0) { std::memcpy(ctx.ymm[reg], &v, 4); }
+static float get_f() { float v; std::memcpy(&v, ctx.ymm[0], 4); return v; }
+enum : uint64_t { A=0x2000,B=0x3000,C=0x4000,D=0x5000,E=0x6000,F=0x7000,
+                  G=0x9000,H=0xA000 };
+static void guest_thread_fn(GuestCtx& c) {
+  uint64_t seen = 0; guest_read(c, 0x6000, seen);
+  guest_write(c, 0x6000, seen + 1);
+  c.gpr[RAX] = c.gpr[RCX] + 1;
+}
+int main() {
+  setenv("DMC5RT_GUEST_ROOT", "/tmp/dmc5rt-batch3-test", 1);
+  std::system("rm -rf /tmp/dmc5rt-batch3-test");
+  if (!guest_init(ctx, 8<<20)) return 1;
+  ctx.image_base = 0x140000000ull; ctx.gpr[RSP] = 0x8000;
+  register_win32_shims();
+  const char* K="kernel32.dll";
+  const char* M="api-ms-win-crt-math-l1-1-0.dll";
+  // Math
+  set_d(9.0); call(M,"sqrt"); CHECK(std::fabs(get_d()-3.0)<1e-12);
+  set_d(2.0); set_d(10.0,1); call(M,"pow"); CHECK(get_d()==1024.0);
+  set_f(0.5f); call(M,"sinf"); CHECK(std::fabs(get_f()-std::sin(0.5f))<1e-6f);
+  set_d(12.0); call(M,"frexp",0,E);
+  int32_t expv=0; guest_read(ctx,E,expv);
+  CHECK(get_d()==0.75 && expv==4);
+  set_d(-3.25); call(M,"modf",0,E);
+  double ip=0; guest_read(ctx,E,ip); CHECK(get_d()==-0.25 && ip==-3.0);
+  // Heap
+  const char* HP="api-ms-win-crt-heap-l1-1-0.dll";
+  uint64_t p = call(HP,"malloc",64); CHECK(p!=0);
+  put8(p,"hello");
+  uint64_t p2 = call(HP,"realloc",p,128); CHECK(p2!=0);
+  CHECK(std::strcmp((const char*)ctx.mem+p2,"hello")==0);
+  uint64_t z = call(HP,"calloc",4,8);
+  CHECK(z!=0 && ctx.mem[z]==0 && ctx.mem[z+31]==0);
+  call(HP,"free",p2);
+  uint64_t lp = call(K,"LocalAlloc",0x40,32);
+  CHECK(lp!=0 && ctx.mem[lp]==0);
+  CHECK(call(K,"LocalFree",lp)==0);
+  CHECK(call(K,"LocalFree",0x1234)==0x1234);
+  // VCRUNTIME strings
+  put8(A,"hello world"); put8(B,"xyz");
+  CHECK(call("vcruntime140.dll","strstr",A,B)==0);
+  put8(B,"wor");
+  CHECK(call("vcruntime140.dll","strstr",A,B)==A+6);
+  CHECK(call("vcruntime140.dll","strchr",A,'o')==A+4);
+  CHECK(call("vcruntime140.dll","strrchr",A,'o')==A+7);
+  CHECK(call("vcruntime140.dll","memchr",A,'w',11)==A+6);
+  put8(B,"hello worle");
+  CHECK((int64_t)call("vcruntime140.dll","memcmp",A,B,11)<0);
+  // Module / proc
+  put8(A,"kernel32.dll");
+  uint64_t mod = call(K,"LoadLibraryA",A); CHECK(mod!=0);
+  put8(B,"CreateFileW");
+  uint64_t proc = call(K,"GetProcAddress",mod,B); CHECK(proc!=0);
+  CHECK(find_guest_fn(proc)!=nullptr);
+  put8(B,"NoSuchExportXYZ");
+  CHECK(call(K,"GetProcAddress",mod,B)==0);
+  put8(A,"not_a_real_dll_xyz.dll");
+  CHECK(call(K,"LoadLibraryA",A)==0);
+  CHECK(call(K,"FreeLibrary",mod)==1);
+  // Conversions UTF-8 round trip (é = C3 A9)
+  put8(A,"caf\xC3\xA9");
+  stack(0,B); stack(1,64);
+  CHECK(call(K,"MultiByteToWideChar",65001,0,A,~0ull)==5);
+  uint16_t ch=0; guest_read(ctx,B+3*2,ch); CHECK(ch==0xE9);
+  stack(0,C); stack(1,64); stack(2,0); stack(3,0);
+  CHECK(call(K,"WideCharToMultiByte",65001,0,B,~0ull)==6);
+  CHECK(std::memcmp(ctx.mem+C,"caf\xC3\xA9",6)==0);
+  // System info / version
+  call(K,"GetSystemInfo",E);
+  uint16_t arch=0; guest_read(ctx,E,arch); CHECK(arch==9);
+  uint32_t ncpu=0; guest_read(ctx,E+32,ncpu); CHECK(ncpu>=1);
+  std::memset(ctx.mem+E,0,284);
+  guest_write(ctx,E,(uint32_t)284);
+  guest_write(ctx,E+4,(uint32_t)10);  // want major >= 10
+  uint64_t mask = call(K,"VerSetConditionMask",0,2,3);
+  CHECK(call(K,"VerifyVersionInfoW",E,2,mask)==1);
+  guest_write(ctx,E+4,(uint32_t)11);
+  CHECK(call(K,"VerifyVersionInfoW",E,2,mask)==0);
+  // File round trip through guest root
+  put16(A,"save\\slot1.dat");
+  stack(0,2); stack(1,0x80); stack(2,0);  // CREATE_ALWAYS
+  uint64_t fh = call(K,"CreateFileW",A,0xC0000000ull,0,0);
+  CHECK(fh!=~0ull && fh!=0);
+  put8(B,"DMC5SAVE");
+  CHECK(call(K,"WriteFile",fh,B,8,E)==1);
+  uint32_t written=0; guest_read(ctx,E,written); CHECK(written==8);
+  CHECK(call(K,"SetFilePointer",fh,0,0,0)==0);
+  std::memset(ctx.mem+C,0,16);
+  CHECK(call(K,"ReadFile",fh,C,8,E)==1);
+  CHECK(std::memcmp(ctx.mem+C,"DMC5SAVE",8)==0);
+  CHECK(call(K,"GetFileSize",fh,0)==8);
+  CHECK(call(K,"CloseHandle",fh)==1);
+  put16(A,"save\\slot1.dat");
+  CHECK(call(K,"GetFileAttributesW",A)==0x80);
+  put16(A,"save\\missing.dat");
+  CHECK(call(K,"GetFileAttributesW",A)==0xffffffffull);
+  // FindFirst/Next
+  put16(A,"save\\*.dat");
+  uint64_t find = call(K,"FindFirstFileW",A,D);
+  CHECK(find!=~0ull);
+  CHECK(get16(D+44)=="slot1.dat");
+  CHECK(call(K,"FindNextFileW",find,D)==0);
+  CHECK(call(K,"FindClose",find)==1);
+  // INI profile
+  put16(A,"Settings"); put16(B,"Quality"); put16(C,"High");
+  put16(D,"config.ini");
+  CHECK(call(K,"WritePrivateProfileStringW",A,B,C,D)==1);
+  put16(C,"Low"); stack(0,64); stack(1,D);
+  uint64_t n = call(K,"GetPrivateProfileStringW",A,B,C,E);
+  CHECK(n==4 && get16(E)=="High");
+  // stdio fopen/fwrite/fread + vsprintf
+  const char* S="api-ms-win-crt-stdio-l1-1-0.dll";
+  put8(A,"notes.txt"); put8(B,"w");
+  uint64_t fp = call(S,"fopen",A,B); CHECK(fp!=0);
+  put8(C,"abc123");
+  CHECK(call(S,"fwrite",C,1,6,fp)==6);
+  CHECK(call(S,"fclose",fp)==0);
+  put8(B,"r");
+  fp = call(S,"fopen",A,B); CHECK(fp!=0);
+  std::memset(ctx.mem+D,0,16);
+  CHECK(call(S,"fread",D,1,6,fp)==6);
+  CHECK(std::memcmp(ctx.mem+D,"abc123",6)==0);
+  call(S,"fclose",fp);
+  put8(A,"hp=%d name=%s pi=%.2f hex=%llx");
+  put8(B,"Nero");
+  guest_write(ctx,G,(uint64_t)42); guest_write(ctx,G+8,B);
+  double pi=3.14159; uint64_t pib; std::memcpy(&pib,&pi,8);
+  guest_write(ctx,G+16,pib); guest_write(ctx,G+24,(uint64_t)0xDEAD);
+  stack(0,0); stack(1,G);
+  call(S,"__stdio_common_vsprintf",0,E,256,A);
+  CHECK(std::strcmp((const char*)ctx.mem+E,
+                     "hp=42 name=Nero pi=3.14 hex=dead")==0);
+  // vswscanf
+  put16(A," 17 2.5");
+  put16(B,"%d %f");
+  guest_write(ctx,G,E); guest_write(ctx,G+8,F);
+  stack(0,0); stack(1,G);
+  CHECK(call(S,"__stdio_common_vswscanf",0,A,64,B)==2);
+  int32_t iv=0; guest_read(ctx,E,iv); CHECK(iv==17);
+  float fv=0; guest_read(ctx,F,fv); CHECK(std::fabs(fv-2.5f)<1e-6f);
+  // CRT runtime: initterm calls registered guest fn
+  register_guest_fn(0x777000, guest_thread_fn);
+  guest_write(ctx,G,(uint64_t)0); guest_write(ctx,G+8,(uint64_t)0x777000);
+  guest_write(ctx,G+16,(uint64_t)~0ull);
+  guest_write(ctx,E,(uint64_t)41);
+  call("api-ms-win-crt-runtime-l1-1-0.dll","_initterm",G,G+24);
+  uint64_t seen=0; guest_read(ctx,E,seen); CHECK(seen==42);
+  // exit throws GuestExit
+  bool threw=false;
+  try { call("api-ms-win-crt-runtime-l1-1-0.dll","exit",7); }
+  catch (const GuestExit& e) { threw = e.code==7; }
+  CHECK(threw);
+  // RaiseException throws GuestException
+  threw=false;
+  try { call(K,"RaiseException",0xE06D7363,0,0,0); }
+  catch (const GuestException& e) { threw = e.code==0xE06D7363; }
+  CHECK(threw);
+  // Thread create/wait/exit code
+  stack(0,0); stack(1,E);
+  uint64_t th = call(K,"CreateThread",0,0,0x777000,99);
+  CHECK(th!=0);
+  CHECK(call(K,"WaitForSingleObject",th,5000)==0);
+  CHECK(call(K,"GetExitCodeThread",th,F)==1);
+  uint32_t code=0; guest_read(ctx,F,code); CHECK(code==100);
+  // WaitForMultipleObjectsEx over events
+  uint64_t ev1 = call(K,"CreateEventW",0,1,0,0);
+  uint64_t ev2 = call(K,"CreateEventW",0,1,1,0);
+  guest_write(ctx,G,ev1); guest_write(ctx,G+8,ev2);
+  stack(0,0); stack(1,0);
+  CHECK(call(K,"WaitForMultipleObjectsEx",2,G,0,0)==1);
+  CHECK(call(K,"WaitForMultipleObjectsEx",2,G,1,0)==0x102);
+  // DuplicateHandle shares event state
+  stack(0,F); stack(1,0); stack(2,0); stack(3,2);
+  CHECK(call(K,"DuplicateHandle",~0ull,ev1,~0ull,0)==1);
+  uint64_t dup=0; guest_read(ctx,F,dup); CHECK(dup!=0 && dup!=ev1);
+  CHECK(call(K,"SetEvent",dup)==1);
+  CHECK(call(K,"WaitForSingleObject",ev1,0)==0);
+  // CONCRT queue FIFO
+  const char* CC="concrt140.dll";
+  call(CC,"??0_Concurrent_queue_base_v4@details@Concurrency@@IEAA@_K@Z",H,8);
+  CHECK(call(CC,"?_Internal_empty@_Concurrent_queue_base_v4@details@Concurrency@@IEBA_NXZ",H)==1);
+  guest_write(ctx,E,(uint64_t)111);
+  call(CC,"?_Internal_push@_Concurrent_queue_base_v4@details@Concurrency@@IEAAXPEBX@Z",H,E);
+  guest_write(ctx,E,(uint64_t)222);
+  call(CC,"?_Internal_push@_Concurrent_queue_base_v4@details@Concurrency@@IEAAXPEBX@Z",H,E);
+  CHECK(call(CC,"?_Internal_pop_if_present@_Concurrent_queue_base_v4@details@Concurrency@@IEAA_NPEAX@Z",H,F)==1);
+  uint64_t qv=0; guest_read(ctx,F,qv); CHECK(qv==111);
+  CHECK(call(CC,"?_Internal_pop_if_present@_Concurrent_queue_base_v4@details@Concurrency@@IEAA_NPEAX@Z",H,F)==1);
+  guest_read(ctx,F,qv); CHECK(qv==222);
+  CHECK(call(CC,"?_Internal_pop_if_present@_Concurrent_queue_base_v4@details@Concurrency@@IEAA_NPEAX@Z",H,F)==0);
+  // DXGI factory + adapter + D3D11 device/context/swapchain COM
+  // IID_ID3D11Device / IID_IDXGIFactory1 in guest memory
+  auto put_guid=[&](uint64_t at, uint32_t d1, uint16_t d2, uint16_t d3,
+                    const uint8_t d4[8]){
+    guest_write(ctx,at,d1); guest_write(ctx,at+4,d2); guest_write(ctx,at+6,d3);
+    std::memcpy(ctx.mem+at+8,d4,8);
+  };
+  const uint8_t f1d4[8]={0xa8,0x29,0x25,0x3c,0x83,0xd1,0xb3,0x87};
+  put_guid(A,0x770aae78,0xf26f,0x4dba,f1d4);
+  CHECK(call("dxgi.dll","CreateDXGIFactory1",A,E)==0);
+  uint64_t factory=0; guest_read(ctx,E,factory); CHECK(factory!=0);
+  auto com_call=[&](uint64_t obj, int slot, uint64_t a=0, uint64_t b=0,
+                    uint64_t c=0, uint64_t d=0){
+    uint64_t vt=0; guest_read(ctx,obj,vt);
+    uint64_t target=0; guest_read(ctx,vt+slot*8,target);
+    GuestFn fn=find_guest_fn(target);
+    if(!fn){ checks++; fails++; std::printf("FAIL com slot %d\n",slot); return (uint64_t)0; }
+    ctx.gpr[RCX]=obj; ctx.gpr[RDX]=a; ctx.gpr[8]=b; ctx.gpr[9]=c;
+    stack(0,d); fn(ctx); return ctx.gpr[RAX];
+  };
+  CHECK(com_call(factory,13)==1);            // IsCurrent
+  CHECK(com_call(factory,7,0,F)==0);         // EnumAdapters(0)
+  uint64_t adapter=0; guest_read(ctx,F,adapter); CHECK(adapter!=0);
+  CHECK(com_call(factory,7,1,F)==0x887A0002u);  // no second adapter
+  std::memset(ctx.mem+G,0,512);
+  CHECK(com_call(adapter,10,G)==0);          // GetDesc1
+  CHECK(get16(G).rfind("Adreno 825",0)==0);
+  uint32_t vendor=0; guest_read(ctx,G+256,vendor); CHECK(vendor==0x5143);
+  // D3D11CreateDevice: levels [11_0], sdk 7
+  guest_write(ctx,A,(uint32_t)0xb000);
+  stack(0,A); stack(1,1); stack(2,7); stack(3,E); stack(4,F); stack(5,G);
+  CHECK(call("d3d11.dll","D3D11CreateDevice",0,1,0,0)==0);
+  uint64_t device=0, context=0; uint32_t level=0;
+  guest_read(ctx,E,device); guest_read(ctx,G,context); guest_read(ctx,F,level);
+  CHECK(device!=0 && context!=0 && level==0xb000);
+  CHECK(com_call(device,41)==0xb000);        // GetFeatureLevel
+  CHECK(com_call(device,43)==0);             // GetDeviceRemovedReason
+  CHECK(com_call(device,7)==0x80004001u);    // CreateBuffer E_NOTIMPL honest
+  CHECK(com_call(context,3,F)==0);           // context GetDevice
+  uint64_t dev2=0; guest_read(ctx,F,dev2); CHECK(dev2==device);
+  // SwapChain via factory slot 10
+  std::memset(ctx.mem+A,0,72);
+  guest_write(ctx,A,(uint32_t)1280); guest_write(ctx,A+4,(uint32_t)720);
+  guest_write(ctx,A+40,(uint32_t)2);
+  CHECK(com_call(factory,10,device,A,F)==0);
+  uint64_t swap=0; guest_read(ctx,F,swap); CHECK(swap!=0);
+  uint64_t before=0;
+  CHECK(com_call(swap,17,E)==0); guest_read(ctx,E,before);
+  CHECK(com_call(swap,8,1,0)==0);            // Present
+  CHECK(com_call(swap,17,E)==0);
+  uint32_t after=0; guest_read(ctx,E,after);
+  CHECK(after==(uint32_t)before+1);
+  std::memset(ctx.mem+G,0,72);
+  CHECK(com_call(swap,12,G)==0);             // GetDesc
+  uint32_t sw=0; guest_read(ctx,G,sw); CHECK(sw==1280);
+  CHECK(com_call(swap,9)==0x80004001u);      // GetBuffer E_NOTIMPL honest
+  // QueryInterface bad IID -> E_NOINTERFACE, AddRef/Release counts
+  std::memset(ctx.mem+A,0,16); guest_write(ctx,A,(uint32_t)0xdeadbeef);
+  CHECK(com_call(device,0,A,F)==0x80004002u);
+  uint64_t refs=com_call(device,1);
+  CHECK(com_call(device,2)==refs-1);
+  std::printf("[shim-batch3] %d checks, %d fails\n", checks, fails);
+  return fails ? 1 : 0;
+}

@@ -1,0 +1,1985 @@
+#include "dmc5rt/win32_shim.h"
+#include "dmc5rt/dx11_vulkan.h"
+#include "dmc5rt/log.h"
+#include <algorithm>
+#include <atomic>
+#include <thread>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+#if defined(__unix__) || defined(__ANDROID__)
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/sysinfo.h>
+#include <unistd.h>
+#endif
+// Phase F batch 3: KERNEL32 file/module/misc + CRT math/heap/stdio/
+// runtime + VCRUNTIME strings + CONCRT queue + DXGI/D3D11 COM prep.
+// Real semantics where the platform allows; honest Win32/HRESULT/errno
+// failures where it does not (no registry, no other processes, no AMD
+// AGS, no network stack yet -- those imports stay unbound, not faked).
+// Guest paths map under $DMC5RT_GUEST_ROOT (default ./guest_fs); drive
+// letters and .. cannot escape the root.
+namespace dmc5rt {
+namespace {
+constexpr uint32_t kErrFileNotFound = 2, kErrPathNotFound = 3,
+                   kErrInvalidHandle = 6, kErrInvalidParameter = 87,
+                   kErrInsufficientBuffer = 122, kErrAlreadyExists = 183,
+                   kErrModNotFound = 126, kErrProcNotFound = 127;
+uint64_t stack_arg(GuestCtx& c, int idx) {
+  uint64_t v = 0;
+  guest_read(c, c.gpr[RSP] + 0x28 + (uint64_t)idx * 8, v);
+  return v;
+}
+uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
+  if (!c.mem || !size) return 0;
+  if (!c.bump) c.bump = 0x100000;
+  uint64_t at = (c.bump + 15) & ~15ull;
+  if (size > c.mem_size || at > c.mem_size - size) return 0;
+  std::memset(c.mem + at, 0, (size_t)size);
+  c.bump = at + size;
+  return at;
+}
+std::string read_narrow(GuestCtx& c, uint64_t at, size_t max = 4096) {
+  std::string s;
+  for (size_t i = 0; i < max; i++) {
+    uint8_t b = 0;
+    if (!guest_read(c, at + i, b) || !b) break;
+    s.push_back((char)b);
+  }
+  return s;
+}
+std::u16string read_wide(GuestCtx& c, uint64_t at, size_t max = 4096) {
+  std::u16string s;
+  for (size_t i = 0; i < max; i++) {
+    uint16_t v = 0;
+    if (!guest_read(c, at + i * 2, v) || !v) break;
+    s.push_back((char16_t)v);
+  }
+  return s;
+}
+std::string wide_to_utf8(const std::u16string& w) {
+  std::string out;
+  for (size_t i = 0; i < w.size(); i++) {
+    uint32_t cp = w[i];
+    if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < w.size() &&
+        w[i + 1] >= 0xDC00 && w[i + 1] <= 0xDFFF) {
+      cp = 0x10000 + ((cp - 0xD800) << 10) + (w[i + 1] - 0xDC00);
+      i++;
+    }
+    if (cp < 0x80) out.push_back((char)cp);
+    else if (cp < 0x800) {
+      out.push_back((char)(0xC0 | (cp >> 6)));
+      out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+      out.push_back((char)(0xE0 | (cp >> 12)));
+      out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else {
+      out.push_back((char)(0xF0 | (cp >> 18)));
+      out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+      out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+  }
+  return out;
+}
+std::u16string utf8_to_wide(const std::string& s) {
+  std::u16string out;
+  for (size_t i = 0; i < s.size();) {
+    uint8_t b = (uint8_t)s[i];
+    uint32_t cp; int len;
+    if (b < 0x80) { cp = b; len = 1; }
+    else if ((b & 0xE0) == 0xC0) { cp = b & 0x1F; len = 2; }
+    else if ((b & 0xF0) == 0xE0) { cp = b & 0x0F; len = 3; }
+    else if ((b & 0xF8) == 0xF0) { cp = b & 0x07; len = 4; }
+    else { cp = 0xFFFD; len = 1; }
+    if (len > 1) {
+      if (i + len > s.size()) { cp = 0xFFFD; len = 1; }
+      else {
+        for (int k = 1; k < len; k++) {
+          uint8_t cb = (uint8_t)s[i + k];
+          if ((cb & 0xC0) != 0x80) { cp = 0xFFFD; len = k; break; }
+          cp = (cp << 6) | (cb & 0x3F);
+        }
+      }
+    }
+    i += len;
+    if (cp >= 0x10000) {
+      cp -= 0x10000;
+      out.push_back((char16_t)(0xD800 + (cp >> 10)));
+      out.push_back((char16_t)(0xDC00 + (cp & 0x3FF)));
+    } else out.push_back((char16_t)cp);
+  }
+  return out;
+}
+bool write_wide(GuestCtx& c, uint64_t at, const std::u16string& w, bool nul = true) {
+  if (!guest_range(c, at, (w.size() + (nul ? 1 : 0)) * 2)) return false;
+  for (size_t i = 0; i < w.size(); i++) guest_write(c, at + i * 2, (uint16_t)w[i]);
+  if (nul) guest_write(c, at + w.size() * 2, (uint16_t)0);
+  return true;
+}
+bool write_narrow(GuestCtx& c, uint64_t at, const std::string& s, bool nul = true) {
+  if (!guest_range(c, at, s.size() + (nul ? 1 : 0))) return false;
+  std::memcpy(c.mem + at, s.data(), s.size());
+  if (nul) c.mem[at + s.size()] = 0;
+  return true;
+}
+// String-returning Win32 API helper: (buffer, sizeChars) in rcx/rdx style
+// is handled by callers; here: returns length written excl. NUL, or
+// required size incl. NUL when buffer too small (Get*DirectoryW style).
+uint64_t return_wide_string(GuestCtx& c, uint64_t buf, uint64_t size,
+                            const std::u16string& w) {
+  if (!buf || size <= w.size()) {
+    set_last_error(kErrInsufficientBuffer);
+    return w.size() + 1;
+  }
+  write_wide(c, buf, w);
+  return w.size();
+}
+double xmm0_double(GuestCtx& c) {
+  double v; std::memcpy(&v, c.ymm[0], 8); return v;
+}
+float xmm0_float(GuestCtx& c) {
+  float v; std::memcpy(&v, c.ymm[0], 4); return v;
+}
+double xmm1_double(GuestCtx& c) {
+  double v; std::memcpy(&v, c.ymm[1], 8); return v;
+}
+float xmm1_float(GuestCtx& c) {
+  float v; std::memcpy(&v, c.ymm[1], 4); return v;
+}
+void set_xmm0_double(GuestCtx& c, double v) { std::memcpy(c.ymm[0], &v, 8); }
+void set_xmm0_float(GuestCtx& c, float v) { std::memcpy(c.ymm[0], &v, 4); }
+
+// ---- CRT heap (malloc family + LocalAlloc share the guest bump heap) ----
+// 16-byte header before the returned pointer: [size][magic]. free() is a
+// no-op on the bump heap (memory is reclaimed with the guest image), but
+// realloc copies the recorded size, and bad pointers are rejected.
+constexpr uint64_t kHeapMagic = 0xD3C5BEEFCAFEull;
+uint64_t heap_alloc(GuestCtx& c, uint64_t size, bool zero) {
+  if (size > (1ull << 31)) return 0;
+  uint64_t at = alloc_guest(c, size + 16);
+  if (!at) return 0;
+  guest_write(c, at, size);
+  guest_write(c, at + 8, kHeapMagic);
+  if (!zero && size) std::memset(c.mem + at + 16, 0xCD, (size_t)size);
+  return at + 16;
+}
+bool heap_size(GuestCtx& c, uint64_t ptr, uint64_t& size) {
+  uint64_t magic = 0;
+  return ptr >= 16 && guest_read(c, ptr - 16, size) &&
+         guest_read(c, ptr - 8, magic) && magic == kHeapMagic;
+}
+void s_malloc(GuestCtx& c) { c.gpr[RAX] = heap_alloc(c, c.gpr[RCX], false); }
+void s_calloc(GuestCtx& c) {
+  uint64_t n = c.gpr[RCX], sz = c.gpr[RDX];
+  if (sz && n > ~0ull / sz) { c.gpr[RAX] = 0; return; }
+  c.gpr[RAX] = heap_alloc(c, n * sz, true);
+}
+void s_realloc(GuestCtx& c) {
+  if (!c.gpr[RCX]) { c.gpr[RAX] = heap_alloc(c, c.gpr[RDX], false); return; }
+  if (!c.gpr[RDX]) { c.gpr[RAX] = 0; return; }  // realloc(p,0) frees
+  uint64_t old = 0;
+  if (!heap_size(c, c.gpr[RCX], old)) { c.gpr[RAX] = 0; return; }
+  uint64_t np = heap_alloc(c, c.gpr[RDX], false);
+  if (np) std::memcpy(c.mem + np, c.mem + c.gpr[RCX],
+                      (size_t)std::min(old, c.gpr[RDX]));
+  c.gpr[RAX] = np;
+}
+void s_free(GuestCtx& c) { c.gpr[RAX] = 0; }
+static int g_new_mode = 0;
+void s_set_new_mode(GuestCtx& c) {
+  int prev = g_new_mode;
+  g_new_mode = (int)c.gpr[RCX];
+  c.gpr[RAX] = (uint64_t)(int64_t)prev;
+}
+void s_local_alloc(GuestCtx& c) {  // (flags, bytes); LMEM_ZEROINIT=0x40
+  c.gpr[RAX] = heap_alloc(c, c.gpr[RDX], (c.gpr[RCX] & 0x40) != 0);
+}
+void s_local_free(GuestCtx& c) {  // returns NULL on success
+  uint64_t sz = 0;
+  c.gpr[RAX] = (!c.gpr[RCX] || heap_size(c, c.gpr[RCX], sz)) ? 0 : c.gpr[RCX];
+}
+void s_co_task_mem_alloc(GuestCtx& c) { c.gpr[RAX] = heap_alloc(c, c.gpr[RCX], false); }
+void s_co_task_mem_free(GuestCtx& c) { c.gpr[RAX] = 0; }
+
+// ---- CRT math (xmm0/xmm1 in, xmm0 out; host libm semantics) ----
+template <double (*F)(double)> void math1(GuestCtx& c) { set_xmm0_double(c, F(xmm0_double(c))); }
+template <float (*F)(float)> void math1f(GuestCtx& c) { set_xmm0_float(c, F(xmm0_float(c))); }
+template <double (*F)(double, double)> void math2(GuestCtx& c) {
+  set_xmm0_double(c, F(xmm0_double(c), xmm1_double(c)));
+}
+template <float (*F)(float, float)> void math2f(GuestCtx& c) {
+  set_xmm0_float(c, F(xmm0_float(c), xmm1_float(c)));
+}
+void s_frexp(GuestCtx& c) {  // (x, int* exp)
+  int e = 0;
+  double r = std::frexp(xmm0_double(c), &e);
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (int32_t)e);
+  set_xmm0_double(c, r);
+}
+void s_modf(GuestCtx& c) {  // (x, double* intpart)
+  double ip = 0;
+  double r = std::modf(xmm0_double(c), &ip);
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], ip);
+  set_xmm0_double(c, r);
+}
+static uint64_t g_matherr_handler = 0;
+void s_setusermatherr(GuestCtx& c) {
+  uint64_t prev = g_matherr_handler;
+  g_matherr_handler = c.gpr[RCX];
+  c.gpr[RAX] = prev;
+}
+
+// ---- VCRUNTIME string search ----
+void s_strchr(GuestCtx& c) {
+  uint8_t want = (uint8_t)c.gpr[RDX];
+  for (uint64_t i = 0;; i++) {
+    uint8_t b = 0;
+    if (!guest_read(c, c.gpr[RCX] + i, b)) { c.gpr[RAX] = 0; return; }
+    if (b == want) { c.gpr[RAX] = c.gpr[RCX] + i; return; }
+    if (!b) { c.gpr[RAX] = 0; return; }
+  }
+}
+void s_strrchr(GuestCtx& c) {
+  uint8_t want = (uint8_t)c.gpr[RDX];
+  uint64_t found = 0;
+  for (uint64_t i = 0;; i++) {
+    uint8_t b = 0;
+    if (!guest_read(c, c.gpr[RCX] + i, b)) break;
+    if (b == want) found = c.gpr[RCX] + i;
+    if (!b) break;
+  }
+  c.gpr[RAX] = found;
+}
+void s_memchr(GuestCtx& c) {
+  uint8_t want = (uint8_t)c.gpr[RDX];
+  if (!guest_range(c, c.gpr[RCX], (size_t)c.gpr[8])) { c.gpr[RAX] = 0; return; }
+  const void* p = std::memchr(c.mem + c.gpr[RCX], want, (size_t)c.gpr[8]);
+  c.gpr[RAX] = p ? c.gpr[RCX] + (uint64_t)((const uint8_t*)p - (c.mem + c.gpr[RCX])) : 0;
+}
+void s_memcmp(GuestCtx& c) {
+  if (!guest_range(c, c.gpr[RCX], (size_t)c.gpr[8]) ||
+      !guest_range(c, c.gpr[RDX], (size_t)c.gpr[8])) { c.gpr[RAX] = 0; return; }
+  int r = std::memcmp(c.mem + c.gpr[RCX], c.mem + c.gpr[RDX], (size_t)c.gpr[8]);
+  c.gpr[RAX] = (uint64_t)(int64_t)r;
+}
+void s_strstr(GuestCtx& c) {
+  std::string hay = read_narrow(c, c.gpr[RCX], 1 << 20);
+  std::string needle = read_narrow(c, c.gpr[RDX], 1 << 16);
+  size_t pos = needle.empty() ? 0 : hay.find(needle);
+  c.gpr[RAX] = pos == std::string::npos ? 0 : c.gpr[RCX] + pos;
+}
+void s_wcschr(GuestCtx& c) {
+  uint16_t want = (uint16_t)c.gpr[RDX];
+  for (uint64_t i = 0;; i++) {
+    uint16_t v = 0;
+    if (!guest_read(c, c.gpr[RCX] + i * 2, v)) { c.gpr[RAX] = 0; return; }
+    if (v == want) { c.gpr[RAX] = c.gpr[RCX] + i * 2; return; }
+    if (!v) { c.gpr[RAX] = 0; return; }
+  }
+}
+void s_wcsrchr(GuestCtx& c) {
+  uint16_t want = (uint16_t)c.gpr[RDX];
+  uint64_t found = 0;
+  for (uint64_t i = 0;; i++) {
+    uint16_t v = 0;
+    if (!guest_read(c, c.gpr[RCX] + i * 2, v)) break;
+    if (v == want) found = c.gpr[RCX] + i * 2;
+    if (!v) break;
+  }
+  c.gpr[RAX] = found;
+}
+void s_wcsstr(GuestCtx& c) {
+  std::u16string hay = read_wide(c, c.gpr[RCX], 1 << 20);
+  std::u16string needle = read_wide(c, c.gpr[RDX], 1 << 16);
+  size_t pos = needle.empty() ? 0 : hay.find(needle);
+  c.gpr[RAX] = pos == std::u16string::npos ? 0 : c.gpr[RCX] + pos * 2;
+}
+
+// ---- KERNEL32 module / process misc ----
+bool known_module(const std::string& lower_name) {
+  static const char* known[] = {
+      "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "ole32.dll",
+      "oleaut32.dll", "shell32.dll", "winmm.dll", "ws2_32.dll", "winhttp.dll",
+      "d3d11.dll", "d3d12.dll", "dxgi.dll", "vcruntime140.dll",
+      "msvcp140.dll", "concrt140.dll", "ucrtbase.dll", "steam_api64.dll",
+      "dbghelp.dll", "setupapi.dll", "hid.dll", "mfplat.dll",
+      "mfreadwrite.dll", "xinput1_3.dll", "dinput8.dll", "imm32.dll",
+      "iphlpapi.dll", "amd_ags_x64.dll", "ntdll.dll"};
+  if (lower_name.rfind("api-ms-win-", 0) == 0 ||
+      lower_name.rfind("ext-ms-win-", 0) == 0) return true;
+  for (const char* k : known) if (lower_name == k) return true;
+  return false;
+}
+uint64_t module_base(const std::string& lower_name) {
+  uint64_t hash = 1469598103934665603ull;
+  for (char ch : lower_name) { hash ^= (uint8_t)ch; hash *= 1099511628211ull; }
+  return 0x7FF000000000ull | (hash & 0xFFFFF000ull);
+}
+std::string module_leaf(std::string name) {
+  for (char& ch : name) {
+    if (ch == '/') ch = '\\';
+    ch = (char)std::tolower((uint8_t)ch);
+  }
+  size_t slash = name.find_last_of('\\');
+  if (slash != std::string::npos) name = name.substr(slash + 1);
+  if (name.find('.') == std::string::npos) name += ".dll";
+  return name;
+}
+void load_library_impl(GuestCtx& c, const std::string& raw) {
+  std::string leaf = module_leaf(raw);
+  if (!known_module(leaf)) {
+    set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return;
+  }
+  c.gpr[RAX] = module_base(leaf);
+}
+void s_load_library_a(GuestCtx& c) { load_library_impl(c, read_narrow(c, c.gpr[RCX])); }
+void s_load_library_w(GuestCtx& c) {
+  load_library_impl(c, wide_to_utf8(read_wide(c, c.gpr[RCX])));
+}
+void s_free_library(GuestCtx& c) {
+  bool ok = (c.gpr[RCX] & ~0xFFFFF000ull) == 0x7FF000000000ull;
+  if (!ok) set_last_error(kErrModNotFound);
+  c.gpr[RAX] = ok ? 1 : 0;
+}
+void s_get_module_handle_ex_a(GuestCtx& c) {  // (flags, name, outModule)
+  if (!c.gpr[8]) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
+  uint64_t base;
+  if (!c.gpr[RDX]) base = c.image_base ? c.image_base : 0x140000000ull;
+  else {
+    std::string leaf = module_leaf(read_narrow(c, c.gpr[RDX]));
+    if (!known_module(leaf)) {
+      set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return;
+    }
+    base = module_base(leaf);
+  }
+  guest_write(c, c.gpr[8], base);
+  c.gpr[RAX] = 1;
+}
+void s_get_proc_address(GuestCtx& c) {  // (module, nameOrOrdinal)
+  uint8_t first = 0;
+  if (c.gpr[RDX] < 0x10000 &&
+      !(guest_read(c, c.gpr[RDX], first) &&
+        (std::isalpha(first) || first == '_'))) {
+    // Ordinal export (flat guest pointers can also be low, hence the
+    // readable-name check): ordinals are not modeled.
+    set_last_error(kErrProcNotFound); c.gpr[RAX] = 0; return;
+  }
+  std::string name = read_narrow(c, c.gpr[RDX]);
+  ShimFn fn = find_shim_by_name(name.c_str());
+  if (!fn) { set_last_error(kErrProcNotFound); c.gpr[RAX] = 0; return; }
+  static std::mutex m;
+  static std::unordered_map<ShimFn, uint64_t> addrs;
+  std::lock_guard<std::mutex> g(m);
+  auto it = addrs.find(fn);
+  if (it == addrs.end()) {
+    uint64_t at = 0x7FF200000000ull + (uint64_t)addrs.size() * 16;
+    register_guest_fn(at, fn);
+    it = addrs.emplace(fn, at).first;
+  }
+  c.gpr[RAX] = it->second;
+}
+void s_get_module_file_name_w(GuestCtx& c) {  // (module, buffer, size)
+  c.gpr[RAX] = return_wide_string(
+      c, c.gpr[RDX], c.gpr[8],
+      utf8_to_wide("C:\\Games\\DevilMayCry5\\DevilMayCry5.exe"));
+}
+void s_get_system_directory_w(GuestCtx& c) {
+  c.gpr[RAX] = return_wide_string(c, c.gpr[RCX], c.gpr[RDX],
+                                  utf8_to_wide("C:\\Windows\\System32"));
+}
+void s_get_current_directory_w(GuestCtx& c) {
+  c.gpr[RAX] = return_wide_string(
+      c, c.gpr[RDX], c.gpr[RCX],
+      utf8_to_wide("C:\\Games\\DevilMayCry5"));
+}
+void s_get_computer_name_w(GuestCtx& c) {  // (buffer, sizeInOut)
+  uint32_t size = 0;
+  if (c.gpr[RDX]) guest_read(c, c.gpr[RDX], size);
+  std::u16string name = utf8_to_wide("DMC5RT");
+  if (!c.gpr[RCX] || size <= name.size()) {
+    if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)name.size() + 1);
+    set_last_error(kErrInsufficientBuffer); c.gpr[RAX] = 0; return;
+  }
+  write_wide(c, c.gpr[RCX], name);
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)name.size());
+  c.gpr[RAX] = 1;
+}
+void s_get_command_line_w(GuestCtx& c) {
+  static std::mutex m;
+  static std::unordered_map<const uint8_t*, uint64_t> slots;
+  std::lock_guard<std::mutex> g(m);
+  auto it = slots.find(c.mem);
+  if (it == slots.end()) {
+    uint64_t at = alloc_guest(c, 512);
+    if (at) write_wide(c, at, utf8_to_wide(
+        "\"C:\\Games\\DevilMayCry5\\DevilMayCry5.exe\""));
+    it = slots.emplace(c.mem, at).first;
+  }
+  c.gpr[RAX] = it->second;
+}
+void s_get_startup_info_w(GuestCtx& c) {  // STARTUPINFOW, cb at +0
+  if (!guest_range(c, c.gpr[RCX], 104)) { c.gpr[RAX] = 0; return; }
+  std::memset(c.mem + c.gpr[RCX], 0, 104);
+  guest_write(c, c.gpr[RCX], (uint32_t)104);
+  c.gpr[RAX] = 0;
+}
+void s_get_system_info(GuestCtx& c) {
+  if (!guest_range(c, c.gpr[RCX], 48)) { c.gpr[RAX] = 0; return; }
+  std::memset(c.mem + c.gpr[RCX], 0, 48);
+  unsigned n = std::thread::hardware_concurrency();
+  if (!n) n = 8;
+  guest_write(c, c.gpr[RCX] + 0, (uint16_t)9);       // AMD64
+  guest_write(c, c.gpr[RCX] + 4, (uint32_t)4096);    // page size
+  guest_write(c, c.gpr[RCX] + 8, (uint64_t)0x10000);
+  guest_write(c, c.gpr[RCX] + 16, (uint64_t)0x7FFFFFFFFFFFull);
+  guest_write(c, c.gpr[RCX] + 24, n >= 64 ? ~0ull : ((1ull << n) - 1));
+  guest_write(c, c.gpr[RCX] + 32, (uint32_t)n);
+  guest_write(c, c.gpr[RCX] + 36, (uint32_t)8664);   // PROCESSOR_AMD_X8664
+  guest_write(c, c.gpr[RCX] + 40, (uint32_t)65536);
+  guest_write(c, c.gpr[RCX] + 44, (uint16_t)6);
+  c.gpr[RAX] = 0;
+}
+void s_global_memory_status_ex(GuestCtx& c) {
+  uint32_t len = 0;
+  if (!c.gpr[RCX] || !guest_read(c, c.gpr[RCX], len) || len < 64) {
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  uint64_t total = 8ull << 30, avail = 4ull << 30;
+#if defined(__unix__) || defined(__ANDROID__)
+  struct sysinfo si {};
+  if (sysinfo(&si) == 0 && si.totalram) {
+    total = (uint64_t)si.totalram * si.mem_unit;
+    avail = (uint64_t)si.freeram * si.mem_unit;
+  }
+#endif
+  uint32_t load = total ? (uint32_t)(100 - avail * 100 / total) : 0;
+  guest_write(c, c.gpr[RCX] + 4, load);
+  guest_write(c, c.gpr[RCX] + 8, total);
+  guest_write(c, c.gpr[RCX] + 16, avail);
+  guest_write(c, c.gpr[RCX] + 24, total);
+  guest_write(c, c.gpr[RCX] + 32, avail);
+  guest_write(c, c.gpr[RCX] + 40, (uint64_t)0x7FFFFFFFFFFFull);
+  guest_write(c, c.gpr[RCX] + 48, (uint64_t)0x7FFFFFFFFFFFull);
+  guest_write(c, c.gpr[RCX] + 56, (uint64_t)0);
+  c.gpr[RAX] = 1;
+}
+std::filesystem::path guest_root();
+void s_get_disk_free_space_ex_w(GuestCtx& c) {
+  // (dir, freeAvail, total, totalFree)
+  uint64_t total = 64ull << 30, freeb = 32ull << 30;
+#if defined(__unix__) || defined(__ANDROID__)
+  struct statvfs sv {};
+  std::error_code ec;
+  std::filesystem::create_directories(guest_root(), ec);
+  if (statvfs(guest_root().c_str(), &sv) == 0) {
+    total = (uint64_t)sv.f_blocks * sv.f_frsize;
+    freeb = (uint64_t)sv.f_bavail * sv.f_frsize;
+  }
+#endif
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], freeb);
+  if (c.gpr[8]) guest_write(c, c.gpr[8], total);
+  if (c.gpr[9]) guest_write(c, c.gpr[9], freeb);
+  c.gpr[RAX] = 1;
+}
+void locale_string(GuestCtx& c, uint32_t type, uint64_t buf, uint64_t size) {
+  // LOCALE_SNAME=0x5c, SLANGUAGE=0x2, SISO639LANGNAME=0x59, IDEFAULTLANGUAGE=0x9
+  const char* s = "en-US";
+  if (type == 0x2) s = "English (United States)";
+  else if (type == 0x59) s = "en";
+  else if (type == 0x5a) s = "US";
+  else if (type == 0x9 || type == 0x19) s = "0409";
+  std::u16string w = utf8_to_wide(s);
+  if (!buf) { c.gpr[RAX] = w.size() + 1; return; }
+  if (size <= w.size()) {
+    set_last_error(kErrInsufficientBuffer);
+    c.gpr[RAX] = 0; return;
+  }
+  write_wide(c, buf, w);
+  c.gpr[RAX] = w.size() + 1;  // includes NUL per Win32
+}
+void s_get_locale_info_w(GuestCtx& c) {  // (locale, type, buf, size)
+  locale_string(c, (uint32_t)c.gpr[RDX], c.gpr[8], c.gpr[9]);
+}
+void s_get_locale_info_ex(GuestCtx& c) {  // (name, type, buf, size)
+  locale_string(c, (uint32_t)c.gpr[RDX], c.gpr[8], c.gpr[9]);
+}
+void s_get_user_default_lang_id(GuestCtx& c) { c.gpr[RAX] = 0x0409; }
+void s_get_time_zone_information(GuestCtx& c) {
+  if (!guest_range(c, c.gpr[RCX], 172)) { c.gpr[RAX] = 0xffffffffull; return; }
+  std::memset(c.mem + c.gpr[RCX], 0, 172);
+  int32_t bias = 0;
+#if defined(__unix__) || defined(__ANDROID__)
+  std::time_t t = std::time(nullptr);
+  std::tm tm {};
+  if (localtime_r(&t, &tm)) bias = -(int32_t)(tm.tm_gmtoff / 60);
+#endif
+  guest_write(c, c.gpr[RCX], bias);
+  write_wide(c, c.gpr[RCX] + 4, utf8_to_wide("UTC"));
+  write_wide(c, c.gpr[RCX] + 88, utf8_to_wide("UTC"));
+  c.gpr[RAX] = 1;  // TIME_ZONE_ID_STANDARD
+}
+void s_is_processor_feature_present(GuestCtx& c) {
+  // x64 baseline the lifter guarantees (SSE/SSE2/SSE3/SSSE3 via helpers);
+  // AVX not claimed (VEX surface is 19 insns, handled separately).
+  static const uint32_t yes[] = {0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 36};
+  bool ok = false;
+  for (uint32_t f : yes) ok = ok || (uint32_t)c.gpr[RCX] == f;
+  c.gpr[RAX] = ok ? 1 : 0;
+}
+void s_initialize_slist_head(GuestCtx& c) {
+  if (guest_range(c, c.gpr[RCX], 16))
+    std::memset(c.mem + c.gpr[RCX], 0, 16);
+  c.gpr[RAX] = 0;
+}
+void s_ver_set_condition_mask(GuestCtx& c) {  // (mask, type, condition)
+  uint64_t mask = c.gpr[RCX];
+  uint32_t type = (uint32_t)c.gpr[RDX], cond = (uint32_t)c.gpr[8];
+  int shift = -1;
+  for (int i = 0; i < 8; i++) if (type == (1u << i)) shift = i * 3;
+  if (shift < 0 || cond > 7) { c.gpr[RAX] = mask; return; }
+  mask &= ~(7ull << shift);
+  mask |= (uint64_t)cond << shift;
+  c.gpr[RAX] = mask;
+}
+bool ver_compare(uint32_t have, uint32_t want, uint32_t cond) {
+  switch (cond) {  // VER_EQUAL..VER_AND
+    case 1: return have == want;
+    case 2: return have > want;
+    case 3: return have >= want;
+    case 4: return have < want;
+    case 5: return have <= want;
+    case 6: return (have & want) == want;
+    case 7: return (have | want) != 0;
+    default: return true;
+  }
+}
+void s_verify_version_info_w(GuestCtx& c) {  // (info, typeMask, condMask)
+  uint32_t type_mask = (uint32_t)c.gpr[RDX];
+  uint64_t cond_mask = c.gpr[8];
+  if (!guest_range(c, c.gpr[RCX], 284)) {
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  // Reported OS: Windows 10.0 build 19045, platform NT, workstation.
+  struct { uint32_t type; uint32_t have; uint64_t off; bool word; } fields[] = {
+      {0x01, 0, 8, false},       // minor
+      {0x02, 10, 4, false},      // major
+      {0x04, 19045, 12, false},  // build
+      {0x08, 2, 16, false},      // platform
+      {0x10, 0, 278, true},      // sp minor
+      {0x20, 0, 276, true},      // sp major
+      {0x40, 0, 280, true},      // suite mask
+      {0x80, 1, 282, true},      // product type (workstation)
+  };
+  for (auto& f : fields) {
+    if (!(type_mask & f.type)) continue;
+    uint32_t want = 0;
+    if (f.word) { uint16_t v = 0; guest_read(c, c.gpr[RCX] + f.off, v); want = v; }
+    else guest_read(c, c.gpr[RCX] + f.off, want);
+    int shift = 0;
+    for (int i = 0; i < 8; i++) if (f.type == (1u << i)) shift = i * 3;
+    uint32_t cond = (uint32_t)((cond_mask >> shift) & 7);
+    if (cond && !ver_compare(f.have, want, cond)) {
+      set_last_error(1150);  // ERROR_OLD_WIN_VERSION
+      c.gpr[RAX] = 0; return;
+    }
+  }
+  c.gpr[RAX] = 1;
+}
+void s_virtual_query(GuestCtx& c) {  // (addr, buffer, length)
+  if (!guest_range(c, c.gpr[RDX], 48)) { c.gpr[RAX] = 0; return; }
+  std::memset(c.mem + c.gpr[RDX], 0, 48);
+  uint64_t addr = c.gpr[RCX] & ~0xfffull;
+  bool committed = addr < c.mem_size;
+  guest_write(c, c.gpr[RDX], addr);
+  guest_write(c, c.gpr[RDX] + 8, committed ? (uint64_t)0 : addr);
+  guest_write(c, c.gpr[RDX] + 16, (uint32_t)(committed ? 4 : 1));  // RW / NOACCESS
+  guest_write(c, c.gpr[RDX] + 24,
+              committed ? (uint64_t)c.mem_size - addr : (uint64_t)0x10000);
+  guest_write(c, c.gpr[RDX] + 32, (uint32_t)(committed ? 0x1000 : 0x10000));
+  guest_write(c, c.gpr[RDX] + 36, (uint32_t)(committed ? 4 : 1));
+  guest_write(c, c.gpr[RDX] + 40, (uint32_t)(committed ? 0x20000 : 0));
+  c.gpr[RAX] = 48;
+}
+void s_virtual_protect(GuestCtx& c) {  // (addr, size, newProtect, oldOut)
+  // Flat guest memory has no page protection; record the request and
+  // report previous PAGE_READWRITE. Range is validated for real.
+  if (!guest_range(c, c.gpr[RCX], (size_t)std::min<uint64_t>(c.gpr[RDX], 1))) {
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)4);
+  c.gpr[RAX] = 1;
+}
+void s_multi_byte_to_wide_char(GuestCtx& c) {
+  // (codePage, flags, src, srcLen, dst, dstLen)
+  uint32_t cp = (uint32_t)c.gpr[RCX];
+  int32_t src_len = (int32_t)c.gpr[9];
+  uint64_t dst = stack_arg(c, 0);
+  int32_t dst_len = (int32_t)stack_arg(c, 1);
+  std::string src = src_len < 0 ? read_narrow(c, c.gpr[8])
+                                : std::string();
+  if (src_len >= 0) {
+    if (!guest_range(c, c.gpr[8], (size_t)src_len)) {
+      set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+    }
+    src.assign((const char*)c.mem + c.gpr[8], (size_t)src_len);
+  }
+  std::u16string w;
+  if (cp == 65001) w = utf8_to_wide(src);
+  else if (cp == 0 || cp == 1252 || cp == 1)  // ACP/OEMCP as Latin-1
+    for (uint8_t b : src) w.push_back(b);
+  else { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
+  if (src_len < 0) w.push_back(0);
+  if (!dst || dst_len <= 0) { c.gpr[RAX] = w.size(); return; }
+  if ((size_t)dst_len < w.size()) {
+    set_last_error(kErrInsufficientBuffer); c.gpr[RAX] = 0; return;
+  }
+  for (size_t i = 0; i < w.size(); i++) guest_write(c, dst + i * 2, (uint16_t)w[i]);
+  c.gpr[RAX] = w.size();
+}
+void s_wide_char_to_multi_byte(GuestCtx& c) {
+  // (codePage, flags, src, srcLen, dst, dstLen, defaultChar, usedDefault)
+  uint32_t cp = (uint32_t)c.gpr[RCX];
+  int32_t src_len = (int32_t)c.gpr[9];
+  uint64_t dst = stack_arg(c, 0);
+  int32_t dst_len = (int32_t)stack_arg(c, 1);
+  std::u16string w;
+  if (src_len < 0) { w = read_wide(c, c.gpr[8]); w.push_back(0); }
+  else {
+    if (!guest_range(c, c.gpr[8], (size_t)src_len * 2)) {
+      set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+    }
+    for (int32_t i = 0; i < src_len; i++) {
+      uint16_t v = 0; guest_read(c, c.gpr[8] + i * 2, v);
+      w.push_back((char16_t)v);
+    }
+  }
+  std::string out;
+  if (cp == 65001) {
+    // Preserve embedded NUL from srcLen<0 through utf8 conversion.
+    std::u16string body = w;
+    bool nul = !body.empty() && body.back() == 0;
+    if (nul) body.pop_back();
+    out = wide_to_utf8(body);
+    if (nul) out.push_back(0);
+  } else if (cp == 0 || cp == 1252 || cp == 1) {
+    for (char16_t ch : w) out.push_back(ch < 256 ? (char)ch : '?');
+  } else { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
+  if (!dst || dst_len <= 0) { c.gpr[RAX] = out.size(); return; }
+  if ((size_t)dst_len < out.size()) {
+    set_last_error(kErrInsufficientBuffer); c.gpr[RAX] = 0; return;
+  }
+  std::memcpy(c.mem + dst, out.data(), out.size());
+  c.gpr[RAX] = out.size();
+}
+void s_lstrcmpi_a(GuestCtx& c) {
+  std::string a = read_narrow(c, c.gpr[RCX]), b = read_narrow(c, c.gpr[RDX]);
+  for (char& ch : a) ch = (char)std::tolower((uint8_t)ch);
+  for (char& ch : b) ch = (char)std::tolower((uint8_t)ch);
+  int r = a.compare(b);
+  c.gpr[RAX] = (uint64_t)(int64_t)(r < 0 ? -1 : r > 0 ? 1 : 0);
+}
+void s_output_debug_string_a(GuestCtx& c) {
+  DMC5RT_LOG("guest", read_narrow(c, c.gpr[RCX], 1024).c_str());
+  c.gpr[RAX] = 0;
+}
+void s_output_debug_string_w(GuestCtx& c) {
+  DMC5RT_LOG("guest", wide_to_utf8(read_wide(c, c.gpr[RCX], 1024)).c_str());
+  c.gpr[RAX] = 0;
+}
+void s_debug_break(GuestCtx& c) {
+  DMC5RT_LOG("dmc5rt", "[batch3] DebugBreak (no debugger attached)");
+  c.gpr[RAX] = 0;
+}
+void s_fatal_app_exit_w(GuestCtx& c) {
+  DMC5RT_LOG("guest", wide_to_utf8(read_wide(c, c.gpr[RDX], 1024)).c_str());
+  throw GuestExit{1};
+}
+static uint64_t g_unhandled_filter = 0;
+void s_set_unhandled_exception_filter(GuestCtx& c) {
+  uint64_t prev = g_unhandled_filter;
+  g_unhandled_filter = c.gpr[RCX];
+  c.gpr[RAX] = prev;
+}
+void s_unhandled_exception_filter(GuestCtx& c) {
+  GuestFn fn = find_guest_fn(g_unhandled_filter);
+  if (!fn && c.image_base && g_unhandled_filter >= c.image_base)
+    fn = find_guest_fn(g_unhandled_filter - c.image_base);
+  if (!fn) { c.gpr[RAX] = 0; return; }  // EXCEPTION_CONTINUE_SEARCH
+  fn(c);  // rcx already points at EXCEPTION_POINTERS
+}
+void s_raise_exception(GuestCtx& c) {  // (code, flags, nargs, args)
+  GuestException e{(uint32_t)c.gpr[RCX], (uint32_t)c.gpr[RDX], {0, 0, 0, 0}};
+  uint32_t n = std::min<uint32_t>((uint32_t)c.gpr[8], 4);
+  for (uint32_t i = 0; i < n; i++)
+    if (c.gpr[9]) guest_read(c, c.gpr[9] + i * 8, e.info[i]);
+  throw e;
+}
+void s_rtl_capture_context(GuestCtx& c) {
+  if (!guest_range(c, c.gpr[RCX], 0x4d0)) { c.gpr[RAX] = 0; return; }
+  std::memset(c.mem + c.gpr[RCX], 0, 0x4d0);
+  uint64_t b = c.gpr[RCX];
+  guest_write(c, b + 0x30, (uint32_t)0x10000F);  // CONTEXT_ALL-ish flags
+  guest_write(c, b + 0x38, (uint16_t)0x33);      // SegCs
+  guest_write(c, b + 0x42, (uint16_t)0x2b);      // SegSs
+  guest_write(c, b + 0x44, c.eflags);
+  const int order[16] = {RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI,
+                         8, 9, 10, 11, 12, 13, 14, 15};
+  for (int i = 0; i < 16; i++)
+    guest_write(c, b + 0x78 + i * 8, c.gpr[order[i]]);
+  guest_write(c, b + 0xF8, c.rip);
+  for (int i = 0; i < 16; i++)
+    std::memcpy(c.mem + b + 0x1A0 + i * 16, c.ymm[i], 16);
+  c.gpr[RAX] = 0;
+}
+void s_rtl_lookup_function_entry(GuestCtx& c) {
+  c.gpr[RAX] = 0;  // no .pdata unwind table bound yet: honest null
+}
+void s_rtl_virtual_unwind(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_format_message_w(GuestCtx& c) {
+  // (flags, source, messageId, languageId, buffer, size, args)
+  uint32_t flags = (uint32_t)c.gpr[RCX];
+  uint32_t msg = (uint32_t)c.gpr[8];
+  uint64_t buffer = stack_arg(c, 0);
+  uint32_t size = (uint32_t)stack_arg(c, 1);
+  std::string text;
+  if (flags & 0x400) {  // FROM_STRING
+    text = wide_to_utf8(read_wide(c, c.gpr[RDX]));
+  } else {
+    static const std::map<uint32_t, const char*> msgs = {
+        {0, "The operation completed successfully."},
+        {2, "The system cannot find the file specified."},
+        {3, "The system cannot find the path specified."},
+        {5, "Access is denied."},
+        {6, "The handle is invalid."},
+        {87, "The parameter is incorrect."},
+        {122, "The data area passed to a system call is too small."},
+        {126, "The specified module could not be found."},
+        {127, "The specified procedure could not be found."},
+        {183, "Cannot create a file when that file already exists."},
+        {1150, "The specified program requires a newer version of Windows."},
+    };
+    auto it = msgs.find(msg);
+    text = it != msgs.end() ? it->second
+                            : "Unknown error " + std::to_string(msg) + ".";
+  }
+  std::u16string w = utf8_to_wide(text);
+  if (flags & 0x100) {  // ALLOCATE_BUFFER: buffer is wchar_t**
+    uint64_t at = alloc_guest(c, (w.size() + 1) * 2);
+    if (!at || !buffer) { c.gpr[RAX] = 0; return; }
+    write_wide(c, at, w);
+    guest_write(c, buffer, at);
+    c.gpr[RAX] = w.size();
+    return;
+  }
+  if (!buffer || size <= w.size()) {
+    set_last_error(kErrInsufficientBuffer); c.gpr[RAX] = 0; return;
+  }
+  write_wide(c, buffer, w);
+  c.gpr[RAX] = w.size();
+}
+
+// ---- Guest filesystem (KERNEL32 file APIs + CRT stdio) ----
+std::filesystem::path guest_root() {
+  const char* env = std::getenv("DMC5RT_GUEST_ROOT");
+  return env && *env ? std::filesystem::path(env)
+                     : std::filesystem::path("guest_fs");
+}
+std::filesystem::path translate_path(const std::string& raw) {
+  std::string p = raw;
+  for (char& ch : p) if (ch == '\\') ch = '/';
+  if (p.size() >= 2 && p[1] == ':') p = p.substr(2);       // drive letter
+  if (p.rfind("//?/", 0) == 0) p = p.substr(4);
+  std::filesystem::path rel;
+  for (auto& part : std::filesystem::path(p)) {
+    std::string s = part.string();
+    if (s == "/" || s == "." || s.empty()) continue;
+    if (s == "..") { rel = rel.parent_path(); continue; }  // clamp at root
+    rel /= part;
+  }
+  return guest_root() / rel;
+}
+struct FileObj {
+  std::FILE* f = nullptr;
+  bool closable = true;
+  bool error = false;
+  // FindFirstFile state
+  std::vector<std::filesystem::path> entries;
+  size_t entry_idx = 0;
+  bool is_find = false;
+};
+std::mutex g_files_m;
+std::unordered_map<uint64_t, std::shared_ptr<FileObj>> g_files;
+uint64_t next_file_handle(std::shared_ptr<FileObj> o) {
+  static uint64_t h = 0x30000;
+  std::lock_guard<std::mutex> g(g_files_m);
+  uint64_t v = h += 0x10;
+  g_files[v] = o;
+  return v;
+}
+std::shared_ptr<FileObj> file_at(uint64_t h) {
+  std::lock_guard<std::mutex> g(g_files_m);
+  auto it = g_files.find(h);
+  return it == g_files.end() ? nullptr : it->second;
+}
+uint64_t file_size_of(std::FILE* f) {
+  long cur = std::ftell(f);
+  std::fseek(f, 0, SEEK_END);
+  long end = std::ftell(f);
+  std::fseek(f, cur, SEEK_SET);
+  return end < 0 ? 0 : (uint64_t)end;
+}
+void s_create_file_w(GuestCtx& c) {
+  // (name, access, share, security, disposition, flags, template)
+  std::string name = wide_to_utf8(read_wide(c, c.gpr[RCX]));
+  uint32_t access = (uint32_t)c.gpr[RDX];
+  uint32_t disposition = (uint32_t)stack_arg(c, 0);
+  auto path = translate_path(name);
+  std::error_code ec;
+  bool exists = std::filesystem::exists(path, ec);
+  bool is_dir = exists && std::filesystem::is_directory(path, ec);
+  auto fail = [&](uint32_t err) {
+    set_last_error(err); c.gpr[RAX] = ~0ull;  // INVALID_HANDLE_VALUE
+  };
+  if (name.empty()) { fail(kErrInvalidParameter); return; }
+  if (is_dir) { fail(5); return; }  // ERROR_ACCESS_DENIED
+  if (disposition == 1 && exists) { fail(kErrAlreadyExists); return; }
+  if ((disposition == 3 || disposition == 5) && !exists) {
+    fail(kErrFileNotFound); return;
+  }
+  if (disposition == 2 || disposition == 1 || disposition == 4)
+    std::filesystem::create_directories(path.parent_path(), ec);
+  bool want_write = (access & 0x40000000u) != 0;
+  bool want_read = (access & 0x80000000u) != 0;
+  const char* mode = "rb";
+  if (disposition == 2 || disposition == 5) mode = want_read ? "w+b" : "wb";
+  else if (want_write && want_read) mode = exists ? "r+b" : "w+b";
+  else if (want_write) mode = exists ? "r+b" : "wb";
+  std::FILE* f = std::fopen(path.string().c_str(), mode);
+  if (!f) { fail(errno == ENOENT ? kErrFileNotFound : 5); return; }
+  auto o = std::make_shared<FileObj>();
+  o->f = f;
+  if (exists && (disposition == 4)) set_last_error(kErrAlreadyExists);
+  c.gpr[RAX] = next_file_handle(o);
+}
+void s_read_file(GuestCtx& c) {  // (handle, buffer, bytes, readOut, overlapped)
+  auto o = file_at(c.gpr[RCX]);
+  if (!o || !o->f) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return; }
+  uint32_t want = (uint32_t)c.gpr[8];
+  if (want && !guest_range(c, c.gpr[RDX], want)) {
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  size_t got = want ? std::fread(c.mem + c.gpr[RDX], 1, want, o->f) : 0;
+  if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)got);
+  c.gpr[RAX] = 1;  // EOF is success with 0 bytes, per Win32
+}
+void s_write_file(GuestCtx& c) {
+  auto o = file_at(c.gpr[RCX]);
+  if (!o || !o->f) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return; }
+  uint32_t want = (uint32_t)c.gpr[8];
+  if (want && !guest_range(c, c.gpr[RDX], want)) {
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  size_t put = want ? std::fwrite(c.mem + c.gpr[RDX], 1, want, o->f) : 0;
+  std::fflush(o->f);
+  if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)put);
+  c.gpr[RAX] = put == want ? 1 : 0;
+}
+void s_set_file_pointer(GuestCtx& c) {  // (handle, distLow, distHigh*, method)
+  auto o = file_at(c.gpr[RCX]);
+  if (!o || !o->f) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0xffffffffull; return; }
+  int64_t dist = (int32_t)c.gpr[RDX];
+  if (c.gpr[8]) {
+    int32_t hi = 0; guest_read(c, c.gpr[8], hi);
+    dist = (int64_t)(((uint64_t)(uint32_t)hi << 32) | (uint32_t)dist);
+  }
+  int whence = c.gpr[9] == 1 ? SEEK_CUR : c.gpr[9] == 2 ? SEEK_END : SEEK_SET;
+  if (std::fseek(o->f, (long)dist, whence) != 0) {
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0xffffffffull; return;
+  }
+  int64_t pos = std::ftell(o->f);
+  if (c.gpr[8]) guest_write(c, c.gpr[8], (int32_t)(pos >> 32));
+  c.gpr[RAX] = (uint32_t)pos;
+}
+void s_get_file_size(GuestCtx& c) {  // (handle, highOut)
+  auto o = file_at(c.gpr[RCX]);
+  if (!o || !o->f) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0xffffffffull; return; }
+  uint64_t sz = file_size_of(o->f);
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)(sz >> 32));
+  c.gpr[RAX] = (uint32_t)sz;
+}
+void s_get_file_size_ex(GuestCtx& c) {  // (handle, outI64)
+  auto o = file_at(c.gpr[RCX]);
+  if (!o || !o->f || !c.gpr[RDX]) {
+    set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return;
+  }
+  guest_write(c, c.gpr[RDX], (int64_t)file_size_of(o->f));
+  c.gpr[RAX] = 1;
+}
+bool delete_path(const std::string& name, bool dir_only) {
+  auto path = translate_path(name);
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    set_last_error(kErrFileNotFound); return false;
+  }
+  if (dir_only && !std::filesystem::is_directory(path, ec)) {
+    set_last_error(kErrPathNotFound); return false;
+  }
+  bool ok = std::filesystem::remove(path, ec);
+  if (!ok) set_last_error(5);
+  return ok;
+}
+void s_delete_file_w(GuestCtx& c) {
+  c.gpr[RAX] = delete_path(wide_to_utf8(read_wide(c, c.gpr[RCX])), false) ? 1 : 0;
+}
+void s_remove_directory_w(GuestCtx& c) {
+  c.gpr[RAX] = delete_path(wide_to_utf8(read_wide(c, c.gpr[RCX])), true) ? 1 : 0;
+}
+void s_create_directory_w(GuestCtx& c) {
+  auto path = translate_path(wide_to_utf8(read_wide(c, c.gpr[RCX])));
+  std::error_code ec;
+  if (std::filesystem::exists(path, ec)) {
+    set_last_error(kErrAlreadyExists); c.gpr[RAX] = 0; return;
+  }
+  bool ok = std::filesystem::create_directories(path, ec);
+  if (!ok) set_last_error(kErrPathNotFound);
+  c.gpr[RAX] = ok ? 1 : 0;
+}
+void s_copy_file_w(GuestCtx& c) {  // (src, dst, failIfExists)
+  auto src = translate_path(wide_to_utf8(read_wide(c, c.gpr[RCX])));
+  auto dst = translate_path(wide_to_utf8(read_wide(c, c.gpr[RDX])));
+  std::error_code ec;
+  if (!std::filesystem::exists(src, ec)) {
+    set_last_error(kErrFileNotFound); c.gpr[RAX] = 0; return;
+  }
+  if (c.gpr[8] && std::filesystem::exists(dst, ec)) {
+    set_last_error(kErrAlreadyExists); c.gpr[RAX] = 0; return;
+  }
+  std::filesystem::create_directories(dst.parent_path(), ec);
+  bool ok = std::filesystem::copy_file(
+      src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+  if (!ok) set_last_error(5);
+  c.gpr[RAX] = ok ? 1 : 0;
+}
+void s_move_file_w(GuestCtx& c) {
+  auto src = translate_path(wide_to_utf8(read_wide(c, c.gpr[RCX])));
+  auto dst = translate_path(wide_to_utf8(read_wide(c, c.gpr[RDX])));
+  std::error_code ec;
+  if (!std::filesystem::exists(src, ec)) {
+    set_last_error(kErrFileNotFound); c.gpr[RAX] = 0; return;
+  }
+  std::filesystem::create_directories(dst.parent_path(), ec);
+  std::filesystem::rename(src, dst, ec);
+  if (ec) {  // cross-device fallback: copy + remove
+    ec.clear();
+    if (std::filesystem::copy_file(
+            src, dst, std::filesystem::copy_options::overwrite_existing, ec))
+      std::filesystem::remove(src, ec);
+  }
+  c.gpr[RAX] = std::filesystem::exists(dst, ec) ? 1 : 0;
+}
+void s_replace_file_w(GuestCtx& c) {  // (replaced, replacement, backup, ...)
+  auto replaced = translate_path(wide_to_utf8(read_wide(c, c.gpr[RCX])));
+  auto replacement = translate_path(wide_to_utf8(read_wide(c, c.gpr[RDX])));
+  std::error_code ec;
+  if (!std::filesystem::exists(replaced, ec) ||
+      !std::filesystem::exists(replacement, ec)) {
+    set_last_error(kErrFileNotFound); c.gpr[RAX] = 0; return;
+  }
+  if (c.gpr[8]) {
+    auto backup = translate_path(wide_to_utf8(read_wide(c, c.gpr[8])));
+    std::filesystem::copy_file(
+        replaced, backup,
+        std::filesystem::copy_options::overwrite_existing, ec);
+  }
+  bool ok = std::filesystem::copy_file(
+      replacement, replaced,
+      std::filesystem::copy_options::overwrite_existing, ec);
+  if (ok) std::filesystem::remove(replacement, ec);
+  c.gpr[RAX] = ok ? 1 : 0;
+}
+void s_get_file_attributes_w(GuestCtx& c) {
+  auto path = translate_path(wide_to_utf8(read_wide(c, c.gpr[RCX])));
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    set_last_error(kErrFileNotFound); c.gpr[RAX] = 0xffffffffull; return;
+  }
+  c.gpr[RAX] = std::filesystem::is_directory(path, ec) ? 0x10 : 0x80;
+}
+bool wildcard_match(const std::string& pat, const std::string& name) {
+  size_t p = 0, n = 0, star = std::string::npos, mark = 0;
+  auto lower = [](char ch) { return (char)std::tolower((uint8_t)ch); };
+  while (n < name.size()) {
+    if (p < pat.size() && (pat[p] == '?' || lower(pat[p]) == lower(name[n]))) {
+      p++; n++;
+    } else if (p < pat.size() && pat[p] == '*') {
+      star = p++; mark = n;
+    } else if (star != std::string::npos) {
+      p = star + 1; n = ++mark;
+    } else return false;
+  }
+  while (p < pat.size() && pat[p] == '*') p++;
+  return p == pat.size();
+}
+void fill_find_data(GuestCtx& c, uint64_t at, const std::filesystem::path& p) {
+  if (!guest_range(c, at, 592)) return;
+  std::memset(c.mem + at, 0, 592);
+  std::error_code ec;
+  bool dir = std::filesystem::is_directory(p, ec);
+  guest_write(c, at, (uint32_t)(dir ? 0x10 : 0x80));
+  uint64_t sz = dir ? 0 : std::filesystem::file_size(p, ec);
+  guest_write(c, at + 28, (uint32_t)(sz >> 32));
+  guest_write(c, at + 32, (uint32_t)sz);
+#if defined(__unix__) || defined(__ANDROID__)
+  struct stat st {};
+  if (stat(p.c_str(), &st) == 0) {
+    uint64_t ft = ((uint64_t)st.st_mtime + 11644473600ull) * 10000000ull;
+    guest_write(c, at + 4, ft);
+    guest_write(c, at + 12, ft);
+    guest_write(c, at + 20, ft);
+  }
+#endif
+  write_wide(c, at + 44, utf8_to_wide(p.filename().string()));
+}
+void s_find_first_file_w(GuestCtx& c) {  // (pattern, findData)
+  std::string pattern = wide_to_utf8(read_wide(c, c.gpr[RCX]));
+  for (char& ch : pattern) if (ch == '\\') ch = '/';
+  size_t slash = pattern.find_last_of('/');
+  std::string dir = slash == std::string::npos ? "." : pattern.substr(0, slash);
+  std::string leaf = slash == std::string::npos ? pattern
+                                                : pattern.substr(slash + 1);
+  auto host_dir = translate_path(dir);
+  std::error_code ec;
+  auto o = std::make_shared<FileObj>();
+  o->is_find = true;
+  if (std::filesystem::is_directory(host_dir, ec)) {
+    for (auto& e : std::filesystem::directory_iterator(host_dir, ec)) {
+      if (wildcard_match(leaf, e.path().filename().string()))
+        o->entries.push_back(e.path());
+    }
+  }
+  std::sort(o->entries.begin(), o->entries.end());
+  if (o->entries.empty()) {
+    set_last_error(kErrFileNotFound); c.gpr[RAX] = ~0ull; return;
+  }
+  fill_find_data(c, c.gpr[RDX], o->entries[0]);
+  o->entry_idx = 1;
+  c.gpr[RAX] = next_file_handle(o);
+}
+void s_find_next_file_w(GuestCtx& c) {
+  auto o = file_at(c.gpr[RCX]);
+  if (!o || !o->is_find) {
+    set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return;
+  }
+  if (o->entry_idx >= o->entries.size()) {
+    set_last_error(18);  // ERROR_NO_MORE_FILES
+    c.gpr[RAX] = 0; return;
+  }
+  fill_find_data(c, c.gpr[RDX], o->entries[o->entry_idx++]);
+  c.gpr[RAX] = 1;
+}
+void s_find_close(GuestCtx& c) {
+  c.gpr[RAX] = batch3_close_handle(c.gpr[RCX]) ? 1 : 0;
+  if (!c.gpr[RAX]) set_last_error(kErrInvalidHandle);
+}
+void s_get_full_path_name_w(GuestCtx& c) {  // (name, size, buffer, filePart)
+  std::string name = wide_to_utf8(read_wide(c, c.gpr[RCX]));
+  for (char& ch : name) if (ch == '/') ch = '\\';
+  std::string full = (name.size() >= 2 && name[1] == ':')
+                         ? name
+                         : "C:\\Games\\DevilMayCry5\\" + name;
+  std::u16string w = utf8_to_wide(full);
+  if (!c.gpr[8] || c.gpr[RDX] <= w.size()) {
+    c.gpr[RAX] = w.size() + 1; return;
+  }
+  write_wide(c, c.gpr[8], w);
+  if (c.gpr[9]) {
+    size_t slash = full.find_last_of('\\');
+    guest_write(c, c.gpr[9],
+                c.gpr[8] + (uint64_t)(slash == std::string::npos ? 0 : slash + 1) * 2);
+  }
+  c.gpr[RAX] = w.size();
+}
+// INI profile strings (simple section/key parse + rewrite).
+using IniMap = std::map<std::string, std::map<std::string, std::string>>;
+IniMap read_ini(const std::filesystem::path& path) {
+  IniMap ini;
+  std::ifstream in(path);
+  std::string line, section;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.size() >= 2 && line.front() == '[' && line.back() == ']') {
+      section = line.substr(1, line.size() - 2);
+    } else {
+      size_t eq = line.find('=');
+      if (eq != std::string::npos)
+        ini[section][line.substr(0, eq)] = line.substr(eq + 1);
+    }
+  }
+  return ini;
+}
+void s_get_private_profile_string_w(GuestCtx& c) {
+  // (section, key, default, buffer, size, file)
+  std::string section = wide_to_utf8(read_wide(c, c.gpr[RCX]));
+  std::string key = wide_to_utf8(read_wide(c, c.gpr[RDX]));
+  std::string def = wide_to_utf8(read_wide(c, c.gpr[8]));
+  uint64_t buf = c.gpr[9];
+  uint32_t size = (uint32_t)stack_arg(c, 0);
+  auto ini = read_ini(translate_path(wide_to_utf8(read_wide(c, stack_arg(c, 1)))));
+  std::string value = def;
+  auto si = ini.find(section);
+  if (si != ini.end()) {
+    auto ki = si->second.find(key);
+    if (ki != si->second.end()) value = ki->second;
+  }
+  std::u16string w = utf8_to_wide(value);
+  if (!buf || !size) { c.gpr[RAX] = 0; return; }
+  size_t n = std::min<size_t>(w.size(), size - 1);
+  write_wide(c, buf, w.substr(0, n));
+  c.gpr[RAX] = n;
+}
+void s_write_private_profile_string_w(GuestCtx& c) {
+  // (section, key, string, file); null string deletes the key
+  std::string section = wide_to_utf8(read_wide(c, c.gpr[RCX]));
+  std::string key = wide_to_utf8(read_wide(c, c.gpr[RDX]));
+  auto path = translate_path(wide_to_utf8(read_wide(c, c.gpr[9])));
+  auto ini = read_ini(path);
+  if (c.gpr[8]) ini[section][key] = wide_to_utf8(read_wide(c, c.gpr[8]));
+  else ini[section].erase(key);
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  std::ofstream out(path, std::ios::trunc);
+  if (!out) { set_last_error(5); c.gpr[RAX] = 0; return; }
+  for (auto& [sec, kv] : ini) {
+    out << "[" << sec << "]\n";
+    for (auto& [k, v] : kv) out << k << "=" << v << "\n";
+  }
+  c.gpr[RAX] = 1;
+}
+
+// ---- CRT stdio ----
+std::shared_ptr<FileObj> std_stream(int idx) {
+  static std::shared_ptr<FileObj> streams[3];
+  static std::mutex m;
+  std::lock_guard<std::mutex> g(m);
+  if (!streams[idx]) {
+    auto o = std::make_shared<FileObj>();
+    o->f = idx == 0 ? stdin : idx == 1 ? stdout : stderr;
+    o->closable = false;
+    streams[idx] = o;
+  }
+  return streams[idx];
+}
+void s_acrt_iob_func(GuestCtx& c) {  // 0 stdin 1 stdout 2 stderr
+  int idx = (int)c.gpr[RCX];
+  if (idx < 0 || idx > 2) { c.gpr[RAX] = 0; return; }
+  static uint64_t handles[3] = {0, 0, 0};
+  if (!handles[idx]) handles[idx] = next_file_handle(std_stream(idx));
+  c.gpr[RAX] = handles[idx];
+}
+void s_fopen(GuestCtx& c) {  // (path, mode) narrow, guest-root relative
+  std::string path = read_narrow(c, c.gpr[RCX]);
+  std::string mode = read_narrow(c, c.gpr[RDX]);
+  if (path.empty() || mode.empty()) { c.gpr[RAX] = 0; return; }
+  auto host = translate_path(path);
+  std::error_code ec;
+  if (mode[0] == 'w' || mode[0] == 'a')
+    std::filesystem::create_directories(host.parent_path(), ec);
+  std::string m = mode;
+  if (m.find('b') == std::string::npos) m += 'b';
+  std::FILE* f = std::fopen(host.string().c_str(), m.c_str());
+  if (!f) { c.gpr[RAX] = 0; return; }
+  auto o = std::make_shared<FileObj>();
+  o->f = f;
+  c.gpr[RAX] = next_file_handle(o);
+}
+void s_fclose(GuestCtx& c) {
+  auto o = file_at(c.gpr[RCX]);
+  if (!o || !o->f || !o->closable) { c.gpr[RAX] = (uint64_t)-1; return; }
+  batch3_close_handle(c.gpr[RCX]);
+  c.gpr[RAX] = 0;
+}
+void s_fflush(GuestCtx& c) {
+  if (!c.gpr[RCX]) { std::fflush(nullptr); c.gpr[RAX] = 0; return; }
+  auto o = file_at(c.gpr[RCX]);
+  c.gpr[RAX] = o && o->f && std::fflush(o->f) == 0 ? 0 : (uint64_t)-1;
+}
+void s_ferror(GuestCtx& c) {
+  auto o = file_at(c.gpr[RCX]);
+  c.gpr[RAX] = o && o->f && std::ferror(o->f) ? 1 : 0;
+}
+void s_fread(GuestCtx& c) {  // (ptr, size, count, stream)
+  auto o = file_at(c.gpr[9]);
+  if (!o || !o->f || !c.gpr[RDX]) { c.gpr[RAX] = 0; return; }
+  uint64_t bytes = c.gpr[RDX] * c.gpr[8];
+  if (bytes && !guest_range(c, c.gpr[RCX], (size_t)bytes)) { c.gpr[RAX] = 0; return; }
+  c.gpr[RAX] = std::fread(c.mem + c.gpr[RCX], (size_t)c.gpr[RDX],
+                          (size_t)c.gpr[8], o->f);
+}
+void s_fwrite(GuestCtx& c) {
+  auto o = file_at(c.gpr[9]);
+  if (!o || !o->f || !c.gpr[RDX]) { c.gpr[RAX] = 0; return; }
+  uint64_t bytes = c.gpr[RDX] * c.gpr[8];
+  if (bytes && !guest_range(c, c.gpr[RCX], (size_t)bytes)) { c.gpr[RAX] = 0; return; }
+  c.gpr[RAX] = std::fwrite(c.mem + c.gpr[RCX], (size_t)c.gpr[RDX],
+                           (size_t)c.gpr[8], o->f);
+}
+void s_p_commode(GuestCtx& c) {
+  static std::mutex m;
+  static std::unordered_map<const uint8_t*, uint64_t> slots;
+  std::lock_guard<std::mutex> g(m);
+  auto it = slots.find(c.mem);
+  if (it == slots.end()) it = slots.emplace(c.mem, alloc_guest(c, 8)).first;
+  c.gpr[RAX] = it->second;
+}
+static int g_fmode = 0;
+void s_set_fmode(GuestCtx& c) {
+  int prev = g_fmode;
+  g_fmode = (int)c.gpr[RCX];
+  c.gpr[RAX] = (uint64_t)(int64_t)prev;
+}
+void s_remove(GuestCtx& c) {
+  c.gpr[RAX] = delete_path(read_narrow(c, c.gpr[RCX]), false) ? 0 : (uint64_t)-1;
+}
+static int g_thread_locale = 0;
+void s_configthreadlocale(GuestCtx& c) {
+  int prev = g_thread_locale;
+  if ((int)c.gpr[RCX] >= 0) g_thread_locale = (int)c.gpr[RCX];
+  c.gpr[RAX] = (uint64_t)(int64_t)prev;
+}
+// printf core over a guest va_list (array of 8-byte slots; doubles in
+// slots, as Win64 variadic). Supports flags/width/precision/length and
+// d i u x X o c s p f F e E g G %. Wide variant: format/output UTF-16,
+// %s reads wide, %hs narrow (and vice versa for narrow).
+struct VaArgs {
+  GuestCtx& c; uint64_t at; size_t idx = 0;
+  uint64_t next() {
+    uint64_t v = 0;
+    if (at) guest_read(c, at + idx * 8, v);
+    idx++;
+    return v;
+  }
+};
+std::string format_core(GuestCtx& c, const std::string& fmt, uint64_t va,
+                        bool wide) {
+  VaArgs args{c, va};
+  std::string out;
+  for (size_t i = 0; i < fmt.size(); i++) {
+    if (fmt[i] != '%') { out.push_back(fmt[i]); continue; }
+    size_t start = i;
+    i++;
+    if (i >= fmt.size()) { out.push_back('%'); break; }
+    if (fmt[i] == '%') { out.push_back('%'); continue; }
+    std::string spec = "%";
+    while (i < fmt.size() && std::strchr("-+ #0'", fmt[i])) spec.push_back(fmt[i++]);
+    if (i < fmt.size() && fmt[i] == '*') {
+      spec += std::to_string((int32_t)args.next());
+      i++;
+    } else while (i < fmt.size() && std::isdigit((uint8_t)fmt[i])) spec.push_back(fmt[i++]);
+    if (i < fmt.size() && fmt[i] == '.') {
+      spec.push_back(fmt[i++]);
+      if (i < fmt.size() && fmt[i] == '*') {
+        spec += std::to_string((int32_t)args.next());
+        i++;
+      } else while (i < fmt.size() && std::isdigit((uint8_t)fmt[i])) spec.push_back(fmt[i++]);
+    }
+    std::string length;
+    while (i < fmt.size() && std::strchr("hlztj", fmt[i])) length.push_back(fmt[i++]);
+    if (fmt.compare(i, 3, "I64") == 0) { length = "ll"; i += 3; }
+    else if (fmt.compare(i, 3, "I32") == 0) { length = ""; i += 3; }
+    if (i >= fmt.size()) { out += fmt.substr(start); break; }
+    char conv = fmt[i];
+    char buf[512];
+    auto emit = [&](const char* host_spec, auto value) {
+      std::snprintf(buf, sizeof(buf), host_spec, value);
+      out += buf;
+    };
+    switch (conv) {
+      case 'd': case 'i': {
+        uint64_t v = args.next();
+        if (length == "ll" || length == "l" || length == "z")
+          emit((spec + "lld").c_str(), (long long)(int64_t)v);
+        else emit((spec + "d").c_str(), (int)(int32_t)v);
+        break;
+      }
+      case 'u': case 'x': case 'X': case 'o': {
+        uint64_t v = args.next();
+        std::string hs = spec + (length == "ll" || length == "l" || length == "z"
+                                     ? "ll" : "") + conv;
+        if (length == "ll" || length == "l" || length == "z")
+          emit(hs.c_str(), (unsigned long long)v);
+        else emit(hs.c_str(), (unsigned)(uint32_t)v);
+        break;
+      }
+      case 'c': {
+        uint64_t v = args.next();
+        emit((spec + "c").c_str(), (int)v);
+        break;
+      }
+      case 'p': {
+        uint64_t v = args.next();
+        std::snprintf(buf, sizeof(buf), "%016llX", (unsigned long long)v);
+        out += buf;
+        break;
+      }
+      case 's': {
+        uint64_t v = args.next();
+        bool arg_wide = wide != (length == "h");
+        if (length == "l") arg_wide = true;
+        std::string s = !v ? "(null)"
+                        : arg_wide ? wide_to_utf8(read_wide(c, v, 8192))
+                                   : read_narrow(c, v, 8192);
+        // Precision truncates; width pads (host snprintf on the string).
+        emit((spec + "s").c_str(), s.c_str());
+        break;
+      }
+      case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': {
+        uint64_t v = args.next();
+        double d; std::memcpy(&d, &v, 8);
+        emit((spec + conv).c_str(), d);
+        break;
+      }
+      case 'n': {
+        uint64_t v = args.next();
+        if (v) guest_write(c, v, (int32_t)out.size());
+        break;
+      }
+      default:
+        out += fmt.substr(start, i - start + 1);
+        break;
+    }
+  }
+  return out;
+}
+void s_stdio_vsprintf(GuestCtx& c) {  // (buffer, format, va) via options arg
+  // __stdio_common_vsprintf(options, buffer, count, format, locale, va)
+  std::string fmt = read_narrow(c, c.gpr[9]);
+  std::string out = format_core(c, fmt, stack_arg(c, 1), false);
+  uint64_t count = c.gpr[8];
+  if (c.gpr[RDX] && count) {
+    size_t n = std::min<size_t>(out.size(), count - 1);
+    write_narrow(c, c.gpr[RDX], out.substr(0, n));
+  }
+  c.gpr[RAX] = out.size();
+}
+void s_stdio_vswprintf(GuestCtx& c) {
+  std::string fmt = wide_to_utf8(read_wide(c, c.gpr[9]));
+  std::string out = format_core(c, fmt, stack_arg(c, 1), true);
+  std::u16string w = utf8_to_wide(out);
+  uint64_t count = c.gpr[8];
+  if (c.gpr[RDX] && count) {
+    size_t n = std::min<size_t>(w.size(), count - 1);
+    write_wide(c, c.gpr[RDX], w.substr(0, n));
+  }
+  c.gpr[RAX] = w.size();
+}
+void s_stdio_vfprintf(GuestCtx& c) {
+  // __stdio_common_vfprintf(options, stream, format, locale, va)
+  auto o = file_at(c.gpr[RDX]);
+  std::string fmt = read_narrow(c, c.gpr[8]);
+  std::string out = format_core(c, fmt, stack_arg(c, 1), false);
+  if (o && o->f) {
+    std::fwrite(out.data(), 1, out.size(), o->f);
+    std::fflush(o->f);
+  } else DMC5RT_LOG("guest", out.c_str());
+  c.gpr[RAX] = out.size();
+}
+void s_stdio_vswscanf(GuestCtx& c) {
+  // __stdio_common_vswscanf(options, buffer, count, format, locale, va)
+  std::string input = wide_to_utf8(read_wide(c, c.gpr[RDX]));
+  std::string fmt = wide_to_utf8(read_wide(c, c.gpr[9]));
+  VaArgs args{c, stack_arg(c, 1)};
+  size_t pos = 0;
+  int assigned = 0;
+  auto skip_ws = [&] {
+    while (pos < input.size() && std::isspace((uint8_t)input[pos])) pos++;
+  };
+  for (size_t i = 0; i < fmt.size(); i++) {
+    if (std::isspace((uint8_t)fmt[i])) { skip_ws(); continue; }
+    if (fmt[i] != '%') {
+      if (pos < input.size() && input[pos] == fmt[i]) pos++;
+      else break;
+      continue;
+    }
+    i++;
+    bool suppress = false;
+    if (i < fmt.size() && fmt[i] == '*') { suppress = true; i++; }
+    while (i < fmt.size() && std::isdigit((uint8_t)fmt[i])) i++;
+    std::string length;
+    while (i < fmt.size() && std::strchr("hl", fmt[i])) length.push_back(fmt[i++]);
+    if (i >= fmt.size()) break;
+    char conv = fmt[i];
+    if (conv == '%') {
+      skip_ws();
+      if (pos < input.size() && input[pos] == '%') pos++;
+      continue;
+    }
+    uint64_t dest = suppress ? 0 : args.next();
+    if (conv != 'c') skip_ws();
+    if (pos >= input.size()) break;
+    const char* begin = input.c_str() + pos;
+    char* end = nullptr;
+    bool ok = false;
+    if (conv == 'd' || conv == 'i') {
+      long long v = std::strtoll(begin, &end, conv == 'i' ? 0 : 10);
+      ok = end != begin;
+      if (ok && dest) {
+        if (length == "ll" || length == "l") guest_write(c, dest, (int64_t)v);
+        else guest_write(c, dest, (int32_t)v);
+      }
+    } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+      unsigned long long v = std::strtoull(
+          begin, &end, conv == 'u' ? 10 : conv == 'o' ? 8 : 16);
+      ok = end != begin;
+      if (ok && dest) {
+        if (length == "ll" || length == "l") guest_write(c, dest, (uint64_t)v);
+        else guest_write(c, dest, (uint32_t)v);
+      }
+    } else if (conv == 'f' || conv == 'e' || conv == 'g' || conv == 'a') {
+      double v = std::strtod(begin, &end);
+      ok = end != begin;
+      if (ok && dest) {
+        if (length == "l") guest_write(c, dest, v);
+        else guest_write(c, dest, (float)v);
+      }
+    } else if (conv == 's') {
+      size_t start = pos;
+      while (pos < input.size() && !std::isspace((uint8_t)input[pos])) pos++;
+      ok = pos > start;
+      if (ok && dest)
+        write_wide(c, dest, utf8_to_wide(input.substr(start, pos - start)));
+      end = (char*)begin + (pos - start);
+    } else if (conv == 'c') {
+      ok = true;
+      if (dest) guest_write(c, dest, (uint16_t)input[pos]);
+      pos++;
+      end = (char*)begin + 1;
+    }
+    if (!ok) break;
+    if (conv != 's' && conv != 'c') pos += (size_t)(end - begin);
+    if (!suppress) assigned++;
+  }
+  c.gpr[RAX] = assigned ? assigned : (uint64_t)-1;
+}
+
+// ---- CRT runtime ----
+std::mutex g_atexit_m;
+std::vector<uint64_t> g_atexit_fns;
+void run_atexit(GuestCtx& c) {
+  std::vector<uint64_t> fns;
+  {
+    std::lock_guard<std::mutex> g(g_atexit_m);
+    fns.swap(g_atexit_fns);
+  }
+  for (auto it = fns.rbegin(); it != fns.rend(); ++it) {
+    GuestFn fn = find_guest_fn(*it);
+    if (!fn && c.image_base && *it >= c.image_base)
+      fn = find_guest_fn(*it - c.image_base);
+    if (fn) fn(c);
+  }
+}
+void s_crt_atexit(GuestCtx& c) {
+  std::lock_guard<std::mutex> g(g_atexit_m);
+  g_atexit_fns.push_back(c.gpr[RCX]);
+  c.gpr[RAX] = 0;
+}
+void s_register_onexit_function(GuestCtx& c) {  // (table, fn)
+  std::lock_guard<std::mutex> g(g_atexit_m);
+  g_atexit_fns.push_back(c.gpr[RDX]);
+  c.gpr[RAX] = 0;
+}
+void s_register_thread_local_atexit(GuestCtx& c) {
+  std::lock_guard<std::mutex> g(g_atexit_m);
+  g_atexit_fns.push_back(c.gpr[RCX]);
+  c.gpr[RAX] = 0;
+}
+void s_exit(GuestCtx& c) {
+  run_atexit(c);
+  throw GuestExit{(int)c.gpr[RCX]};
+}
+void s__exit(GuestCtx& c) { throw GuestExit{(int)c.gpr[RCX]}; }
+void s_abort(GuestCtx& c) { throw GuestExit{3}; }
+void s_terminate(GuestCtx& c) { throw GuestExit{3}; }
+void s_cexit(GuestCtx& c) { run_atexit(c); c.gpr[RAX] = 0; }
+void s_c_exit(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_invalid_parameter(GuestCtx& c) { throw GuestExit{3}; }
+void s_raise(GuestCtx& c) {  // signal: SIGABRT(22)/SIGTERM(15) terminate
+  int sig = (int)c.gpr[RCX];
+  if (sig == 22 || sig == 15 || sig == 11) throw GuestExit{3};
+  c.gpr[RAX] = 0;
+}
+void s_strerror(GuestCtx& c) {
+  static std::mutex m;
+  static std::unordered_map<const uint8_t*, uint64_t> slots;
+  std::lock_guard<std::mutex> g(m);
+  auto it = slots.find(c.mem);
+  if (it == slots.end()) it = slots.emplace(c.mem, alloc_guest(c, 256)).first;
+  const char* msg = std::strerror((int)c.gpr[RCX]);
+  if (it->second) write_narrow(c, it->second, msg ? msg : "Unknown error");
+  c.gpr[RAX] = it->second;
+}
+void initterm_impl(GuestCtx& c, bool with_result) {
+  // (_PVFV* first, _PVFV* last); null entries skipped, -1 terminators too
+  int result = 0;
+  for (uint64_t at = c.gpr[RCX]; at < c.gpr[RDX]; at += 8) {
+    uint64_t fn_at = 0;
+    if (!guest_read(c, at, fn_at)) break;
+    if (!fn_at || fn_at == ~0ull) continue;
+    GuestFn fn = find_guest_fn(fn_at);
+    if (!fn && c.image_base && fn_at >= c.image_base)
+      fn = find_guest_fn(fn_at - c.image_base);
+    if (!fn) continue;  // unlifted initializer: skipped, logged below
+    fn(c);
+    if (with_result && (int32_t)c.gpr[RAX] != 0) {
+      result = (int32_t)c.gpr[RAX];
+      break;
+    }
+  }
+  c.gpr[RAX] = (uint64_t)(int64_t)result;
+}
+void s_initterm(GuestCtx& c) { initterm_impl(c, false); }
+void s_initterm_e(GuestCtx& c) { initterm_impl(c, true); }
+void s_configure_narrow_argv(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_initialize_narrow_environment(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_get_narrow_command_line(GuestCtx& c) {
+  static std::mutex m;
+  static std::unordered_map<const uint8_t*, uint64_t> slots;
+  std::lock_guard<std::mutex> g(m);
+  auto it = slots.find(c.mem);
+  if (it == slots.end()) {
+    uint64_t at = alloc_guest(c, 512);
+    if (at) write_narrow(c, at, "\"C:\\Games\\DevilMayCry5\\DevilMayCry5.exe\"");
+    it = slots.emplace(c.mem, at).first;
+  }
+  c.gpr[RAX] = it->second;
+}
+void s_initialize_onexit_table(GuestCtx& c) {
+  if (guest_range(c, c.gpr[RCX], 24))
+    std::memset(c.mem + c.gpr[RCX], 0, 24);
+  c.gpr[RAX] = 0;
+}
+void s_seh_filter_exe(GuestCtx& c) { c.gpr[RAX] = 1; }  // EXECUTE_HANDLER
+static int g_app_type = 0;
+void s_set_app_type(GuestCtx& c) { g_app_type = (int)c.gpr[RCX]; c.gpr[RAX] = 0; }
+
+// ---- CONCRT concurrent_queue base ----
+struct ConcQueue {
+  uint64_t elem_size = 8;
+  std::deque<std::vector<uint8_t>> items;
+  std::mutex m;
+};
+std::mutex g_conc_m;
+std::unordered_map<uint64_t, std::shared_ptr<ConcQueue>> g_conc;
+std::shared_ptr<ConcQueue> conc_at(uint64_t self, bool create = true) {
+  std::lock_guard<std::mutex> g(g_conc_m);
+  auto it = g_conc.find(self);
+  if (it != g_conc.end()) return it->second;
+  if (!create) return nullptr;
+  auto q = std::make_shared<ConcQueue>();
+  g_conc[self] = q;
+  return q;
+}
+void s_conc_ctor(GuestCtx& c) {  // (this, elementSize)
+  auto q = conc_at(c.gpr[RCX]);
+  std::lock_guard<std::mutex> g(q->m);
+  q->elem_size = c.gpr[RDX] ? c.gpr[RDX] : 8;
+  q->items.clear();
+  c.gpr[RAX] = c.gpr[RCX];
+}
+void s_conc_dtor(GuestCtx& c) {
+  std::lock_guard<std::mutex> g(g_conc_m);
+  g_conc.erase(c.gpr[RCX]);
+  c.gpr[RAX] = c.gpr[RCX];
+}
+void s_conc_push(GuestCtx& c) {  // (this, const void* item)
+  auto q = conc_at(c.gpr[RCX]);
+  std::lock_guard<std::mutex> g(q->m);
+  std::vector<uint8_t> item((size_t)q->elem_size, 0);
+  if (guest_range(c, c.gpr[RDX], item.size()))
+    std::memcpy(item.data(), c.mem + c.gpr[RDX], item.size());
+  q->items.push_back(std::move(item));
+  c.gpr[RAX] = 0;
+}
+void s_conc_pop(GuestCtx& c) {  // (this, void* out) -> bool
+  auto q = conc_at(c.gpr[RCX]);
+  std::lock_guard<std::mutex> g(q->m);
+  if (q->items.empty()) { c.gpr[RAX] = 0; return; }
+  auto item = q->items.front();
+  q->items.pop_front();
+  if (guest_range(c, c.gpr[RDX], item.size()))
+    std::memcpy(c.mem + c.gpr[RDX], item.data(), item.size());
+  c.gpr[RAX] = 1;
+}
+void s_conc_empty(GuestCtx& c) {
+  auto q = conc_at(c.gpr[RCX]);
+  std::lock_guard<std::mutex> g(q->m);
+  c.gpr[RAX] = q->items.empty() ? 1 : 0;
+}
+void s_conc_finish_clear(GuestCtx& c) {
+  auto q = conc_at(c.gpr[RCX]);
+  std::lock_guard<std::mutex> g(q->m);
+  q->items.clear();
+  c.gpr[RAX] = 0;
+}
+void s_conc_throw(GuestCtx& c) { throw GuestExit{3}; }
+
+// ---- OLE / SHELL / misc small DLLs ----
+static int g_co_init_count = 0;
+void s_co_initialize_ex(GuestCtx& c) {
+  c.gpr[RAX] = g_co_init_count++ == 0 ? 0 : 1;  // S_OK / S_FALSE
+}
+void s_co_uninitialize(GuestCtx& c) {
+  if (g_co_init_count > 0) g_co_init_count--;
+  c.gpr[RAX] = 0;
+}
+void s_co_create_guid(GuestCtx& c) {
+  if (!guest_range(c, c.gpr[RCX], 16)) { c.gpr[RAX] = 0x80070057u; return; }
+  static std::atomic<uint64_t> counter{0};
+  uint64_t n = ++counter;
+  uint64_t seed = (uint64_t)std::time(nullptr) * 2654435761ull ^ n * 40503ull;
+  for (int i = 0; i < 16; i++) {
+    seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+    c.mem[c.gpr[RCX] + i] = (uint8_t)(seed >> 56);
+  }
+  c.mem[c.gpr[RCX] + 7] = (c.mem[c.gpr[RCX] + 7] & 0x0F) | 0x40;  // version 4
+  c.mem[c.gpr[RCX] + 8] = (c.mem[c.gpr[RCX] + 8] & 0x3F) | 0x80;  // variant
+  c.gpr[RAX] = 0;
+}
+void s_sh_get_folder_path_w(GuestCtx& c) {  // (hwnd, csidl, token, flags, path)
+  uint32_t csidl = (uint32_t)c.gpr[RDX] & 0xFF;
+  const char* path = "C:\\Users\\Player\\Documents";
+  if (csidl == 0x1A) path = "C:\\Users\\Player\\AppData\\Roaming";
+  else if (csidl == 0x1C) path = "C:\\Users\\Player\\AppData\\Local";
+  else if (csidl == 0x23) path = "C:\\ProgramData";
+  else if (csidl == 0x26) path = "C:\\Program Files";
+  if (!c.gpr[9]) { c.gpr[RAX] = 0x80070057u; return; }
+  write_wide(c, c.gpr[9], utf8_to_wide(path));
+  c.gpr[RAX] = 0;
+}
+void s_command_line_to_argv_w(GuestCtx& c) {  // (cmdline, argcOut)
+  std::string cmd = wide_to_utf8(read_wide(c, c.gpr[RCX]));
+  std::vector<std::string> argv;
+  for (size_t i = 0; i < cmd.size();) {
+    while (i < cmd.size() && std::isspace((uint8_t)cmd[i])) i++;
+    if (i >= cmd.size()) break;
+    std::string arg;
+    bool quoted = false;
+    while (i < cmd.size() && (quoted || !std::isspace((uint8_t)cmd[i]))) {
+      if (cmd[i] == '"') quoted = !quoted;
+      else arg.push_back(cmd[i]);
+      i++;
+    }
+    argv.push_back(arg);
+  }
+  uint64_t table = alloc_guest(c, (argv.size() + 1) * 8);
+  if (!table) { c.gpr[RAX] = 0; return; }
+  for (size_t i = 0; i < argv.size(); i++) {
+    std::u16string w = utf8_to_wide(argv[i]);
+    uint64_t at = alloc_guest(c, (w.size() + 1) * 2);
+    if (at) write_wide(c, at, w);
+    guest_write(c, table + i * 8, at);
+  }
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (int32_t)argv.size());
+  c.gpr[RAX] = table;
+}
+void s_drag_accept_files(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_time_period(GuestCtx& c) { c.gpr[RAX] = 0; }  // TIMERR_NOERROR
+void s_get_stock_object(GuestCtx& c) {
+  c.gpr[RAX] = 0x4000 + (c.gpr[RCX] & 0xFF);  // pseudo GDI handle
+}
+void s_imm_associate_context(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_imm_get_default_ime_wnd(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_xinput_not_connected(GuestCtx& c) {
+  c.gpr[RAX] = 1167;  // ERROR_DEVICE_NOT_CONNECTED (no pad bound yet)
+}
+void s_sym_initialize_w(GuestCtx& c) { c.gpr[RAX] = 1; }
+void s_sym_cleanup(GuestCtx& c) { c.gpr[RAX] = 1; }
+void s_image_directory_entry_to_data(GuestCtx& c) {
+  // (base, mappedAsImage, directoryEntry, sizeOut): parse guest PE headers
+  uint64_t base = c.gpr[RCX] ? c.gpr[RCX]
+                             : (c.image_base ? c.image_base : 0);
+  uint32_t entry = (uint32_t)c.gpr[8];
+  uint32_t pe_off = 0;
+  if (!guest_read(c, base + 0x3C, pe_off) || entry >= 16) {
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  uint32_t magic = 0;
+  guest_read(c, base + pe_off, magic);
+  if (magic != 0x4550) {  // "PE\0\0"
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  uint64_t dir = base + pe_off + 24 + 112 + entry * 8;  // PE32+ data dirs
+  uint32_t rva = 0, size = 0;
+  guest_read(c, dir, rva);
+  guest_read(c, dir + 4, size);
+  if (c.gpr[9]) guest_write(c, c.gpr[9], size);
+  c.gpr[RAX] = rva ? base + rva : 0;
+}
+void s_get_user_name_w(GuestCtx& c) {  // (buffer, sizeInOut)
+  uint32_t size = 0;
+  if (c.gpr[RDX]) guest_read(c, c.gpr[RDX], size);
+  std::u16string name = utf8_to_wide("Player");
+  if (!c.gpr[RCX] || size <= name.size()) {
+    if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)name.size() + 1);
+    set_last_error(kErrInsufficientBuffer); c.gpr[RAX] = 0; return;
+  }
+  write_wide(c, c.gpr[RCX], name);
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)name.size() + 1);
+  c.gpr[RAX] = 1;
+}
+void s_reg_open_key_ex_w(GuestCtx& c) {
+  // No Windows registry on Android: honest ERROR_FILE_NOT_FOUND.
+  c.gpr[RAX] = kErrFileNotFound;
+}
+void s_reg_query_value_ex_w(GuestCtx& c) { c.gpr[RAX] = kErrFileNotFound; }
+void s_reg_close_key(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_hid_get_hid_guid(GuestCtx& c) {
+  // {4D1E55B2-F16F-11CF-88CB-001111000030}
+  static const uint8_t guid[16] = {0xB2, 0x55, 0x1E, 0x4D, 0xF1, 0x16, 0xCF,
+                                   0x11, 0x88, 0xCB, 0x00, 0x11, 0x11, 0x00,
+                                   0x00, 0x30};
+  if (guest_range(c, c.gpr[RCX], 16))
+    std::memcpy(c.mem + c.gpr[RCX], guid, 16);
+  c.gpr[RAX] = 0;
+}
+void s_setup_di_get_class_devs_w(GuestCtx& c) {
+  set_last_error(kErrFileNotFound);
+  c.gpr[RAX] = ~0ull;  // INVALID_HANDLE_VALUE: no device class present
+}
+void s_setup_di_destroy(GuestCtx& c) { c.gpr[RAX] = 1; }
+static int g_mf_count = 0;
+void s_mf_startup(GuestCtx& c) { g_mf_count++; c.gpr[RAX] = 0; }
+void s_mf_shutdown(GuestCtx& c) {
+  if (g_mf_count > 0) g_mf_count--;
+  c.gpr[RAX] = 0;
+}
+}  // namespace
+
+bool batch3_close_handle(uint64_t handle) {
+  std::shared_ptr<FileObj> o;
+  {
+    std::lock_guard<std::mutex> g(g_files_m);
+    auto it = g_files.find(handle);
+    if (it == g_files.end()) return false;
+    o = it->second;
+    g_files.erase(it);
+  }
+  if (o->f && o->closable) std::fclose(o->f);
+  return true;
+}
+
+void register_batch3_shims() {
+    register_shim("kernel32.dll", "LocalAlloc", s_local_alloc);
+  register_shim("kernel32.dll", "LocalFree", s_local_free);
+  register_shim("kernel32.dll", "GetProcAddress", s_get_proc_address);
+  register_shim("kernel32.dll", "LoadLibraryA", s_load_library_a);
+  register_shim("kernel32.dll", "LoadLibraryW", s_load_library_w);
+  register_shim("kernel32.dll", "LoadLibraryExA", s_load_library_a);
+  register_shim("kernel32.dll", "LoadLibraryExW", s_load_library_w);
+  register_shim("kernel32.dll", "FreeLibrary", s_free_library);
+  register_shim("kernel32.dll", "GetModuleHandleExA", s_get_module_handle_ex_a);
+  register_shim("kernel32.dll", "GetModuleFileNameW", s_get_module_file_name_w);
+  register_shim("kernel32.dll", "GetSystemDirectoryW", s_get_system_directory_w);
+  register_shim("kernel32.dll", "GetCurrentDirectoryW", s_get_current_directory_w);
+  register_shim("kernel32.dll", "GetComputerNameW", s_get_computer_name_w);
+  register_shim("kernel32.dll", "GetCommandLineW", s_get_command_line_w);
+  register_shim("kernel32.dll", "GetStartupInfoW", s_get_startup_info_w);
+  register_shim("kernel32.dll", "GetSystemInfo", s_get_system_info);
+  register_shim("kernel32.dll", "GlobalMemoryStatusEx", s_global_memory_status_ex);
+  register_shim("kernel32.dll", "GetDiskFreeSpaceExW", s_get_disk_free_space_ex_w);
+  register_shim("kernel32.dll", "GetLocaleInfoW", s_get_locale_info_w);
+  register_shim("kernel32.dll", "GetLocaleInfoEx", s_get_locale_info_ex);
+  register_shim("kernel32.dll", "GetUserDefaultLangID", s_get_user_default_lang_id);
+  register_shim("kernel32.dll", "GetTimeZoneInformation", s_get_time_zone_information);
+  register_shim("kernel32.dll", "IsProcessorFeaturePresent", s_is_processor_feature_present);
+  register_shim("kernel32.dll", "InitializeSListHead", s_initialize_slist_head);
+  register_shim("kernel32.dll", "VerSetConditionMask", s_ver_set_condition_mask);
+  register_shim("kernel32.dll", "VerifyVersionInfoW", s_verify_version_info_w);
+  register_shim("kernel32.dll", "VirtualQuery", s_virtual_query);
+  register_shim("kernel32.dll", "VirtualProtect", s_virtual_protect);
+  register_shim("kernel32.dll", "MultiByteToWideChar", s_multi_byte_to_wide_char);
+  register_shim("kernel32.dll", "WideCharToMultiByte", s_wide_char_to_multi_byte);
+  register_shim("kernel32.dll", "lstrcmpiA", s_lstrcmpi_a);
+  register_shim("kernel32.dll", "OutputDebugStringA", s_output_debug_string_a);
+  register_shim("kernel32.dll", "OutputDebugStringW", s_output_debug_string_w);
+  register_shim("kernel32.dll", "DebugBreak", s_debug_break);
+  register_shim("kernel32.dll", "FatalAppExitW", s_fatal_app_exit_w);
+  register_shim("kernel32.dll", "SetUnhandledExceptionFilter", s_set_unhandled_exception_filter);
+  register_shim("kernel32.dll", "UnhandledExceptionFilter", s_unhandled_exception_filter);
+  register_shim("kernel32.dll", "RaiseException", s_raise_exception);
+  register_shim("kernel32.dll", "RtlCaptureContext", s_rtl_capture_context);
+  register_shim("kernel32.dll", "RtlLookupFunctionEntry", s_rtl_lookup_function_entry);
+  register_shim("kernel32.dll", "RtlVirtualUnwind", s_rtl_virtual_unwind);
+  register_shim("kernel32.dll", "FormatMessageW", s_format_message_w);
+  register_shim("kernel32.dll", "CreateFileW", s_create_file_w);
+  register_shim("kernel32.dll", "ReadFile", s_read_file);
+  register_shim("kernel32.dll", "WriteFile", s_write_file);
+  register_shim("kernel32.dll", "SetFilePointer", s_set_file_pointer);
+  register_shim("kernel32.dll", "GetFileSize", s_get_file_size);
+  register_shim("kernel32.dll", "GetFileSizeEx", s_get_file_size_ex);
+  register_shim("kernel32.dll", "DeleteFileW", s_delete_file_w);
+  register_shim("kernel32.dll", "RemoveDirectoryW", s_remove_directory_w);
+  register_shim("kernel32.dll", "CreateDirectoryW", s_create_directory_w);
+  register_shim("kernel32.dll", "CopyFileW", s_copy_file_w);
+  register_shim("kernel32.dll", "MoveFileW", s_move_file_w);
+  register_shim("kernel32.dll", "ReplaceFileW", s_replace_file_w);
+  register_shim("kernel32.dll", "GetFileAttributesW", s_get_file_attributes_w);
+  register_shim("kernel32.dll", "FindFirstFileW", s_find_first_file_w);
+  register_shim("kernel32.dll", "FindNextFileW", s_find_next_file_w);
+  register_shim("kernel32.dll", "FindClose", s_find_close);
+  register_shim("kernel32.dll", "GetFullPathNameW", s_get_full_path_name_w);
+  register_shim("kernel32.dll", "GetPrivateProfileStringW", s_get_private_profile_string_w);
+  register_shim("kernel32.dll", "WritePrivateProfileStringW", s_write_private_profile_string_w);
+  // CRT math
+    register_shim("api-ms-win-crt-math-l1-1-0.dll", "__setusermatherr", s_setusermatherr);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "acos", math1<std::acos>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "acosf", math1f<std::acos>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "asin", math1<std::asin>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "asinf", math1f<std::asin>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "atan", math1<std::atan>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "atanf", math1f<std::atan>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "atan2", math2<std::atan2>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "atan2f", math2f<std::atan2>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "ceil", math1<std::ceil>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "ceilf", math1f<std::ceil>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "cos", math1<std::cos>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "cosf", math1f<std::cos>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "cosh", math1<std::cosh>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "coshf", math1f<std::cosh>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "exp", math1<std::exp>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "expf", math1f<std::exp>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "floor", math1<std::floor>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "floorf", math1f<std::floor>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "fmod", math2<std::fmod>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "fmodf", math2f<std::fmod>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "frexp", s_frexp);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "log", math1<std::log>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "logf", math1f<std::log>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "log10", math1<std::log10>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "log10f", math1f<std::log10>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "log2f", math1f<std::log2>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "modf", s_modf);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "pow", math2<std::pow>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "powf", math2f<std::pow>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "sin", math1<std::sin>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "sinf", math1f<std::sin>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "sinh", math1<std::sinh>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "sinhf", math1f<std::sinh>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "sqrt", math1<std::sqrt>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "sqrtf", math1f<std::sqrt>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "tan", math1<std::tan>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "tanf", math1f<std::tan>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "tanh", math1<std::tanh>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "tanhf", math1f<std::tanh>);
+  // CRT heap / stdio / runtime / filesystem / locale
+    register_shim("api-ms-win-crt-heap-l1-1-0.dll", "malloc", s_malloc);
+  register_shim("api-ms-win-crt-heap-l1-1-0.dll", "calloc", s_calloc);
+  register_shim("api-ms-win-crt-heap-l1-1-0.dll", "realloc", s_realloc);
+  register_shim("api-ms-win-crt-heap-l1-1-0.dll", "free", s_free);
+  register_shim("api-ms-win-crt-heap-l1-1-0.dll", "_set_new_mode", s_set_new_mode);
+    register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "__acrt_iob_func", s_acrt_iob_func);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsprintf", s_stdio_vsprintf);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsprintf_s", s_stdio_vsprintf);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf", s_stdio_vswprintf);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf_s", s_stdio_vswprintf);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vfprintf", s_stdio_vfprintf);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswscanf", s_stdio_vswscanf);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "fopen", s_fopen);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "fclose", s_fclose);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "fflush", s_fflush);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "ferror", s_ferror);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "fread", s_fread);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "fwrite", s_fwrite);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "__p__commode", s_p_commode);
+  register_shim("api-ms-win-crt-stdio-l1-1-0.dll", "_set_fmode", s_set_fmode);
+    register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_invalid_parameter_noinfo_noreturn", s_invalid_parameter);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_exit", s__exit);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "abort", s_abort);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "strerror", s_strerror);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_c_exit", s_c_exit);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_cexit", s_cexit);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_configure_narrow_argv", s_configure_narrow_argv);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_crt_atexit", s_crt_atexit);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_get_narrow_winmain_command_line", s_get_narrow_command_line);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_initialize_narrow_environment", s_initialize_narrow_environment);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_initialize_onexit_table", s_initialize_onexit_table);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm", s_initterm);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm_e", s_initterm_e);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_register_onexit_function", s_register_onexit_function);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_register_thread_local_exe_atexit_callback",
+                s_register_thread_local_atexit);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_seh_filter_exe", s_seh_filter_exe);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_set_app_type", s_set_app_type);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "exit", s_exit);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "raise", s_raise);
+  register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "terminate", s_terminate);
+  register_shim("api-ms-win-crt-filesystem-l1-1-0.dll", "remove", s_remove);
+  register_shim("api-ms-win-crt-locale-l1-1-0.dll", "_configthreadlocale",
+                s_configthreadlocale);
+  // VCRUNTIME strings
+    register_shim("vcruntime140.dll", "strchr", s_strchr);
+  register_shim("vcruntime140.dll", "strrchr", s_strrchr);
+  register_shim("vcruntime140.dll", "strstr", s_strstr);
+  register_shim("vcruntime140.dll", "memchr", s_memchr);
+  register_shim("vcruntime140.dll", "memcmp", s_memcmp);
+  register_shim("vcruntime140.dll", "wcschr", s_wcschr);
+  register_shim("vcruntime140.dll", "wcsrchr", s_wcsrchr);
+  register_shim("vcruntime140.dll", "wcsstr", s_wcsstr);
+  // CONCRT concurrent_queue
+    register_shim("concrt140.dll", "??0_Concurrent_queue_base_v4@details@Concurrency@@IEAA@_K@Z", s_conc_ctor);
+  register_shim("concrt140.dll", "??1_Concurrent_queue_base_v4@details@Concurrency@@MEAA@XZ", s_conc_dtor);
+  register_shim("concrt140.dll", "?_Internal_push@_Concurrent_queue_base_v4@details@Concurrency@@IEAAXPEBX@Z", s_conc_push);
+  register_shim("concrt140.dll", "?_Internal_pop_if_present@_Concurrent_queue_base_v4@details@Concurrency@@IEAA_NPEAX@Z", s_conc_pop);
+  register_shim("concrt140.dll", "?_Internal_empty@_Concurrent_queue_base_v4@details@Concurrency@@IEBA_NXZ", s_conc_empty);
+  register_shim("concrt140.dll", "?_Internal_finish_clear@_Concurrent_queue_base_v4@details@Concurrency@@IEAAXXZ", s_conc_finish_clear);
+  register_shim("concrt140.dll", "?_Internal_throw_exception@_Concurrent_queue_base_v4@details@Concurrency@@IEBAXXZ", s_conc_throw);
+  // OLE / SHELL / ADVAPI / misc
+  register_shim("ole32.dll", "CoTaskMemAlloc", s_co_task_mem_alloc);
+  register_shim("ole32.dll", "CoTaskMemFree", s_co_task_mem_free);
+  register_shim("ole32.dll", "CoInitializeEx", s_co_initialize_ex);
+  register_shim("ole32.dll", "CoUninitialize", s_co_uninitialize);
+  register_shim("ole32.dll", "CoCreateGuid", s_co_create_guid);
+  register_shim("shell32.dll", "SHGetFolderPathW", s_sh_get_folder_path_w);
+  register_shim("shell32.dll", "CommandLineToArgvW", s_command_line_to_argv_w);
+  register_shim("shell32.dll", "DragAcceptFiles", s_drag_accept_files);
+  register_shim("advapi32.dll", "GetUserNameW", s_get_user_name_w);
+  register_shim("advapi32.dll", "RegOpenKeyExW", s_reg_open_key_ex_w);
+  register_shim("advapi32.dll", "RegQueryValueExW", s_reg_query_value_ex_w);
+  register_shim("advapi32.dll", "RegCloseKey", s_reg_close_key);
+  register_shim("winmm.dll", "timeBeginPeriod", s_time_period);
+  register_shim("winmm.dll", "timeEndPeriod", s_time_period);
+  register_shim("gdi32.dll", "GetStockObject", s_get_stock_object);
+  register_shim("imm32.dll", "ImmAssociateContext", s_imm_associate_context);
+  register_shim("imm32.dll", "ImmGetDefaultIMEWnd", s_imm_get_default_ime_wnd);
+  register_shim("xinput1_3.dll", "ordinal:2", s_xinput_not_connected);
+  register_shim("xinput1_3.dll", "ordinal:3", s_xinput_not_connected);
+  register_shim("xinput1_3.dll", "ordinal:4", s_xinput_not_connected);
+  register_shim("xinput1_3.dll", "ordinal:5", s_xinput_not_connected);
+  register_shim("dbghelp.dll", "SymInitializeW", s_sym_initialize_w);
+  register_shim("dbghelp.dll", "SymCleanup", s_sym_cleanup);
+  register_shim("dbghelp.dll", "ImageDirectoryEntryToData",
+                s_image_directory_entry_to_data);
+  register_shim("hid.dll", "HidD_GetHidGuid", s_hid_get_hid_guid);
+  register_shim("setupapi.dll", "SetupDiGetClassDevsW", s_setup_di_get_class_devs_w);
+  register_shim("setupapi.dll", "SetupDiDestroyDeviceInfoList", s_setup_di_destroy);
+  register_shim("mfplat.dll", "MFStartup", s_mf_startup);
+  register_shim("mfplat.dll", "MFShutdown", s_mf_shutdown);
+  register_dx_shims();
+}
+}  // namespace dmc5rt

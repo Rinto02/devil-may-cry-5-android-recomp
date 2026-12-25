@@ -1,9 +1,15 @@
 #pragma once
 #include <cstdint>
 namespace dmc5rt {
-// DX11 -> Vulkan surface. M2: present accounting only; device/swapchain M4.
+// DX11 -> Vulkan surface. Present accounting + Phase F batch 3 COM
+// interface prep: IDXGIFactory1 / IDXGIAdapter1 / IDXGISwapChain /
+// ID3D11Device / ID3D11DeviceContext objects live in guest memory with
+// real vtables; method slots dispatch through register_guest_fn pseudo
+// addresses. Resource creation (buffers/textures/shaders) returns
+// E_NOTIMPL until the Vulkan backend lands -- never fake success.
 bool dx11_init(void* native_window);
 void dx11_present();
 void dx11_shutdown();
 uint64_t dx11_present_count();
+void register_dx_shims();  // dxgi.dll CreateDXGIFactory1, d3d11.dll D3D11CreateDevice
 }  // namespace dmc5rt

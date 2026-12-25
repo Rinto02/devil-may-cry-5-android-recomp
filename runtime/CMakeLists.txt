@@ -8,6 +8,7 @@ add_library(dmc5rt STATIC
   src/win32_shim.cpp
   src/msvcp_shim.cpp
   src/win32_window.cpp
+  src/shim_batch3.cpp
   src/win32_raw_input.cpp
   src/dx11_vulkan.cpp
   src/input.cpp
