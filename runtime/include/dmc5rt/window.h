@@ -13,6 +13,7 @@ constexpr uint32_t WM_NCCREATE = 0x0081;
 constexpr uint32_t WM_NCDESTROY = 0x0082;
 constexpr uint32_t WM_KEYDOWN = 0x0100;
 constexpr uint32_t WM_KEYUP = 0x0101;
+constexpr uint32_t WM_INPUT_DEVICE_CHANGE = 0x00fe;
 constexpr uint32_t WM_MOUSEMOVE = 0x0200;
 constexpr uint32_t WM_LBUTTONDOWN = 0x0201;
 constexpr uint32_t WM_LBUTTONUP = 0x0202;
