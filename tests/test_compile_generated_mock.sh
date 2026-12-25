@@ -5,7 +5,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p "$T/out/generated" "$T/out/pcrecomp/runtime/recomp64_cpu"
+mkdir -p "$T/out/generated" "$T/out/pcrecomp/runtime/recomp64_cpu" \
+  "$T/out/pcrecomp/runtime/recomp32_cpu"
 printf 'int func_a(void){return 1;} /* RECOMP_TODO x87 */\n' > "$T/out/generated/chunk-0000.c"
 printf 'int func_b(void){return 2;}\n' > "$T/out/generated/chunk-0001.c"
 printf 'int func_c(void){return undeclared_thing;}\n' > "$T/out/generated/chunk-0002.c"
@@ -15,6 +16,7 @@ cat > "$T/out/pcrecomp/runtime/recomp64_cpu/cpu64.h" <<'EOF'
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #if defined(_MSC_VER)
 static inline uint64_t rd_gs64(uint64_t off) { return __readgsqword((unsigned long)off); }
 static inline uint32_t rd_gs32(uint64_t off) { return __readgsdword((unsigned long)off); }
@@ -34,12 +36,44 @@ static inline void wr_gs32(uint64_t off, uint32_t v) {
     __asm__ __volatile__("movl %0, %%gs:(%1)" :: "r"(v), "r"(off));
 }
 #endif
+#ifndef RECOMP_TODO
+#define RECOMP_TODO(va, text) abort()
+#endif
+extern int64_t g_image_delta;
+#define GVA(abs) ((uint64_t)((int64_t)(abs) + g_image_delta))
 #endif
 EOF
-printf '#include "cpu64.h"\nuint64_t func_d(void){ wr_gs64(0x68, 7); return rd_gs64(0x68) + rd_gs32(0x68); }\n' \
+# cpu.h as left on device by the broken v1 patch: macro split across
+# two lines (re.subn \\n), no stdio/stdlib, g_image_delta after it.
+cat > "$T/out/pcrecomp/runtime/recomp32_cpu/cpu.h" <<'EOF'
+#ifndef CPU_H
+#define CPU_H
+#include <stdint.h>
+#include <string.h>
+#ifndef RECOMP_TODO
+#define RECOMP_TODO(va, text) do { /* RECOMP_TODO_LOG_PATCH */ fprintf(stderr, "checkpoint FATAL RECOMP_TODO va=0x%llx text=%s
+", (unsigned long long)(va), (text)); fflush(stderr); abort(); } while (0)
+#endif
+extern uint32_t g_image_delta;
+#define GVA(abs) ((uint32_t)((abs) + g_image_delta))
+#endif
+EOF
+printf '#include "cpu64.h"\nuint64_t func_d(void){ wr_gs64(0x68, 7); return rd_gs64(0x68) + rd_gs32(0x68) + GVA(0x140000000); }\nvoid func_todo(void){ RECOMP_TODO(0x1234, "div: true 128-bit numerator"); }\n' \
   > "$T/out/generated/chunk-0003.c"
 LIFT_OUT="$T/out" WORKERS=2 bash "$ROOT/tools/compile_generated.sh" > "$T/run1.log" 2>&1
 grep -q 'guest-TEB patch: applied' "$T/run1.log"
+grep -q 'RECOMP_TODO log patch: applied' "$T/run1.log"
+grep -q 'RECOMP_TODO log patch: repaired v1' "$T/run1.log"
+grep -q 'compile probe: chunk-0000 ok' "$T/run1.log"
+# Repaired cpu.h: v2 helper+includes, orphan continuation gone,
+# g_image_delta declaration intact, and a TU using TODO+GVA compiles.
+CPUH="$T/out/pcrecomp/runtime/recomp32_cpu/cpu.h"
+grep -q 'RECOMP_TODO_LOG_PATCH_V2' "$CPUH"
+grep -q '#include <stdio.h>' "$CPUH"
+! grep -q '", (unsigned long long)(va)' "$CPUH"
+grep -q 'extern uint32_t g_image_delta;' "$CPUH"
+printf '#include "cpu.h"\nuint32_t f(void){ return GVA(0x1000); }\nvoid g(void){ RECOMP_TODO(0x99, "idiv: true 128-bit numerator"); }\n' > "$T/cpu_todo.c"
+cc -c -O0 -fPIC -w -I"$T/out/pcrecomp/runtime/recomp32_cpu" "$T/cpu_todo.c" -o "$T/cpu_todo.o"
 grep -q 'cc=.* -O0 -fPIC ' "$T/run1.log"
 grep -q -- '-fPIC' "$T/out/obj/chunk-0000.o.flags"
 HDR="$T/out/pcrecomp/runtime/recomp64_cpu/cpu64.h"
@@ -76,9 +110,15 @@ cc -O0 -g0 -I"$T/out/pcrecomp/runtime/recomp64_cpu" "$T/teb_main.c" -o "$T/teb_m
 # Resume + idempotent patch: good chunks skipped, bad retried,
 # header not re-patched, backup untouched.
 cp "$HDR" "$T/hdr.after1"; cp "$HDR.orig" "$T/hdr.orig.after1"
-LIFT_OUT="$T/out" WORKERS=2 bash "$ROOT/tools/compile_generated.sh" > "$T/run2.log" 2>&1
+# Only the bad chunk is pending: probe must fail-fast (exit 1,
+# VERDICT) instead of fanning out.
+if LIFT_OUT="$T/out" WORKERS=2 bash "$ROOT/tools/compile_generated.sh" > "$T/run2.log" 2>&1; then
+  echo "FAIL: probe of bad chunk should exit nonzero"; exit 1
+fi
 grep -q 'chunks 3/4 done, 1 queued' "$T/run2.log"
+grep -q 'VERDICT compile stop=fail_fast probe=chunk-0002' "$T/run2.log"
 grep -q 'guest-TEB patch: already applied' "$T/run2.log"
+grep -q 'RECOMP_TODO log patch: already applied' "$T/run2.log"
 cmp "$HDR" "$T/hdr.after1" && cmp "$HDR.orig" "$T/hdr.orig.after1"
 echo "compile mock resume+idempotent: ok"
 # Stale-flag invalidation: a pre-PIC object (stamp removed, as on
@@ -94,3 +134,14 @@ s=json.load(open(sys.argv[1]))
 assert s['chunks_compiled']==3 and '-fPIC' in s['flags_signature'], s
 print('compile mock stale-invalidation: ok', s['flags_signature'])
 PY
+# Fail-fast: first chunk broken (header-break shape) must stop the
+# run before the remaining chunks are attempted.
+mkdir -p "$T/out2/generated"
+printf 'int bad(void){return undeclared_thing;}\n' > "$T/out2/generated/chunk-0000.c"
+printf 'int good(void){return 1;}\n' > "$T/out2/generated/chunk-0001.c"
+if LIFT_OUT="$T/out2" WORKERS=2 bash "$ROOT/tools/compile_generated.sh" > "$T/ff.log" 2>&1; then
+  echo "FAIL: fail-fast run should exit nonzero"; exit 1
+fi
+grep -q 'VERDICT compile stop=fail_fast probe=chunk-0000' "$T/ff.log"
+[ ! -e "$T/out2/obj/chunk-0001.o" ]
+echo "compile mock fail-fast: ok"

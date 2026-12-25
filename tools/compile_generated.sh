@@ -25,7 +25,7 @@ WORKERS="${WORKERS:-8}"; OPT="${OPT:--O0}"; MAX_CHUNKS="${MAX_CHUNKS:-100000}"
 CHUNK_TIMEOUT="${CHUNK_TIMEOUT:-900}"
 # Flags signature stamped per object; bump vN when compile semantics
 # change so old objects invalidate instead of being silently reused.
-FLAGS_SIG="v3 cc=$CC opt=$OPT -fPIC -g0 extra=${EXTRA_CFLAGS:-}"
+FLAGS_SIG="v4 cc=$CC opt=$OPT -fPIC -g0 extra=${EXTRA_CFLAGS:-}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # Include dirs: runtime headers + any pcrecomp headers (owner-local).
 INCLUDES="-I$ROOT/runtime/include -I$GEN -I$OUT"
@@ -107,25 +107,60 @@ fi
 
 # Patch RECOMP_TODO macro: silent abort() hid the entry blocker
 # (dispatch #18 then rc=134, no reason). Log va+text first.
+# v1 broke every chunk (undeclared_identifier x3226, cpu64.h:236):
+# re.subn treated the replacement's \\n as a real newline, splitting
+# the macro across two lines; the orphan continuation line then
+# cascaded into g_image_delta undeclared in every chunk. (Real
+# cpu64.h also lacks stdio.h, cpu.h even stdlib.h.) v2 uses a
+# lambda replacement (no escape processing), inserts the includes
+# plus a guarded static-inline helper, and repairs headers already
+# carrying the broken two-line v1 macro, orphan line included.
 if [ -d "$OUT/pcrecomp" ]; then
 python3 - "$OUT/pcrecomp" <<'PY2' || exit 1
 import glob, os, re, shutil, sys
 root = sys.argv[1]
-MARKER = 'RECOMP_TODO_LOG_PATCH'
-NEW = ('#define RECOMP_TODO(va, text) do { /* RECOMP_TODO_LOG_PATCH */ '
-       'fprintf(stderr, "checkpoint FATAL RECOMP_TODO va=0x%llx text=%s\\n", '
-       '(unsigned long long)(va), (text)); fflush(stderr); abort(); } while (0)')
+MARKER = 'RECOMP_TODO_LOG_PATCH_V2'
+NEW = ('/* RECOMP_TODO_LOG_PATCH_V2: log va+text, then abort. '
+       'Includes are part of the patch: upstream headers do not '
+       'pull in stdio.h (cpu.h not even stdlib.h). */\n'
+       '#include <stdio.h>\n'
+       '#include <stdlib.h>\n'
+       '#ifndef RECOMP_TODO_ABORT_DEFINED\n'
+       '#define RECOMP_TODO_ABORT_DEFINED\n'
+       'static inline void recomp_todo_abort(unsigned long long va, '
+       'const char *text) {\n'
+       '    fprintf(stderr, "checkpoint FATAL RECOMP_TODO va=0x%llx '
+       'text=%s\\n", va, text ? text : "?");\n'
+       '    fflush(stderr);\n'
+       '    abort();\n'
+       '}\n'
+       '#endif\n'
+       '#define RECOMP_TODO(va, text) '
+       'recomp_todo_abort((unsigned long long)(va), (text))')
 for hdr in glob.glob(os.path.join(root, '**', '*.h'), recursive=True):
     text = open(hdr, errors='ignore').read()
-    if MARKER in text or '#define RECOMP_TODO' not in text:
+    if '#define RECOMP_TODO' not in text:
         continue
-    new, n = re.subn(r'#define RECOMP_TODO\([^)]*\)[^\n]*', NEW, text, count=1)
-    if n != 1:
+    if MARKER in text:
+        print('RECOMP_TODO log patch: already applied (%s)' % hdr)
+        continue
+    broken = 'RECOMP_TODO_LOG_PATCH' in text  # v1 two-line macro
+    if broken:
+        # Consume the orphan continuation line too (the part after
+        # the split %s, ending in while (0)); replacing only the
+        # #define line would leave it behind, still broken.
+        pat = (r'#define RECOMP_TODO\([^)]*\)[^\n]*RECOMP_TODO_LOG_PATCH'
+               r'[^\n]*\n[^\n]*while \(0\)')
+    else:
+        pat = r'#define RECOMP_TODO\([^)]*\)[^\n]*'
+    new, n = re.subn(pat, lambda m: NEW, text, count=1)
+    if n != 1 or '", (unsigned long long)(va)' in new:
         print('FAIL: RECOMP_TODO macro not matched in %s' % hdr); sys.exit(1)
     bak = hdr + '.orig'
     if not os.path.exists(bak): shutil.copy2(hdr, bak)
     open(hdr, 'w').write(new)
-    print('RECOMP_TODO log patch: applied (%s)' % hdr)
+    print('RECOMP_TODO log patch: %s (%s)' %
+          ('repaired v1' if broken else 'applied', hdr))
 PY2
 fi
 ls "$GEN"/chunk-*.c >/dev/null 2>&1 || { echo "FAIL: no chunk-*.c in $GEN"; exit 1; }
@@ -143,6 +178,30 @@ echo "compile: chunks $initial/$TOTAL done, $queued queued ($stale stale-flag ob
 export OUT OBJ LOG CC OPT INCLUDES CHUNK_TIMEOUT TOTAL FLAGS_SIG
 export INITIAL="$initial" START_EPOCH=$(date +%s)
 rm -f "$LOG"/chunk-*.fail
+# Fail-fast probe: compile the first pending chunk alone before
+# fanning out. A header/patch break (v1 TODO macro) otherwise fails
+# all 179 chunks identically and buries the one real error.
+if [ "$queued" -gt 0 ]; then
+  probe=$(head -n 1 "$PENDING"); pbase=$(basename "$probe" .c)
+  echo "compile probe: $pbase first (fail-fast before $queued chunks)"
+  # shellcheck disable=SC2086
+  timeout "$CHUNK_TIMEOUT" "$CC" -c $OPT -fPIC -g0 -w -ferror-limit=20 \
+    $INCLUDES ${EXTRA_CFLAGS:-} "$probe" -o "$OBJ/$pbase.o.tmp" \
+    > "$LOG/$pbase.log" 2>&1
+  prc=$?
+  if [ $prc -ne 0 ] || [ ! -s "$OBJ/$pbase.o.tmp" ]; then
+    rm -f "$OBJ/$pbase.o.tmp"; echo "$prc" > "$LOG/$pbase.fail"
+    echo "FAIL: compile probe $pbase rc=$prc"
+    head -n 20 "$LOG/$pbase.log"
+    echo "======================================================"
+    echo "VERDICT compile stop=fail_fast probe=$pbase rc=$prc compiled=$initial/$TOTAL queued=$queued (rest not attempted)"
+    echo "DONE (terminal output above is enough; full log: $LOG/$pbase.log)"
+    exit 1
+  fi
+  mv "$OBJ/$pbase.o.tmp" "$OBJ/$pbase.o"
+  printf "%s\n" "$FLAGS_SIG" > "$OBJ/$pbase.o.flags"
+  echo "compile probe: $pbase ok, fanning out workers=$WORKERS"
+fi
 # -w: warnings are not the signal; errors are classified in summary.
 # -ferror-limit keeps logs bounded. EXTRA_CFLAGS for owner overrides.
 xargs -a "$PENDING" -P "$WORKERS" -I{} bash -c '

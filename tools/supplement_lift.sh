@@ -26,7 +26,7 @@ if [ -d "$PC" ]; then
 $(find "$PC" -name '*.h' -exec dirname {} \; 2>/dev/null | sort -u | head -20)
 EOF
 fi
-FLAGS_SIG="v3 cc=$CC opt=-O0 -fPIC -g0 extra="
+FLAGS_SIG="v4 cc=$CC opt=-O0 -fPIC -g0 extra="
 # Closure can need many rounds (owner run: 1827 -> 652 -> 406 after
 # 3 rounds, still missing). Iterate until missing=0, stagnation
 # (lifter not emitting requested symbols), or MAX_ROUNDS.
