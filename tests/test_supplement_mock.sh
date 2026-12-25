@@ -84,3 +84,48 @@ assert s['error_kinds'].get('missing_header', 0) >= 1, s
 assert s['log_tails'], s
 print('supplement fail-summary mock OK', s['error_kinds'])
 PY
+
+# Mid-function alias case (owner dispatch #19): bnd jae target
+# 0x144491d82 inside defined 0x144491d40 must be lifted as a
+# tail-entry alias L_000144491d82, not classified complete_with_mid.
+TMP3=$(mktemp -d); trap 'rm -rf "$TMP" "$TMP2" "$TMP3"' EXIT
+mkdir -p "$TMP3/obj" "$TMP3/generated" "$TMP3/pcrecomp/tools/lift" \
+  "$TMP3/pcrecomp/runtime/recomp64_cpu"
+cp "$TMP/pcrecomp/runtime/recomp64_cpu/cpu64.h" \
+   "$TMP3/pcrecomp/runtime/recomp64_cpu/"
+cp "$TMP/pcrecomp/tools/lift/lift64_cpu.py" "$TMP3/pcrecomp/tools/lift/"
+cat > "$TMP3/generated/chunk-0000.c" <<'EOF3'
+void dispatch(void *cpu, unsigned long long t);
+void L_000144491d40(void *cpu) { dispatch(cpu, 0x144491d82ULL); }
+void L_000144494c50(void *cpu) { (void)cpu; }
+EOF3
+printf '0x144491d40 100 sub_144491d40\n' > "$TMP3/funcs.txt"
+cc -c -O0 -fPIC "$TMP3/generated/chunk-0000.c" -o "$TMP3/obj/chunk-0000.o"
+# PE with one section + .pdata: containing fn RVA 0x4491d40 size 0x100.
+python3 - "$TMP3/fake.exe" <<'PY'
+import struct, sys
+data = bytearray(0x2000); data[0:2] = b'MZ'
+struct.pack_into('<I', data, 0x3c, 0x80); data[0x80:0x84] = b'PE\0\0'
+struct.pack_into('<HHIIIHH', data, 0x84, 0x8664, 1, 0, 0, 0, 240, 0x22)
+opt = 0x98
+struct.pack_into('<H', data, opt, 0x20b)
+struct.pack_into('<Q', data, opt + 24, 0x140000000)
+# exception directory (index 3) -> RVA 0x1000, one 12-byte entry
+struct.pack_into('<II', data, opt + 112 + 3 * 8, 0x1000, 12)
+sec = opt + 240
+data[sec:sec+8] = b'.rdata\0\0'
+struct.pack_into('<IIII', data, sec + 8, 0x1000, 0x1000, 0x1000, 0x1000)
+struct.pack_into('<III', data, 0x1000, 0x4491d40, 0x4491e40, 0)
+open(sys.argv[1], 'wb').write(data)
+PY
+LIFT_OUT="$TMP3" PCRECOMP_DIR="$TMP3/pcrecomp" \
+  bash tools/supplement_lift.sh "$TMP3/fake.exe" > "$TMP3/out.txt"
+grep -q 'mid_function=1' "$TMP3/out.txt"
+nm -g --defined-only "$TMP3"/obj/supp-*.o | grep -qi 'L_000144491d82'
+python3 - "$TMP3/supp-summary.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s['missing'] == 0 and not s['mid_function'], s
+assert s['stop_reason'] == 'complete', s
+print('supplement mid-alias mock OK', s)
+PY

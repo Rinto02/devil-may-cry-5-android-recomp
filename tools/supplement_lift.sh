@@ -130,10 +130,16 @@ if o is not None:
     for i in range(exc_sz // 12):
         b, e, _u = struct.unpack_from('<III', data, o + 12 * i)
         if b and e > b: sizes[base + b] = e - b
-# Mid-function targets (jump-table labels inside a defined .pdata
-# function, e.g. 0x142783b06 cluster) never lift as functions;
-# classify + exclude so closure terminates honestly instead of
-# 16 rounds. Dispatch to one at runtime still aborts with its VA.
+# Mid-function targets (jump-table / bnd-jcc labels inside a defined
+# .pdata function, e.g. 0x144491d82 inside 0x144491d40, reached at
+# runtime dispatch #19) MUST get entry aliases: dispatch resolves
+# L_<va> symbols only, so classifying them complete_with_mid left
+# them unresolved. Lift each as its own entry function covering
+# exactly the containing function's tail (target..containing_end);
+# entering mid-function with the guest ctx is precisely what the
+# original jump does (prologue already ran / is intentionally
+# skipped by the jump). They stay in `missing` until the alias
+# symbol is defined; supplement is never complete with unaliased mid.
 import bisect as _bis
 _starts = sorted(sizes)
 def _containing(t):
@@ -145,12 +151,16 @@ def _containing(t):
     return None
 mid = [(t, _containing(t)) for t in missing]
 mid_function = [(t, c) for t, c in mid if c]
-missing = [t for t, c in mid if not c]
+mid_map = dict(mid_function)
+# missing keeps mid targets: they are lifted as tail-entry aliases.
 known = sorted(defined | set(sizes))
 import bisect
 lines = []
 for t in missing:
     sz = sizes.get(t)
+    if t in mid_map:
+        c = mid_map[t]
+        sz = (c + sizes[c]) - t  # exact tail to containing end
     if not sz:
         i = bisect.bisect_right(known, t)
         sz = (known[i] - t) if i < len(known) else 0x1000
@@ -287,7 +297,6 @@ s['supp_objects'] = len(glob.glob(os.path.join(out, 'obj', 'supp-*.o')))
 s['rounds_run'] = int(sys.argv[2]); s['max_rounds'] = int(sys.argv[3])
 s['no_progress'] = bool(int(sys.argv[4]))
 s['stop_reason'] = ('complete' if s['missing'] == 0 and not s.get('mid_function') else
-                    'complete_with_mid' if s['missing'] == 0 else
                     'no_progress' if s['no_progress'] else 'missing_remain')
 json.dump(s, open(os.path.join(out, 'supp-summary.json'), 'w'), indent=2)
 print('='*60)

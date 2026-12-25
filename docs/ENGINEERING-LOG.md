@@ -227,3 +227,18 @@ including pre-loop when missing=0). Synthetic test compiles+runs
 transformed C (jae taken/not, dispatch form, div/idiv 128-bit,
 pmulld lanes, idempotence, stamp scope). Device rerun pending;
 D4 not complete, title/boot not claimed.
+
+## 2026-12-25 mid-function entry aliases
+Owner phone: bnd jae passed (postprocess bnd_jcc=4, only 2 chunks
+recompiled), entry dispatch #19 to mid-function target
+0x144491d82 (inside 0x144491d40) unresolved: supplement had
+classified 13 mid targets complete_with_mid without symbols, but
+dispatch resolves L_<va> only. Supplement now lifts every
+mid-function dispatch target as a tail-entry alias covering
+target..containing_end (exact jump semantics, prologue skipped as
+the original jump skips it); mid targets stay in missing until
+the alias is defined and complete_with_mid no longer exists.
+Only the new alias supp chunk compiles. Mock: PE .pdata
+containing function + dispatch to its mid target asserts alias
+symbol defined and stop=complete. Device rerun pending; D4 not
+complete, title/boot not claimed.
