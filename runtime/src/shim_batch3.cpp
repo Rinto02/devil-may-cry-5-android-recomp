@@ -807,7 +807,8 @@ std::filesystem::path translate_path(const std::string& raw) {
   if (p.size() >= 2 && p[1] == ':') p = p.substr(2);       // drive letter
   if (p.rfind("//?/", 0) == 0) p = p.substr(4);
   std::filesystem::path rel;
-  for (auto& part : std::filesystem::path(p)) {
+  std::filesystem::path raw_path(p);
+  for (const auto& part : raw_path) {
     std::string s = part.string();
     if (s == "/" || s == "." || s.empty()) continue;
     if (s == "..") { rel = rel.parent_path(); continue; }  // clamp at root
