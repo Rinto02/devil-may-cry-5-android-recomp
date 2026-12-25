@@ -235,7 +235,7 @@ caller-path tracing. No boot/FPS claim.
 Owner supplied objdump ranges from the pinned exe (SHA match ✅,
 census rerun identical, `--no-insns`). Assembly stays owner-local;
 only synthetic semantic equivalents + RVA/hash records enter the repo.
-`tests/lift_phaseb_differential_test.cpp`: **38/38 PASS** locally, CI-wired.
+`tests/lift_phaseb_differential_test.cpp`: **46/46 PASS** locally, CI-wired.
 
 - RVA `0x29bc` tail (ret `0x2a28`, int3 pad): wide-string duplicate —
   scan, `LocalAlloc(0x40, 2*(len+1))`, copy count `len+1`, copy
@@ -248,12 +248,14 @@ only synthetic semantic equivalents + RVA/hash records enter the repo.
   Enter/LeaveCriticalSection around remove, `UnregisterDeviceNotification`
   (IAT `0x45159a8`) conditional + nulling, vtable+0x10 conditional,
   subobject destructor order. 4/4.
-- RVA `0x2802900` fragment (end beyond supplied range ⬜):
-  `GetRegisteredRawInputDevices` (IAT `0x45159d0`) scan for
-  usagePage 1 / usage 2, store hwnd/flags, then
-  `RegisterRawInputDevices` (IAT `0x45159c8`) one mouse device
-  flags `0x2100`. Core 6/6; TLS `gs:[0x58]` + lock-xadd tail not lifted ⬜.
+- RVA `0x2802900` whole function (ret `0x2802abd`, owner tail range):
+  `GetRegisteredRawInputDevices` (IAT `0x45159d0`) scan usagePage 1 /
+  usage 2, `RegisterRawInputDevices` (IAT `0x45159c8`) mouse flags
+  `0x2100`, then TLS `gs:[0x58]` array[index]+4 epoch vs static-init
+  guard (guard>epoch init-once, guard==-1 already-done), lock-xadd
+  counter pair={old+1}, insert, out vcall+0x20 setne(out!=&local),
+  conditional free, cookie check. Core 6/6 + tail 8/8.
 
 **M2 remains HOLD.** Still ⬜: instruction census (x87/VEX/GS/EH
-function-scoped), pcrecomp execution, fn4 whole function, caller-path
+function-scoped), pcrecomp execution, caller-path
 tracing. Gate B not passed; Phase C not started. No boot/FPS claim.
