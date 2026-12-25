@@ -161,6 +161,12 @@ static int route_special(void *cpu, uint64_t target) {
 }
 void dispatch(void *cpu, uint64_t target) {
     g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
+    /* cpu rip (offset 128) is only updated by generated code at call
+     * sites, so a fault inside a shim reported a stale guest_rip
+     * (device #92: rip=0x1424a4cf7, long before the istream import).
+     * Stamp the dispatch target; the import adapter overwrites it
+     * with the return address on normal shim return. */
+    ((uint64_t *)cpu)[16] = target;
     if (route_special(cpu, target)) return;
     resolve(target, "dispatch")(cpu);
 }
@@ -179,6 +185,7 @@ int recomp_run_entry(void *fn, void *cpu) {
 
 void dispatch_jmp(void *cpu, uint64_t target) {
     g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
+    ((uint64_t *)cpu)[16] = target;
     if (route_special(cpu, target)) return;
     resolve(target, "dispatch_jmp")(cpu);
 }

@@ -21,6 +21,7 @@ void sub_144492134(void *cpu) {
     g[4] -= 8; *(unsigned long long *)g[4] = 0x144492200ULL;
     dispatch(cpu, 0x7f1000000000ULL); /* synthetic import slot 0 */
     if (g[4] != rsp0 || g[3] != 0x1122334455667788ULL) __builtin_trap();
+    if (g[16] != 0x144492200ULL) __builtin_trap(); /* rip = return addr */
   }
   /* streambuf vtable underflow slot: synthetic VA must name underflow,
    * not whichever IAT binding overwrote its index (device dispatch #22) */

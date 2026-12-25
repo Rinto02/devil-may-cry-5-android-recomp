@@ -153,13 +153,51 @@ void dump_obj(const char* kind, uint64_t self, int qwords) {
 uint64_t rd64g(GuestCtx& c, uint64_t a) { uint64_t v = 0; guest_read(c, a, v); return v; }
 void wr64g(GuestCtx& c, uint64_t a, uint64_t v) { guest_write(c, a, v); }
 void wr32g(GuestCtx& c, uint64_t a, uint32_t v) { guest_write(c, a, v); }
+// Reused stack objects (device dispatch #92): the second wistringstream
+// istream this overlapped the first object's basic_ios, so [this] held
+// stale state bits (small int), not a vbptr. The ctor trusted any
+// nonzero +0 and dereferenced vbptr+4 -> fault_addr=0x7, before the
+// vbptr_install log. Same for streambuf [0]=stale stack pointer.
+// A guest-set vtable/vbptr points into the image (.rdata) or our host
+// lib tables; stale stack/heap/small values are not ctor input.
+// Validate before preserving; anything else gets full reinit.
+bool plausible_table_ptr(GuestCtx& c, uint64_t v) {
+  if (!v || (v & 7)) return false;
+  if (v >= 0x140000000ULL && v < 0x150000000ULL) return true;  // image
+  if (v >= 0x700000000000ULL && v < (1ULL << 48)) return true;  // host lib
+  // Our own tables (host-test PIE addresses sit below the Android
+  // lib range; device stack stale pointers must not pass by range).
+  if (v == (uint64_t)(uintptr_t)g_ios_vtbl ||
+      v == (uint64_t)(uintptr_t)g_buf_vtbl ||
+      v == (uint64_t)(uintptr_t)g_istream_vbtable ||
+      v == (uint64_t)(uintptr_t)g_ostream_vbtable) return true;
+  for (auto& e : g_vb_pool) if (v == (uint64_t)(uintptr_t)e) return true;
+  if (!c.identity_mem) return v < c.mem_size;  // host-test guest tables
+  return false;
+}
+// Returns vbtable ios offset, or -1 when vbptr is stale/implausible.
+int32_t valid_vbptr_off(GuestCtx& c, uint64_t vbptr) {
+  if (!plausible_table_ptr(c, vbptr)) return -1;
+  int32_t off = 0;
+  if (c.identity_mem || vbptr >= c.mem_size)
+    std::memcpy(&off, (void*)(uintptr_t)(vbptr + 4), 4);
+  else if (!guest_read(c, vbptr + 4, off)) return -1;
+  if (off <= 0 || off > 0x200) return -1;
+  return off;
+}
+void zero_guest(GuestCtx& c, uint64_t self, uint64_t bytes) {
+  for (uint64_t o = 0; o < bytes; o += 8) wr64g(c, self + o, 0);
+}
 // basic_ios (sizeof 0x60): +0 vtbl, +0x10 _Mystate, +0x18 _Fmtfl,
 // +0x20 _Prec, +0x28 _Wide, +0x40 _Ploc, +0x48 _Mystrbuf,
 // +0x50 _Tiestr, +0x58 _Fillch. Preserve guest vtable at +0.
 void ios_init_guest(GuestCtx& c, uint64_t self, uint64_t sb) {
   if (!self) return;
   init_tables();
-  if (!rd64g(c, self)) wr64g(c, self, (uint64_t)(uintptr_t)g_ios_vtbl);
+  uint64_t vtbl = rd64g(c, self);
+  if (!plausible_table_ptr(c, vtbl)) vtbl = (uint64_t)(uintptr_t)g_ios_vtbl;
+  zero_guest(c, self, 0x60);  // reused stack: no stale field survives
+  wr64g(c, self, vtbl);
   wr32g(c, self + 0x10, sb ? 0 : 4);  // badbit when no streambuf
   wr32g(c, self + 0x14, 0);
   wr32g(c, self + 0x18, 0x201);       // skipws | dec
@@ -170,7 +208,7 @@ void ios_init_guest(GuestCtx& c, uint64_t self, uint64_t sb) {
   wr64g(c, self + 0x40, (uint64_t)(uintptr_t)g_locale_obj);
   wr64g(c, self + 0x48, sb);          // _Mystrbuf
   wr64g(c, self + 0x50, 0);           // _Tiestr
-  guest_write(c, self + 0x58, (uint16_t)' ');
+  wr64g(c, self + 0x58, (uint16_t)' ');
   Ios& i = ios(self); i = Ios(); i.rdbuf = sb;
   if (!sb) i.state = 4;
 }
@@ -181,7 +219,10 @@ void ios_init_guest(GuestCtx& c, uint64_t self, uint64_t sb) {
 void buf_init_guest(GuestCtx& c, uint64_t self) {
   if (!self) return;
   init_tables();
-  if (!rd64g(c, self)) wr64g(c, self, (uint64_t)(uintptr_t)g_buf_vtbl);
+  uint64_t vtbl = rd64g(c, self);
+  if (!plausible_table_ptr(c, vtbl)) vtbl = (uint64_t)(uintptr_t)g_buf_vtbl;
+  zero_guest(c, self, 0x68);
+  wr64g(c, self, vtbl);
   wr64g(c, self + 0x08, 0); wr64g(c, self + 0x10, 0);
   wr64g(c, self + 0x18, self + 0x08); wr64g(c, self + 0x20, self + 0x10);
   wr64g(c, self + 0x28, 0); wr64g(c, self + 0x30, 0);
@@ -245,6 +286,17 @@ uint64_t stream_ios_guest(GuestCtx& c, uint64_t self, bool most_derived,
   if (!self) return 0;
   init_tables();
   uint64_t vbptr = rd64g(c, self);
+  if (vbptr && valid_vbptr_off(c, vbptr) < 0) {
+    // Stale reused-stack qword, not a guest vbptr: clear the stream
+    // header (vbptr + _Chcount/_Tiestr slot) and fall through to the
+    // fallback install below instead of dereferencing it.
+    std::fprintf(stderr,
+        "checkpoint msvcp_stale_vbptr_clear %s this=0x%llx stale=0x%llx sb=0x%llx\n",
+        istream ? "istream" : "ostream", (unsigned long long)self,
+        (unsigned long long)vbptr, (unsigned long long)sb);
+    wr64g(c, self, 0); wr64g(c, self + 8, 0);
+    vbptr = 0;
+  }
   // Device fault (wostringstream-shaped object): basic_ios ctor ran at
   // self+0x88, ostream ctor sb=self+8, then guest faulted at 0. If the
   // guest vbptr is not installed yet at ostream-ctor time, installing
@@ -289,10 +341,8 @@ uint64_t stream_ios_guest(GuestCtx& c, uint64_t self, bool most_derived,
     vbptr = rd64g(c, self);
   }
   if (!vbptr) return 0;
-  int32_t off = 0;
-  if (c.identity_mem || vbptr >= c.mem_size) std::memcpy(&off, (void*)(uintptr_t)(vbptr + 4), 4);
-  else if (!guest_read(c, vbptr + 4, off)) return 0;
-  if (off < 0 || off > 0x1000) return 0;
+  int32_t off = valid_vbptr_off(c, vbptr);
+  if (off < 0) return 0;
   return self + (uint64_t)off;
 }
 // --- streambuf core (elem = 1 or 2 bytes) ---
@@ -436,10 +486,7 @@ uint64_t ios_at_of(GuestCtx& c, uint64_t self) {
   if (!self) return 0;
   uint64_t vbptr = rd64g(c, self);
   if (vbptr && vbptr != (uint64_t)(uintptr_t)g_ios_vtbl) {
-    int32_t off = 0;
-    if (c.identity_mem || vbptr >= c.mem_size)
-      std::memcpy(&off, (void*)(uintptr_t)(vbptr + 4), 4);
-    else if (!guest_read(c, vbptr + 4, off)) off = 0;
+    int32_t off = valid_vbptr_off(c, vbptr);
     if (off > 0 && off <= 0x100 && rd64g(c, self + off + 0x40))
       return self + (uint64_t)off;
   }

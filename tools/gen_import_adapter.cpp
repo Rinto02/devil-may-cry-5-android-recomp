@@ -85,6 +85,7 @@ extern "C" void recomp_call_import(void *cpu_ptr, int index) {
   // epilogue popped rbx from a zero slot, and the caller faulted
   // mov (%rbx) with rbx=0 (guest_rip 0x1424a43be).
   const uint64_t entry_rsp = cpu->gpr[4];
+  const uint64_t entry_rip = cpu->rip;
   uint64_t saved_gpr[16];
   std::memcpy(saved_gpr, cpu->gpr, sizeof saved_gpr);
   uint8_t saved_xmm[10][16];
@@ -110,6 +111,9 @@ extern "C" void recomp_call_import(void *cpu_ptr, int index) {
     cpu->gpr[4] = entry_rsp + 8;  // pop return address, like ret
     if (ret_addr) cpu->rip = ret_addr;
   }
+  // A shim that explicitly set ctx.rip (longjmp/exception unwind)
+  // wins over both the stale entry rip and the stack return address.
+  if (ctx.rip != entry_rip) cpu->rip = ctx.rip;
 }
 
 // Synthetic dispatch VA for a shim by name (vtable slots): route_special

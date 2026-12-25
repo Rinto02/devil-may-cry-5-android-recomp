@@ -408,3 +408,18 @@ per id-object address, ctype<char>/<wchar> id data symbols are
 distinct objects, shim_batch4 identity-mem alloc fixed.
 Host: shim_batch2 127 checks + batch1/3/4 PASS.
 Device rerun pending (link only); D4/title not claimed.
+
+## 2026-12-25 reused-stack ctor batch (dispatch #92 fault)
+Device: second to_wstring istream ctor import #54, SIGSEGV
+fault_addr=0x7, no vbptr_install log. Second istream this overlapped
+the first object's basic_ios, so [this] held stale state bits, not a
+vbptr; ctor trusted any nonzero +0 and dereferenced vbptr+4. Same
+shape: streambuf [0]=stale stack pointer, ios fields garbage.
+Batch: vtable/vbptr preserved only when plausible (image .rdata, host
+lib, or our own tables; offset 1..0x200), stale vbptr cleared +
+fallback install (msvcp_stale_vbptr_clear log), basic_ios (0x60) and
+basic_streambuf (0x68) full zero-reinit in ctor. Adapter audit:
+dispatch stamps cpu.rip=target (fault guest_rip was stale), import
+adapter rip=return address on normal return, explicit ctx.rip
+(longjmp) wins. Host: shim_batch2 138 checks + batch1/3/4 + link
+mock (rip assert) PASS. Device rerun pending (link only).

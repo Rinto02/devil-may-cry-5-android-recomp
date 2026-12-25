@@ -250,6 +250,36 @@ int main() {
     call(M,"??_D?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ",is);
     call(M,"??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ",sb);
   }
+  // Device dispatch #92 shape: reused stack, second istream this
+  // overlaps first basic_ios; [this]=stale state bits (3), streambuf
+  // [0]=stale stack pointer, ios fields garbage. Ctors must full
+  // reinit, not dereference stale vbptr (fault_addr=0x7) or keep
+  // stale vtables/fields.
+  {
+    const uint64_t sb=0x11000, is=sb+0x70, ios_at=is+16;
+    std::memset(ctx.mem+sb,0x5a,0x200);
+    guest_write(ctx,sb,(uint64_t)0x636782c1f0ULL);  // stale stack vtbl
+    guest_write(ctx,is,(uint64_t)3);                // stale state bits
+    guest_write(ctx,is+8,(uint64_t)0xdead);
+    call(M,"??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",sb);
+    uint64_t v=0; guest_read(ctx,sb,v); CHECK(v!=0x636782c1f0ULL && v!=0);
+    guest_read(ctx,sb+0x68,v); CHECK(v==0x5a5a5a5a5a5a5a5aULL); // beyond buf untouched
+    call(M,"??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z",is,sb,0);
+    guest_read(ctx,is,v); CHECK(v!=0 && v!=3);
+    int32_t off=0; std::memcpy(&off,(void*)(uintptr_t)(v+4),4); CHECK(off==16);
+    guest_read(ctx,ios_at+0x48,v); CHECK(v==sb);
+    uint32_t st=9; guest_read(ctx,ios_at+0x10,st); CHECK(st==0);
+    guest_read(ctx,ios_at+8,v); CHECK(v==0);        // stale ios field cleared
+    guest_read(ctx,is+8,v); CHECK(v==0);            // _Chcount
+    // ios ctor on garbage: stale vtbl replaced, fields reinit.
+    const uint64_t io2=0x12000;
+    std::memset(ctx.mem+io2,0x5a,0x60);
+    guest_write(ctx,io2,(uint64_t)7);
+    call(M,"??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",io2);
+    guest_read(ctx,io2,v); CHECK(v!=0 && v!=7);
+    guest_read(ctx,io2+8,v); CHECK(v==0);
+    guest_read(ctx,io2+0x40,v); CHECK(v!=0);        // _Ploc
+  }
   // num_put facet virtual: wostringstream << -123 with no setp yet.
   {
     const uint64_t os=0xe000, sb=os+8, ios_at=os+0x88;
