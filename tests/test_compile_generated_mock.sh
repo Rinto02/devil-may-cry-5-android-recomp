@@ -40,7 +40,8 @@ printf '#include "cpu64.h"\nuint64_t func_d(void){ wr_gs64(0x68, 7); return rd_g
   > "$T/out/generated/chunk-0003.c"
 LIFT_OUT="$T/out" WORKERS=2 bash "$ROOT/tools/compile_generated.sh" > "$T/run1.log" 2>&1
 grep -q 'guest-TEB patch: applied' "$T/run1.log"
-grep -q 'cc=.* -O0 ' "$T/run1.log"
+grep -q 'cc=.* -O0 -fPIC ' "$T/run1.log"
+grep -q -- '-fPIC' "$T/out/obj/chunk-0000.o.flags"
 HDR="$T/out/pcrecomp/runtime/recomp64_cpu/cpu64.h"
 [ -f "$HDR.orig" ] && grep -q '%%gs:' "$HDR.orig"
 grep -q 'RECOMP_GUEST_TEB_PATCH' "$HDR" && ! grep -q '%%gs:' "$HDR"
@@ -80,3 +81,16 @@ grep -q 'chunks 3/4 done, 1 queued' "$T/run2.log"
 grep -q 'guest-TEB patch: already applied' "$T/run2.log"
 cmp "$HDR" "$T/hdr.after1" && cmp "$HDR.orig" "$T/hdr.orig.after1"
 echo "compile mock resume+idempotent: ok"
+# Stale-flag invalidation: a pre-PIC object (stamp removed, as on
+# device before -fPIC) must recompile in place, not resume-skip;
+# summary must not count it until restamped.
+rm "$T/out/obj/chunk-0001.o.flags"
+LIFT_OUT="$T/out" WORKERS=2 bash "$ROOT/tools/compile_generated.sh" > "$T/run3.log" 2>&1
+grep -q 'chunks 2/4 done, 2 queued (1 stale-flag' "$T/run3.log"
+grep -q -- '-fPIC' "$T/out/obj/chunk-0001.o.flags"
+python3 - "$T/out/compile-summary.json" <<'PY'
+import json,sys
+s=json.load(open(sys.argv[1]))
+assert s['chunks_compiled']==3 and '-fPIC' in s['flags_signature'], s
+print('compile mock stale-invalidation: ok', s['flags_signature'])
+PY

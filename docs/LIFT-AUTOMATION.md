@@ -28,9 +28,16 @@ git pull
 bash tools/compile_generated.sh
 ```
 Parallel clang compile of `~/dmc5-lift-local/generated/chunk-*.c`
-to ARM64 objects (resume skips compiled), error-kind + TODO-kind
-classification. Send ONLY `~/dmc5-lift-local/compile-summary.json`;
-generated code/objects/logs stay on phone.
+to ARM64 `-fPIC -O0` objects (shared-lib link; non-PIC emutls TEB
+relocations fail ld.lld), error-kind + TODO-kind classification.
+Resume skips only objects whose `obj/chunk-XXXX.o.flags` stamp
+matches current flags; stale pre-PIC objects recompile in place.
+Then link + entry checkpoint:
+```sh
+ENTRY_CALL=1 bash tools/link_entry.sh
+```
+Send ONLY `~/dmc5-lift-local/compile-summary.json` /
+`link-summary.json`; generated code/objects/logs stay on phone.
 pcrecomp MIT rev `8988811`, cloned owner-local, not vendored.
 Verified flags: `disasm64.py IMAGE -o catalog.json --funcs-txt funcs.txt`;
 `lift64_cpu.py PE funcs.txt out.c ADDR_HEX...` (no flags).

@@ -12,6 +12,13 @@ ls "$OBJ"/chunk-*.o >/dev/null 2>&1 || { echo "FAIL: no objects in $OBJ (compile
 CC="${CC:-clang}"; command -v "$CC" >/dev/null || CC=cc
 ENTRY_RVA="${ENTRY_RVA:-4492134}"
 echo "link: objects=$(ls "$OBJ"/chunk-*.o | wc -l) cc=$CC entry_rva=0x$ENTRY_RVA"
+# Pre-PIC objects (no -fPIC flags stamp from compile_generated.sh)
+# fail ld.lld on emutls TEB relocations; name that before linking.
+STALE=0
+for o in "$OBJ"/chunk-*.o; do
+  grep -q -- '-fPIC' "$o.flags" 2>/dev/null || STALE=$((STALE+1))
+done
+[ "$STALE" -gt 0 ] && echo "WARNING: $STALE objects lack -fPIC stamp; run tools/compile_generated.sh first (stale objects recompile in place)"
 # Symbol census (names only, no game code leaves device in summary
 # beyond counts + entry candidate + top undefined names).
 nm -g --defined-only "$OBJ"/chunk-*.o > "$LOG/defined.txt" 2>/dev/null || true
@@ -40,6 +47,7 @@ cat > "$LOG/harness.c" <<'EOF'
 #include <stdlib.h>
 #include <string.h>
 #include <ucontext.h>
+#include <unistd.h>
 static void on_fault(int sig, siginfo_t *si, void *uc) {
     (void)uc;
     fprintf(stderr, "checkpoint FATAL signal=%d fault_addr=%p "
@@ -78,8 +86,13 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-"$CC" -O0 -g0 -w "$LOG/harness.c" -o "$LOG/harness" -ldl 2>"$LOG/harness-build.log"
-HARNESS_RC=skip
+if "$CC" -O0 -g0 -w "$LOG/harness.c" -o "$LOG/harness" -ldl 2>"$LOG/harness-build.log"; then
+  HARNESS_RC=skip
+else
+  HARNESS_RC=build_fail
+  echo "harness build FAIL (see $LOG/harness-build.log):"
+  tail -5 "$LOG/harness-build.log"
+fi
 if [ $LINK_RC -eq 0 ] && [ -x "$LOG/harness" ]; then
   CANDS=$(grep -oiE "[A-Za-z_][A-Za-z0-9_]*$ENTRY_RVA[A-Za-z0-9_]*" "$LOG/defined.txt" | sort -u | head -5)
   echo "entry candidates: ${CANDS:-none}"
@@ -95,7 +108,7 @@ def read(p):
     try: return open(p, errors='ignore').read()
     except OSError: return ''
 defined = re.findall(r'\b[TDBR]\s+(\S+)', read(os.path.join(log,'defined.txt')))
-undef = re.findall(r'\bU\s+(\S+)', read(os.path.join(log,'undefined.txt')))
+undef = re.findall(r'\b[Uw]\s+(\S+)', read(os.path.join(log,'undefined.txt')))
 undef_top = collections.Counter(undef)
 entry_cands = sorted({s for s in defined if entry_rva.lower() in s.lower()})[:5]
 # TODO triage: kinds in generated + lifter macro definition (pcrecomp
