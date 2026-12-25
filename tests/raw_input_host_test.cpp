@@ -23,11 +23,11 @@ int main() {
   // RAWINPUTDEVICE is 16 bytes on Win64: usage page, usage, flags, target.
   assert(guest_write(c,0x1000,uint16_t{1}));
   assert(guest_write(c,0x1002,uint16_t{6}));
-  assert(guest_write(c,0x1004,uint32_t{0}));
+  assert(guest_write(c,0x1004,uint32_t{RIDEV_DEVNOTIFY}));
   assert(guest_write(c,0x1008,uint64_t{0}));
   assert(guest_write(c,0x1010,uint16_t{1}));
   assert(guest_write(c,0x1012,uint16_t{2}));
-  assert(guest_write(c,0x1014,uint32_t{0}));
+  assert(guest_write(c,0x1014,uint32_t{RIDEV_DEVNOTIFY}));
   assert(guest_write(c,0x1018,uint64_t{0}));
   auto reg=find_shim("user32.dll","RegisterRawInputDevices");assert(reg);
   c.gpr[RCX]=0x1000;c.gpr[RDX]=2;c.gpr[8]=16;reg(c);assert(c.gpr[RAX]==1);
@@ -50,6 +50,23 @@ int main() {
   c.gpr[RCX]=0x2300;c.gpr[RDX]=0x2200;c.gpr[8]=16;list(c);
   assert(c.gpr[RAX]==2);
   uint64_t mouse=0;assert(guest_read(c,0x2300,mouse)&&mouse==0x71000002ull);
+
+  // RIDEV_DEVNOTIFY reports device removal/arrival and updates enumeration.
+  assert(raw_input_set_device_present(RIM_TYPEMOUSE,false));
+  assert(call_peek(c,0x3000)==1);
+  uint32_t change_message=0;
+  uint64_t change=0, changed_device=0;
+  assert(guest_read(c,0x3008,change_message)&&change_message==WM_INPUT_DEVICE_CHANGE);
+  assert(guest_read(c,0x3010,change)&&change==GIDC_REMOVAL);
+  assert(guest_read(c,0x3018,changed_device)&&changed_device==mouse);
+  assert(guest_write(c,0x2200,uint32_t{0}));
+  c.gpr[RCX]=0;c.gpr[RDX]=0x2200;c.gpr[8]=16;list(c);
+  assert(c.gpr[RAX]==1);
+  assert(raw_input_set_device_present(RIM_TYPEMOUSE,true));
+  assert(call_peek(c,0x3000)==1);
+  assert(guest_read(c,0x3008,change_message)&&change_message==WM_INPUT_DEVICE_CHANGE);
+  assert(guest_read(c,0x3010,change)&&change==GIDC_ARRIVAL);
+  assert(guest_read(c,0x3018,changed_device)&&changed_device==mouse);
 
   // Device-info structure and UTF-16 device name.
   auto info=find_shim("user32.dll","GetRawInputDeviceInfoW");assert(info);
