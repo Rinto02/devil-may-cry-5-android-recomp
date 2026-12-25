@@ -173,6 +173,7 @@ void register_win32_shims() {
   register_shim("kernel32.dll", "HeapAlloc", s_heap_alloc);
   register_shim("kernel32.dll", "HeapFree", s_vfree);
   register_user32_window_shims();
+  register_user32_raw_input_shims();
   DMC5RT_LOG("dmc5rt", "[win32-shim-v4] crt+sync+user32 shims bound");
 
 }
