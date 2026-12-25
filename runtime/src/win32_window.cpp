@@ -265,9 +265,10 @@ void s_post_thread_message(GuestCtx& c) {
   c.gpr[RAX] = 1;
 }
 void s_peek_message(GuestCtx& c) {
-  uint64_t min_value = 0, max_value = 0, flags = 0;
-  if (!stack_arg(c, 0x28, min_value) || !stack_arg(c, 0x30, max_value) ||
-      !stack_arg(c, 0x38, flags)) { c.gpr[RAX] = 0; return; }
+  uint64_t flags = 0;
+  if (!stack_arg(c, 0x28, flags)) { c.gpr[RAX] = 0; return; }
+  const uint64_t min_value = c.gpr[8];
+  const uint64_t max_value = c.gpr[9];
   VirtualMessage message;
   std::lock_guard<std::mutex> lock(g_mutex);
   if (!take_message(message, c.gpr[RDX], static_cast<uint32_t>(min_value),
@@ -278,11 +279,8 @@ void s_peek_message(GuestCtx& c) {
   c.gpr[RAX] = write_message(c, c.gpr[RCX], message) ? 1 : 0;
 }
 void s_get_message(GuestCtx& c) {
-  uint64_t min_value = 0, max_value = 0;
-  if (!stack_arg(c, 0x28, min_value) || !stack_arg(c, 0x30, max_value)) {
-    c.gpr[RAX] = static_cast<uint64_t>(-1);
-    return;
-  }
+  const uint64_t min_value = c.gpr[8];
+  const uint64_t max_value = c.gpr[9];
   VirtualMessage message;
   {
     std::unique_lock<std::mutex> lock(g_mutex);
@@ -377,18 +375,22 @@ void s_get_client_rect(GuestCtx& c) {
   c.gpr[RAX] = write_rect(c, c.gpr[RDX], 0, 0, w.width, w.height) ? 1 : 0;
 }
 void s_set_window_pos(GuestCtx& c) {
-  uint64_t x = 0, y = 0, width = 0, height = 0;
-  if (!stack_arg(c, 0x28, x) || !stack_arg(c, 0x30, y) ||
-      !stack_arg(c, 0x38, width) || !stack_arg(c, 0x40, height)) {
+  uint64_t width = 0, height = 0, flags = 0;
+  if (!stack_arg(c, 0x28, width) || !stack_arg(c, 0x30, height) ||
+      !stack_arg(c, 0x38, flags)) {
     c.gpr[RAX] = 0; return;
   }
+  const int32_t x = static_cast<int32_t>(c.gpr[8]);
+  const int32_t y = static_cast<int32_t>(c.gpr[9]);
   std::lock_guard<std::mutex> lock(g_mutex);
   auto it = g_windows.find(c.gpr[RCX]);
   if (it == g_windows.end()) { c.gpr[RAX] = 0; return; }
   auto& w = it->second;
-  w.x = static_cast<int32_t>(x); w.y = static_cast<int32_t>(y);
-  if (width != 0xffffffffu) w.width = static_cast<int32_t>(width);
-  if (height != 0xffffffffu) w.height = static_cast<int32_t>(height);
+  if (!(flags & 0x0002u)) { w.x = x; w.y = y; }  // SWP_NOMOVE
+  if (!(flags & 0x0001u)) {  // SWP_NOSIZE
+    w.width = static_cast<int32_t>(width);
+    w.height = static_cast<int32_t>(height);
+  }
   c.gpr[RAX] = 1;
 }
 }  // namespace
