@@ -78,10 +78,10 @@ int main() {
   c.gpr[RSP]=0x5000;arg(c,0x28,24);
   c.gpr[RCX]=raw_handle;c.gpr[RDX]=RID_INPUT;c.gpr[8]=0;c.gpr[9]=0x4000;get(c);
   assert(c.gpr[RAX]==0);
-  uint32_t raw_size=0;assert(guest_read(c,0x4000,raw_size)&&raw_size==48);
+  uint32_t raw_size=0;assert(guest_read(c,0x4000,raw_size)&&raw_size==40);
   c.gpr[RSP]=0x5000;arg(c,0x28,24);
   c.gpr[RCX]=raw_handle;c.gpr[RDX]=RID_INPUT;c.gpr[8]=0x4100;c.gpr[9]=0x4000;get(c);
-  assert(c.gpr[RAX]==48);
+  assert(c.gpr[RAX]==40);
   assert(guest_read(c,0x4100,type)&&type==RIM_TYPEKEYBOARD);
   uint16_t raw_vk=0;assert(guest_read(c,0x4100+30,raw_vk)&&raw_vk==0x41);
 
