@@ -152,7 +152,20 @@ Phase B — M1/M2 qualification:
   helper gaps, explicit not silent), unresolved 0/explicit, no
   protection bypass used or needed. PASS = lifter qualification
   only; D4 checkpoint reached (entry executed, first dispatch),
-  D4 complete/title (D5) still ⬜, TODO helpers still ⬜.
+  D4 complete/title (D5) still ⬜.
+- ✅ TODO helpers host-implemented+tested (2026-12-25, device proof
+  ⬜): div/idiv 128-bit + pmulld postprocess existed since b53e1e8
+  but its div/idiv matcher never fired on real chunks (lifter
+  per-line /* VA: ... */ comments between the three emitted lines;
+  proven div128=0 on realistic lifter output vs pcrecomp rev
+  8988811). Fixed matcher; added narrow 8/16/32 div/idiv #DE
+  guards (lifter emitted them guard-less: div0/overflow was C UB)
+  and pmulld memory form (strict op_str address parse, rdxm;
+  absolute/gs: stay TODO). Synthetic test compiles+runs semantics
+  + #DE aborts. Device: no re-lift; rerun compile_generated.sh
+  (only changed chunks lose stamp/recompile), expect postprocess
+  div128~257 idiv128~158 pmulld+pmulld_mem~8, then link/entry.
+  TODO count drop on device still ⬜ until that run.
 
 Phases C–I prep (owner order 2026-12-25: all steps except lift testing,
 parallel; prep only, gates unchanged):

@@ -316,3 +316,24 @@ use_facet dereferences it). Ctor diagnostics: msvcp_stream_ctor line
 and qword dumps of basic_ios/streambuf objects. Host test adds the
 device shape (87 checks pass). Device rerun pending (link only, no
 recompile); D4 not complete, title/boot not claimed.
+
+## 2026-12-25 TODO helpers: div/idiv matcher never fired on device chunks
+Audit vs pcrecomp rev 8988811 source (lift64_cpu.py + cpu64.h):
+64-bit div/idiv emit a 3-line guard-TODO shape, each line suffixed
+/* VA: mnemonic op_str */ by lift_function; the b53e1e8 postprocess
+regex allowed only whitespace between lines, so on realistic lifter
+output it matched div128=0 idiv128=0 (proven host-side with the
+actual lifter on synthetic bytes) — the 415 div/idiv TODOs were
+never rewritten on device, only pmulld reg form was. Fix: matcher
+skips per-line comments. Also: narrow 8/16/32 div/idiv are emitted
+directly with no #DE guard (div0/quotient-overflow = C UB, silent
+0/wrap on ARM64) — now rewritten with abort-on-#DE guards, exact
+AL/AH, AX/DX, EAX/EDX placement; pmulld memory form implemented
+via strict capstone op_str address parse + rdxm (base/index*scale/
+disp, rip-relative via next-insn VA comment; absolute/gs:/32-bit
+addr regs stay TODO). Flags left untouched (undefined on x86 for
+div/idiv, as lifter does). Test: commented realistic shapes, all
+widths semantics incl. inconsistent idiv sign-extension, 7 #DE
+abort cases, pmulld mem forms, idempotence, stamp scope — PASS.
+Device rerun pending: no re-lift, compile_generated.sh recompiles
+only changed chunks; D4 not complete, title/boot not claimed.

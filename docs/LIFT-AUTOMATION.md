@@ -41,3 +41,18 @@ Send ONLY `~/dmc5-lift-local/compile-summary.json` /
 pcrecomp MIT rev `8988811`, cloned owner-local, not vendored.
 Verified flags: `disasm64.py IMAGE -o catalog.json --funcs-txt funcs.txt`;
 `lift64_cpu.py PE funcs.txt out.c ADDR_HEX...` (no flags).
+
+## TODO helpers postprocess (2026-12-25, host-tested, device ⬜)
+`tools/postprocess_generated.py` (run by compile_generated.sh +
+supplement_lift.sh) rewrites exactly-translatable RECOMP_TODOs in
+owner-local generated C: bnd control transfers, 64-bit div/idiv
+true 128-bit numerator via __int128, 8/16/32-bit div/idiv #DE
+guards (lifter emits narrow forms guard-less), pmulld xmm reg+mem.
+#DE (divisor 0, quotient overflow) aborts via RECOMP_TODO with VA.
+Note: the first div/idiv matcher never fired on real chunks — the
+lifter suffixes every emitted line with /* VA: mnemonic op_str */,
+which the regex did not skip; fixed and regression-tested with
+commented shapes. No re-lift needed: rerun compile_generated.sh,
+only changed chunks recompile (stamp invalidation), then link.
+Expected postprocess line: div128~257 idiv128~158 (TODO 478
+triage) pmulld+pmulld_mem~8; narrow counts are extra (not TODOs).

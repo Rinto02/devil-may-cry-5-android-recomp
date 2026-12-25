@@ -187,7 +187,8 @@ PY
 export OUT EXE LIFT INCLUDES FLAGS_SIG CC
 compile_supp() {
 # Same RECOMP_TODO postprocess as compile_generated.sh (bnd jcc,
-# div/idiv128, pmulld); only changed supp chunks lose their stamp.
+# div/idiv128+narrow, pmulld reg+mem); only changed supp chunks
+# lose their stamp.
 python3 "$ROOT/tools/postprocess_generated.py" "$GEN" "$OBJ" 'supp-*.c' || exit 1
 # Compile supp chunks -O0 -fPIC (cpu64.h already TEB-patched),
 # same flags/includes/stamp as compile_generated.sh. Skip only
