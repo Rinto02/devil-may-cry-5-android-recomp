@@ -24,7 +24,7 @@ PY
 printf 'MZ fake' > "$T/fake.exe"
 mkdir -p "$T/out"; echo '{"vex_ymm_zmm":0}' > "$T/out/insn-counts.json"
 run() { DMC5_LIFT_SKIP_SHA=1 LIFT_OUT="$T/out" PCRECOMP_DIR="$T/pc" \
-  MIN_FREE_MB=0 CHUNK=10 MAX_CHUNKS=2 bash "$ROOT/tools/lift_pipeline.sh" "$T/fake.exe"; }
+  MIN_FREE_MB="${MIN_FREE_MB:-0}" CHUNK=10 MAX_CHUNKS=2 bash "$ROOT/tools/lift_pipeline.sh" "$T/fake.exe"; }
 run > "$T/run1.log"; grep -q 'chunks done 2/3' "$T/run1.log"
 run > "$T/run2.log"; grep -q 'chunks done 3/3' "$T/run2.log"
 python3 - "$T/out/lift-summary.json" <<'PY'
@@ -33,5 +33,23 @@ s=json.load(open(sys.argv[1]))
 assert s['chunks_done']==3 and s['chunks_total']==3, s
 assert s['catalog_functions']==25 and s['generated_files']==3, s
 assert s['todo_count']>=25 and s['unresolved_count']==25, s
+assert s['stop_reason']=='complete' and s['chunk_size']==10, s
 print('lift pipeline mock: ok', s)
+PY
+
+# Guard-stop regression: total must stay 3 (not 1), reason logged, rc=3.
+rm -rf "$T/out/generated"; mkdir -p "$T/out/generated"
+set +e
+MIN_FREE_MB=999999999 run > "$T/run3.log"; rc=$?
+set -e
+[ "$rc" -eq 3 ] || { echo "guard rc=$rc want 3"; cat "$T/run3.log"; exit 1; }
+grep -q 'chunks done 0/3' "$T/run3.log"
+grep -q 'guard: MemAvailable=' "$T/run3.log"
+python3 - "$T/out/lift-summary.json" <<'PY'
+import json,sys
+s=json.load(open(sys.argv[1]))
+assert s['chunks_done']==0 and s['chunks_total']==3, s
+assert s['catalog_functions']==25, s
+assert s['stop_reason'].startswith('guard_ram'), s
+print('lift pipeline guard-stop: ok', s)
 PY

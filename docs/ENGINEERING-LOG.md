@@ -82,3 +82,16 @@ Adreno (TM) 825`.
   import-matrix tests pass locally.
 - ⬜ Next gate: owner Termux lift pipeline run (Gate B), then
   KERNEL32/WS2_32/math shim batches and real D3D11→Vulkan.
+
+### Lift pipeline guard-stop fix (2026-12-25)
+
+Owner run: catalog_functions=178664, chunks_done=0, chunks_total=1
+(wrong), generated=0 — stopped before first lift chunk. Root cause:
+`total_chunks` was counted inside the lift loop, so a guard `break` on
+chunk 1 reported total=1. Fixed: total computed up front
+(ceil(178664/1000)=179), guard logs MemAvailable MB + max thermal zone
+every check (`logs/guard.log`), summary carries `stop_reason`
+(guard_ram/guard_thermal/lift_fail/max_chunks_reached/complete) +
+`chunk_size`, guard/lift-fail exits 3 after writing summary, resume
+unchanged (finished chunks skipped). Mock test covers guard-stop
+(total stays 3, rc=3, reason logged) + resume + complete.
