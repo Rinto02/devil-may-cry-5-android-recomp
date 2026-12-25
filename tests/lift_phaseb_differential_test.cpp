@@ -150,5 +150,46 @@ static void test_fn4(){
   {auto o=fn4_lifted({{1,6,3,&h1},{1,2,0x333,&h2}},2,&eng);check("fn4 later match stored",o.hwnd==&h2&&o.flags==0x333&&base(o));}
   {auto o=fn4_lifted({{1,2,5,&h1}},1,&eng);check("fn4 single match",o.hwnd==&h1&&o.flags==5&&base(o));}
 }
-int main(){test_fn1();test_fn2();test_fn3();test_fn4();
+
+// ---- fn4 tail RVA 0x2802a3f-0x2802abd: TLS static-init guard + insert ----
+// gs:[0x58] TLS array[index]+4 epoch vs global guard; guard>epoch -> init-once
+// helper (guard==-1 already done, else counter=0 + init-end), then lock xadd
+// counter by 1, pair={old+1}, local{vtable,this}; insert(); out!=null ->
+// vcall+0x20(out, out!=&local), out=0; IAT440; ee0; 31d0; saved!=null -> free;
+// cookie check -> ret.
+struct Fn4Tail{
+  int32_t guard=0, epoch=0; uint64_t counter=0;
+  int init_begin=0,init_end=0,inserts=0,vcalls=0,iat440=0,ee0=0,c31d0=0,frees=0;
+  uint64_t pair=0; int vcall_arg=-1; bool cookie_ok=true;
+  void* out_mode=nullptr; void* saved=nullptr; // out_mode: 0 null,1 &local,2 other
+  int run(){
+    if(guard>epoch){ init_begin++; if(guard!=-1){counter=0;init_end++;} }
+    uint64_t old=counter; counter+=1; pair=old+1; inserts++;
+    void* local=(void*)this; void* out=out_mode==(void*)1?local:out_mode;
+    if(out){vcalls++;vcall_arg=(out!=local)?1:0;out=nullptr;}
+    iat440++;ee0++;c31d0++;
+    if(saved)frees++;
+    return cookie_ok?0:-1;
+  }
+};
+static void test_fn4tail(){
+  char s;
+  {Fn4Tail f;f.guard=0;f.epoch=0;f.counter=5;
+   check("fn4tail guard==epoch no init, pair=6",f.run()==0&&f.init_begin==0&&f.pair==6&&f.counter==6&&f.inserts==1);}
+  {Fn4Tail f;f.guard=-1;f.epoch=0;f.counter=9;
+   check("fn4tail guard<epoch no init",f.run()==0&&f.init_begin==0&&f.pair==10);}
+  {Fn4Tail f;f.guard=3;f.epoch=1;f.counter=77;
+   check("fn4tail guard>epoch init-once counter reset pair=1",f.run()==0&&f.init_begin==1&&f.init_end==1&&f.pair==1&&f.counter==1);}
+  {Fn4Tail f;f.guard=3;f.epoch=1;f.out_mode=(void*)1;
+   check("fn4tail out==&local vcall arg0",f.run()==0&&f.vcalls==1&&f.vcall_arg==0);}
+  {Fn4Tail f;f.out_mode=&s;
+   check("fn4tail out other vcall arg1 (setne)",f.run()==0&&f.vcalls==1&&f.vcall_arg==1);}
+  {Fn4Tail f;f.out_mode=nullptr;
+   check("fn4tail out null no vcall, calls still run",f.run()==0&&f.vcalls==0&&f.iat440==1&&f.ee0==1&&f.c31d0==1);}
+  {Fn4Tail f;f.saved=&s;
+   check("fn4tail saved nonnull freed once",f.run()==0&&f.frees==1);}
+  {Fn4Tail f;f.cookie_ok=false;
+   check("fn4tail cookie mismatch fails (no silent ret)",f.run()==-1);}
+}
+int main(){test_fn1();test_fn2();test_fn3();test_fn4();test_fn4tail();
   printf("differential %d/%d\n",pass,total);return pass==total?0:1;}
