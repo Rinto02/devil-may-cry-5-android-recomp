@@ -69,33 +69,33 @@ Function counts are distinct .pdata ranges associated with each IAT slot. Instru
 
 ## DLL distribution
 
-| DLL | Function bindings |
-|---|---:|
-| KERNEL32.dll | 3089 |
-| api-ms-win-crt-string-l1-1-0.dll | 351 |
-| steam_api64.dll | 133 |
-| MSVCP140.dll | 123 |
-| api-ms-win-crt-convert-l1-1-0.dll | 92 |
-| api-ms-win-crt-math-l1-1-0.dll | 64 |
-| api-ms-win-crt-heap-l1-1-0.dll | 54 |
-| api-ms-win-crt-utility-l1-1-0.dll | 54 |
-| USER32.dll | 53 |
-| api-ms-win-crt-runtime-l1-1-0.dll | 51 |
-| api-ms-win-crt-stdio-l1-1-0.dll | 35 |
-| CONCRT140.dll | 32 |
-| VCRUNTIME140.dll | 25 |
-| ole32.dll | 21 |
-| WS2_32.dll | 11 |
-| WINHTTP.dll | 7 |
-| dbghelp.dll | 5 |
-| api-ms-win-crt-time-l1-1-0.dll | 4 |
-| SETUPAPI.dll | 3 |
-| SHELL32.dll | 3 |
-| ADVAPI32.dll | 2 |
-| GDI32.dll | 2 |
-| OLEAUT32.dll | 2 |
-| api-ms-win-crt-filesystem-l1-1-0.dll | 1 |
-| WINMM.dll | 1 |
+| DLL | Distinct functions | Function/API bindings |
+|---|---:|---:|
+| KERNEL32.dll | 3089 | 4917 |
+| api-ms-win-crt-string-l1-1-0.dll | 351 | 399 |
+| steam_api64.dll | 133 | 161 |
+| MSVCP140.dll | 123 | 622 |
+| api-ms-win-crt-convert-l1-1-0.dll | 92 | 106 |
+| api-ms-win-crt-math-l1-1-0.dll | 64 | 65 |
+| api-ms-win-crt-heap-l1-1-0.dll | 54 | 67 |
+| api-ms-win-crt-utility-l1-1-0.dll | 54 | 54 |
+| USER32.dll | 53 | 119 |
+| api-ms-win-crt-runtime-l1-1-0.dll | 51 | 54 |
+| api-ms-win-crt-stdio-l1-1-0.dll | 35 | 40 |
+| CONCRT140.dll | 32 | 53 |
+| VCRUNTIME140.dll | 25 | 26 |
+| ole32.dll | 21 | 32 |
+| WS2_32.dll | 11 | 34 |
+| WINHTTP.dll | 7 | 14 |
+| dbghelp.dll | 5 | 5 |
+| api-ms-win-crt-time-l1-1-0.dll | 4 | 4 |
+| SETUPAPI.dll | 3 | 9 |
+| SHELL32.dll | 3 | 3 |
+| ADVAPI32.dll | 2 | 4 |
+| GDI32.dll | 2 | 2 |
+| OLEAUT32.dll | 2 | 4 |
+| api-ms-win-crt-filesystem-l1-1-0.dll | 1 | 1 |
+| WINMM.dll | 1 | 2 |
 
 ## Interpretation limits
 
