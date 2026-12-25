@@ -35,7 +35,7 @@ int main() {
   // Registered-device query returns both registrations.
   auto registered=find_shim("user32.dll","GetRegisteredRawInputDevices");assert(registered);
   assert(guest_write(c,0x2000,uint32_t{0}));
-  c.gpr[RCX]=0x2100;c.gpr[RDX]=0x2000;c.gpr[8]=16;registered(c);
+  c.gpr[RCX]=0;c.gpr[RDX]=0x2000;c.gpr[8]=16;registered(c);
   assert(c.gpr[RAX]==2);
   uint32_t count=0;assert(guest_read(c,0x2000,count)&&count==2);
   c.gpr[RCX]=0x2100;c.gpr[RDX]=0x2000;c.gpr[8]=16;registered(c);
