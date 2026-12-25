@@ -57,6 +57,35 @@ Use only the exact build represented by the following metadata. If the local exe
 
 ---
 
+## Execution status (evidence ticks, 2026-12-25)
+
+Tick rule: ✅ only with a command/test/CI artifact; ⬜ = not done or
+blocked, blocker named. No placeholder success.
+
+Phase A — baseline freeze:
+- ✅ Clean checkout recorded (`ce1242e`, status empty) — `docs/ENGINEERING-LOG.md`
+- ✅ `tools/check_clean_tree.py` pass (66 tracked files; nothing deleted)
+- ✅ Census + IAT report tests pass with Capstone 5.0.7
+- ✅ CMake runtime build + host/window/input/Raw Input tests pass locally
+- ✅ CI agrees (run `51741345231`, then `51742003927` with new tests)
+- ✅ Gate A PASS — evidence level **D0** only
+
+Phase B — M1/M2 qualification:
+- ✅ Import classification matrix (`tools/import_matrix.py`,
+  `docs/import-matrix.json`, test in CI): 553 imports, all referenced,
+  59 exact pairs implemented, 494 referenced-not-implemented
+- ✅ Synthetic lift differential test (`tests/lift_differential_test.cpp`, CI)
+- ✅ pcrecomp candidate recorded (MIT, rev `8988811`, not vendored)
+- ⬜ Pinned-exe Capstone census re-run + SHA match — owner-local exe;
+  exact Termux request in `docs/PHASE-B-TERMUX-REQUEST.md`
+- ⬜ One real .text function lift/compile/differential — needs the
+  assembly ranges in that request; lifter not yet executed
+- ⬜ Function-scoped x87/VEX/GS/EH measurement — needs local exe scan
+- ⬜ Caller-path tracing (`path_class` still unknown for all imports)
+- ⬜ Gate B — **HOLD**; Phase C must not start before Gate B evidence
+
+Phases C–I: ⬜ not started (gated behind Gate B).
+
 ## 3. Work sequence and gates
 
 Work in order. A failed gate blocks downstream implementation; do not hide a blocker by adding broad placeholder stubs.
