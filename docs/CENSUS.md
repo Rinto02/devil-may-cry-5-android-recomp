@@ -42,6 +42,16 @@ scan; `--max-insns N` caps it for a quick smoke run.
 | instruction census | VEX/AVX, EVEX/AVX-512, FMA, BMI, x87 counts; lock-prefixed atomics (ARM64 ordering); GS/TLS-TEB accesses; cpuid/rdtsc/syscall sites; direct vs indirect calls/jumps; direct-call targets landing on .pdata starts (function-discovery quality) |
 | gate notes | plain-language readings of the above for the M1 go/no-go |
 
+## Raw Input callsite follow-up
+
+The committed `dmc5-iat-refs.json` records Raw Input IAT reference RVAs, but it does not contain executable instructions or argument values. To refresh the callsite map on the machine holding the player's own pinned executable, run:
+
+```sh
+python3 tools/census.py /path/to/DevilMayCry5.exe --no-insns --iat-refs > dmc5-iat-refs.json
+```
+
+The `iat_references.references[]` rows include each matched IAT reference instruction RVA and, in `callers[]`, its containing `.pdata` function start/end RVAs and byte length. The function range is a navigation aid for a local disassembler; it is not a semantic call trace. In particular, it does not infer register/stack arguments, registration flags, `RIDI_*` commands, message handling, or whether a callsite executes. Keep disassembly and executable bytes local; share only the metadata report. A changed executable hash requires a fresh report.
+
 ## Real executable metadata (pinned build)
 
 The first metadata-only report is committed as
