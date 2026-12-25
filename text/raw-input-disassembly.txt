@@ -1,0 +1,193 @@
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001425d0b00 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ>:
+142801571: 48 89 9c 24 90 00 00 00     	mov	qword ptr [rsp + 0x90], rbx
+142801579: 41 83 f8 12                 	cmp	r8d, 0x12
+14280157d: 0f 84 dc 01 00 00           	je	0x14280175f <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230c5f>
+142801583: 41 83 f8 13                 	cmp	r8d, 0x13
+142801587: 0f 85 e0 00 00 00           	jne	0x14280166d <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230b6d>
+14280158d: 41 83 39 00                 	cmp	dword ptr [r9], 0x0
+142801591: 49 8b 59 08                 	mov	rbx, qword ptr [r9 + 0x8]
+142801595: 0f 85 eb 00 00 00           	jne	0x142801686 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230b86>
+14280159b: 4c 8b 01                    	mov	r8, qword ptr [rcx]
+14280159e: 41 8b 40 20                 	mov	eax, dword ptr [r8 + 0x20]
+1428015a2: 48 8d 0c c0                 	lea	rcx, [rax + 8*rax]
+1428015a6: 49 8b 40 18                 	mov	rax, qword ptr [r8 + 0x18]
+1428015aa: 48 8d 14 c8                 	lea	rdx, [rax + 8*rcx]
+1428015ae: 41 8b 48 20                 	mov	ecx, dword ptr [r8 + 0x20]
+1428015b2: 4c 8d 04 c9                 	lea	r8, [rcx + 8*rcx]
+1428015b6: 4a 8d 0c c0                 	lea	rcx, [rax + 8*r8]
+1428015ba: 48 3b c1                    	cmp	rax, rcx
+1428015bd: 74 0f                       	je	0x1428015ce <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230ace>
+1428015bf: 90                          	nop
+1428015c0: 48 39 18                    	cmp	qword ptr [rax], rbx
+1428015c3: 74 09                       	je	0x1428015ce <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230ace>
+1428015c5: 48 83 c0 48                 	add	rax, 0x48
+1428015c9: 48 3b c1                    	cmp	rax, rcx
+1428015cc: 75 f2                       	jne	0x1428015c0 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230ac0>
+1428015ce: 48 3b c2                    	cmp	rax, rdx
+1428015d1: 0f 85 96 00 00 00           	jne	0x14280166d <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230b6d>
+1428015d7: 4c 8d 8c 24 a0 00 00 00     	lea	r9, [rsp + 0xa0]
+1428015df: 45 33 c0                    	xor	r8d, r8d
+1428015e2: ba 0b 00 00 20              	mov	edx, 0x2000000b
+1428015e7: 48 8b cb                    	mov	rcx, rbx
+1428015ea: ff 15 d0 43 d1 01           	call	qword ptr [rip + 0x1d143d0] # 0x1445159c0
+1428015f0: 8b 8c 24 a0 00 00 00        	mov	ecx, dword ptr [rsp + 0xa0]
+1428015f7: e8 04 67 d2 ff              	call	0x142527d00 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x2273c40>
+1428015fc: 4c 8d 8c 24 a0 00 00 00     	lea	r9, [rsp + 0xa0]
+142801604: 4c 8b c0                    	mov	r8, rax
+142801607: ba 0b 00 00 20              	mov	edx, 0x2000000b
+14280160c: 48 8b cb                    	mov	rcx, rbx
+14280160f: 48 8b f0                    	mov	rsi, rax
+142801612: ff 15 a8 43 d1 01           	call	qword ptr [rip + 0x1d143a8] # 0x1445159c0
+142801618: 85 c0                       	test	eax, eax
+14280161a: 74 49                       	je	0x142801665 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230b65>
+14280161c: 83 7e 04 00                 	cmp	dword ptr [rsi + 0x4], 0x0
+142801620: 75 43                       	jne	0x142801665 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230b65>
+142801622: 48 8b 0f                    	mov	rcx, qword ptr [rdi]
+142801625: 48 8d 54 24 30              	lea	rdx, [rsp + 0x30]
+14280162a: 33 c0                       	xor	eax, eax
+14280162c: 48 89 5c 24 30              	mov	qword ptr [rsp + 0x30], rbx
+142801631: 48 89 44 24 38              	mov	qword ptr [rsp + 0x38], rax
+142801636: 48 83 c1 18                 	add	rcx, 0x18
+14280163a: 89 44 24 38                 	mov	dword ptr [rsp + 0x38], eax
+14280163e: 48 89 44 24 40              	mov	qword ptr [rsp + 0x40], rax
+142801643: 48 89 44 24 48              	mov	qword ptr [rsp + 0x48], rax
+142801648: 48 89 44 24 50              	mov	qword ptr [rsp + 0x50], rax
+14280164d: 48 89 44 24 58              	mov	qword ptr [rsp + 0x58], rax
+142801652: 48 89 44 24 60              	mov	qword ptr [rsp + 0x60], rax
+142801657: 48 89 44 24 68              	mov	qword ptr [rsp + 0x68], rax
+14280165c: 89 44 24 70                 	mov	dword ptr [rsp + 0x70], eax
+142801660: e8 4b 17 00 00              	call	0x142802db0 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x2322b0>
+142801665: 48 8b ce                    	mov	rcx, rsi
+142801668: e8 a3 66 d2 ff              	call	0x142527d10 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x2273c50>
+14280166d: 48 8b 9c 24 90 00 00 00     	mov	rbx, qword ptr [rsp + 0x90]
+142801675: 48 8b b4 24 98 00 00 00     	mov	rsi, qword ptr [rsp + 0x98]
+14280167d: 48 81 c4 80 00 00 00        	add	rsp, 0x80
+142801684: 5f                          	pop	rdi
+142801685: c3                          	ret
+142801686: 48 8b 09                    	mov	rcx, qword ptr [rcx]
+142801689: 48 8b 41 18                 	mov	rax, qword ptr [rcx + 0x18]
+14280168d: 8b 49 20                    	mov	ecx, dword ptr [rcx + 0x20]
+142801690: 48 8d 14 c9                 	lea	rdx, [rcx + 8*rcx]
+142801694: 48 8d 14 d0                 	lea	rdx, [rax + 8*rdx]
+142801698: 48 3b c2                    	cmp	rax, rdx
+14280169b: 74 5d                       	je	0x1428016fa <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230bfa>
+14280169d: 0f 1f 00                    	nop	dword ptr [rax]
+1428016a0: 48 39 18                    	cmp	qword ptr [rax], rbx
+1428016a3: 74 09                       	je	0x1428016ae <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230bae>
+1428016a5: 48 83 c0 48                 	add	rax, 0x48
+1428016a9: 48 3b c2                    	cmp	rax, rdx
+1428016ac: 75 f2                       	jne	0x1428016a0 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230ba0>
+1428016ae: 48 3b c2                    	cmp	rax, rdx
+1428016b1: 74 47                       	je	0x1428016fa <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230bfa>
+1428016b3: 48 8d 48 48                 	lea	rcx, [rax + 0x48]
+1428016b7: 48 3b ca                    	cmp	rcx, rdx
+1428016ba: 74 3e                       	je	0x1428016fa <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230bfa>
+1428016bc: 0f 1f 40 00                 	nop	dword ptr [rax]
+1428016c0: 48 39 19                    	cmp	qword ptr [rcx], rbx
+1428016c3: 74 2c                       	je	0x1428016f1 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230bf1>
+1428016c5: 0f 10 01                    	movups	xmm0, xmmword ptr [rcx]
+1428016c8: 0f 11 00                    	movups	xmmword ptr [rax], xmm0
+1428016cb: 0f 10 49 10                 	movups	xmm1, xmmword ptr [rcx + 0x10]
+1428016cf: 0f 11 48 10                 	movups	xmmword ptr [rax + 0x10], xmm1
+1428016d3: 0f 10 41 20                 	movups	xmm0, xmmword ptr [rcx + 0x20]
+1428016d7: 0f 11 40 20                 	movups	xmmword ptr [rax + 0x20], xmm0
+1428016db: 0f 10 49 30                 	movups	xmm1, xmmword ptr [rcx + 0x30]
+1428016df: 0f 11 48 30                 	movups	xmmword ptr [rax + 0x30], xmm1
+1428016e3: f2 0f 10 41 40              	movsd	xmm0, qword ptr [rcx + 0x40]
+1428016e8: f2 0f 11 40 40              	movsd	qword ptr [rax + 0x40], xmm0
+1428016ed: 48 83 c0 48                 	add	rax, 0x48
+1428016f1: 48 83 c1 48                 	add	rcx, 0x48
+1428016f5: 48 3b ca                    	cmp	rcx, rdx
+1428016f8: 75 c6                       	jne	0x1428016c0 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230bc0>
+1428016fa: 4c 8b 07                    	mov	r8, qword ptr [rdi]
+1428016fd: 48 83 c0 48                 	add	rax, 0x48
+142801701: 41 8b 48 20                 	mov	ecx, dword ptr [r8 + 0x20]
+142801705: 48 8d 14 c9                 	lea	rdx, [rcx + 8*rcx]
+142801709: 49 8b 48 18                 	mov	rcx, qword ptr [r8 + 0x18]
+14280170d: 4c 8d 0c d1                 	lea	r9, [rcx + 8*rdx]
+142801711: 49 3b c1                    	cmp	rax, r9
+142801714: 74 40                       	je	0x142801756 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230c56>
+142801716: 48 8d 48 b8                 	lea	rcx, [rax - 0x48]
+14280171a: 66 0f 1f 44 00 00           	nop	word ptr [rax + rax]
+142801720: 0f 10 00                    	movups	xmm0, xmmword ptr [rax]
+142801723: 48 8d 49 48                 	lea	rcx, [rcx + 0x48]
+142801727: 0f 11 41 b8                 	movups	xmmword ptr [rcx - 0x48], xmm0
+14280172b: 0f 10 48 10                 	movups	xmm1, xmmword ptr [rax + 0x10]
+14280172f: 0f 11 49 c8                 	movups	xmmword ptr [rcx - 0x38], xmm1
+142801733: 0f 10 40 20                 	movups	xmm0, xmmword ptr [rax + 0x20]
+142801737: 0f 11 41 d8                 	movups	xmmword ptr [rcx - 0x28], xmm0
+14280173b: 0f 10 48 30                 	movups	xmm1, xmmword ptr [rax + 0x30]
+14280173f: 0f 11 49 e8                 	movups	xmmword ptr [rcx - 0x18], xmm1
+142801743: f2 0f 10 40 40              	movsd	xmm0, qword ptr [rax + 0x40]
+142801748: 48 83 c0 48                 	add	rax, 0x48
+14280174c: f2 0f 11 41 f8              	movsd	qword ptr [rcx - 0x8], xmm0
+142801751: 49 3b c1                    	cmp	rax, r9
+142801754: 75 ca                       	jne	0x142801720 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230c20>
+142801756: 41 ff 48 20                 	dec	dword ptr [r8 + 0x20]
+14280175a: e9 0e ff ff ff              	jmp	0x14280166d <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230b6d>
+14280175f: 48 8b 4e 08                 	mov	rcx, qword ptr [rsi + 0x8]
+142801763: 4c 8d 8c 24 a0 00 00 00     	lea	r9, [rsp + 0xa0]
+14280176b: 45 33 c0                    	xor	r8d, r8d
+14280176e: c7 44 24 20 18 00 00 00     	mov	dword ptr [rsp + 0x20], 0x18
+142801776: ba 03 00 00 10              	mov	edx, 0x10000003
+14280177b: ff 15 d7 42 d1 01           	call	qword ptr [rip + 0x1d142d7] # 0x144515a58
+142801781: 8b 8c 24 a0 00 00 00        	mov	ecx, dword ptr [rsp + 0xa0]
+142801788: e8 73 65 d2 ff              	call	0x142527d00 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x2273c40>
+14280178d: 48 8b 4e 08                 	mov	rcx, qword ptr [rsi + 0x8]
+142801791: 4c 8d 8c 24 a0 00 00 00     	lea	r9, [rsp + 0xa0]
+142801799: 4c 8b c0                    	mov	r8, rax
+14280179c: c7 44 24 20 18 00 00 00     	mov	dword ptr [rsp + 0x20], 0x18
+1428017a4: ba 03 00 00 10              	mov	edx, 0x10000003
+1428017a9: 48 8b d8                    	mov	rbx, rax
+1428017ac: ff 15 a6 42 d1 01           	call	qword ptr [rip + 0x1d142a6] # 0x144515a58
+1428017b2: 83 3b 00                    	cmp	dword ptr [rbx], 0x0
+1428017b5: 75 6a                       	jne	0x142801821 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230d21>
+1428017b7: 48 8b 0f                    	mov	rcx, qword ptr [rdi]
+1428017ba: c6 81 94 00 00 00 01        	mov	byte ptr [rcx + 0x94], 0x1
+1428017c1: 4c 8b 07                    	mov	r8, qword ptr [rdi]
+1428017c4: 41 8b 40 20                 	mov	eax, dword ptr [r8 + 0x20]
+1428017c8: 49 8b 48 18                 	mov	rcx, qword ptr [r8 + 0x18]
+1428017cc: 48 8d 14 c0                 	lea	rdx, [rax + 8*rax]
+1428017d0: 48 8d 04 d1                 	lea	rax, [rcx + 8*rdx]
+1428017d4: 48 3b c8                    	cmp	rcx, rax
+1428017d7: 74 15                       	je	0x1428017ee <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230cee>
+1428017d9: 48 8b 53 08                 	mov	rdx, qword ptr [rbx + 0x8]
+1428017dd: 0f 1f 00                    	nop	dword ptr [rax]
+1428017e0: 48 3b 11                    	cmp	rdx, qword ptr [rcx]
+1428017e3: 74 44                       	je	0x142801829 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230d29>
+1428017e5: 48 83 c1 48                 	add	rcx, 0x48
+1428017e9: 48 3b c8                    	cmp	rcx, rax
+1428017ec: 75 f2                       	jne	0x1428017e0 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230ce0>
+1428017ee: 0f 10 03                    	movups	xmm0, xmmword ptr [rbx]
+1428017f1: 41 0f 11 40 38              	movups	xmmword ptr [r8 + 0x38], xmm0
+1428017f6: f2 0f 10 4b 10              	movsd	xmm1, qword ptr [rbx + 0x10]
+1428017fb: f2 41 0f 11 48 48           	movsd	qword ptr [r8 + 0x48], xmm1
+142801801: 0f b7 43 1c                 	movzx	eax, word ptr [rbx + 0x1c]
+142801805: 66 41 09 40 54              	or	word ptr [r8 + 0x54], ax
+14280180a: 0f b7 43 1e                 	movzx	eax, word ptr [rbx + 0x1e]
+14280180e: 66 41 01 40 56              	add	word ptr [r8 + 0x56], ax
+142801813: 8b 43 24                    	mov	eax, dword ptr [rbx + 0x24]
+142801816: 41 01 40 5c                 	add	dword ptr [r8 + 0x5c], eax
+14280181a: 8b 43 28                    	mov	eax, dword ptr [rbx + 0x28]
+14280181d: 41 01 40 60                 	add	dword ptr [r8 + 0x60], eax
+142801821: 48 8b cb                    	mov	rcx, rbx
+142801824: e9 3f fe ff ff              	jmp	0x142801668 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230b68>
+142801829: 0f 10 03                    	movups	xmm0, xmmword ptr [rbx]
+14280182c: 0f 11 41 10                 	movups	xmmword ptr [rcx + 0x10], xmm0
+142801830: f2 0f 10 4b 10              	movsd	xmm1, qword ptr [rbx + 0x10]
+142801835: f2 0f 11 49 20              	movsd	qword ptr [rcx + 0x20], xmm1
+14280183a: 0f b7 43 1c                 	movzx	eax, word ptr [rbx + 0x1c]
+14280183e: 66 09 41 2c                 	or	word ptr [rcx + 0x2c], ax
+142801842: 0f b7 43 1e                 	movzx	eax, word ptr [rbx + 0x1e]
+142801846: 66 01 41 2e                 	add	word ptr [rcx + 0x2e], ax
+14280184a: 8b 43 24                    	mov	eax, dword ptr [rbx + 0x24]
+14280184d: 01 41 34                    	add	dword ptr [rcx + 0x34], eax
+142801850: 8b 43 28                    	mov	eax, dword ptr [rbx + 0x28]
+142801853: 01 41 38                    	add	dword ptr [rcx + 0x38], eax
+142801856: 48 8b cb                    	mov	rcx, rbx
+142801859: e9 0a fe ff ff              	jmp	0x142801668 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x230b68>

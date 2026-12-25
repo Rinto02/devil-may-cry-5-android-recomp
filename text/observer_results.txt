@@ -1,0 +1,1274 @@
+Potential writes to [register + 0x60]: 5953
+Showing first 40 matches
+
+=================================================================
+File offset: 0x48a1
+Virtual address: 0x1400054a1
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140001000 <.text>:
+140005489: 73 e8                       	jae	0x140005473 <.text+0x4473>
+14000548b: 33 d2                       	xor	edx, edx
+14000548d: 48 89 73 f0                 	mov	qword ptr [rbx - 0x10], rsi
+140005491: 48 89 73 f8                 	mov	qword ptr [rbx - 0x8], rsi
+140005495: 66 89 33                    	mov	word ptr [rbx], si
+140005498: 44 8d 42 58                 	lea	r8d, [rdx + 0x58]
+14000549c: e8 da 24 49 04              	call	0x14449797b <?UnregisterEmitter@SpatialAudio@AK@@YA?AW4AKRESULT@@_K@Z+0x59d4b>
+1400054a1: 48 89 73 60                 	mov	qword ptr [rbx + 0x60], rsi
+1400054a5: 48 89 73 68                 	mov	qword ptr [rbx + 0x68], rsi
+1400054a9: 89 73 70                    	mov	dword ptr [rbx + 0x70], esi
+1400054ac: 40 88 73 78                 	mov	byte ptr [rbx + 0x78], sil
+1400054b0: 40 88 73 79                 	mov	byte ptr [rbx + 0x79], sil
+1400054b4: 40 88 73 7a                 	mov	byte ptr [rbx + 0x7a], sil
+1400054b8: 40 88 73 7b                 	mov	byte ptr [rbx + 0x7b], sil
+1400054bc: 40 88 73 7c                 	mov	byte ptr [rbx + 0x7c], sil
+1400054c0: 40 88 73 7d                 	mov	byte ptr [rbx + 0x7d], sil
+1400054c4: 40 88 73 7e                 	mov	byte ptr [rbx + 0x7e], sil
+1400054c8: 40 88 73 7f                 	mov	byte ptr [rbx + 0x7f], sil
+1400054cc: 40 88 b3 80 00 00 00        	mov	byte ptr [rbx + 0x80], sil
+
+=================================================================
+File offset: 0x3fa97
+Virtual address: 0x140040697
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140001000 <.text>:
+14004067f: 8b 7c 24 30                 	mov	edi, dword ptr [rsp + 0x30]
+140040683: 48 8d 87 20 01 00 00        	lea	rax, [rdi + 0x120]
+14004068a: 83 78 1c 0c                 	cmp	dword ptr [rax + 0x1c], 0xc
+14004068e: 72 03                       	jb	0x140040693 <.text+0x3f693>
+140040690: 48 8b 00                    	mov	rax, qword ptr [rax]
+140040693: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+140040697: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+14004069b: e8 d0 9d ff ff              	call	0x14003a470 <.text+0x39470>
+1400406a0: 48 8d 87 00 01 00 00        	lea	rax, [rdi + 0x100]
+1400406a7: 44 0f 28 f0                 	movaps	xmm14, xmm0
+1400406ab: 83 78 1c 0c                 	cmp	dword ptr [rax + 0x1c], 0xc
+1400406af: 72 03                       	jb	0x1400406b4 <.text+0x3f6b4>
+1400406b1: 48 8b 00                    	mov	rax, qword ptr [rax]
+1400406b4: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+1400406b8: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+1400406bc: e8 af 9d ff ff              	call	0x14003a470 <.text+0x39470>
+1400406c1: 48 8d 87 e0 00 00 00        	lea	rax, [rdi + 0xe0]
+
+=================================================================
+File offset: 0x3fab8
+Virtual address: 0x1400406b8
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140001000 <.text>:
+1400406a0: 48 8d 87 00 01 00 00        	lea	rax, [rdi + 0x100]
+1400406a7: 44 0f 28 f0                 	movaps	xmm14, xmm0
+1400406ab: 83 78 1c 0c                 	cmp	dword ptr [rax + 0x1c], 0xc
+1400406af: 72 03                       	jb	0x1400406b4 <.text+0x3f6b4>
+1400406b1: 48 8b 00                    	mov	rax, qword ptr [rax]
+1400406b4: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+1400406b8: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+1400406bc: e8 af 9d ff ff              	call	0x14003a470 <.text+0x39470>
+1400406c1: 48 8d 87 e0 00 00 00        	lea	rax, [rdi + 0xe0]
+1400406c8: 44 0f 28 e8                 	movaps	xmm13, xmm0
+1400406cc: 83 78 1c 0c                 	cmp	dword ptr [rax + 0x1c], 0xc
+1400406d0: 72 03                       	jb	0x1400406d5 <.text+0x3f6d5>
+1400406d2: 48 8b 00                    	mov	rax, qword ptr [rax]
+1400406d5: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+1400406d9: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+1400406dd: e8 8e 9d ff ff              	call	0x14003a470 <.text+0x39470>
+1400406e2: 48 8d 87 c0 00 00 00        	lea	rax, [rdi + 0xc0]
+
+=================================================================
+File offset: 0x3fad9
+Virtual address: 0x1400406d9
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140001000 <.text>:
+1400406c1: 48 8d 87 e0 00 00 00        	lea	rax, [rdi + 0xe0]
+1400406c8: 44 0f 28 e8                 	movaps	xmm13, xmm0
+1400406cc: 83 78 1c 0c                 	cmp	dword ptr [rax + 0x1c], 0xc
+1400406d0: 72 03                       	jb	0x1400406d5 <.text+0x3f6d5>
+1400406d2: 48 8b 00                    	mov	rax, qword ptr [rax]
+1400406d5: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+1400406d9: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+1400406dd: e8 8e 9d ff ff              	call	0x14003a470 <.text+0x39470>
+1400406e2: 48 8d 87 c0 00 00 00        	lea	rax, [rdi + 0xc0]
+1400406e9: 44 0f 28 e0                 	movaps	xmm12, xmm0
+1400406ed: 83 78 1c 0c                 	cmp	dword ptr [rax + 0x1c], 0xc
+1400406f1: 72 03                       	jb	0x1400406f6 <.text+0x3f6f6>
+1400406f3: 48 8b 00                    	mov	rax, qword ptr [rax]
+1400406f6: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+1400406fa: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+1400406fe: e8 6d 9d ff ff              	call	0x14003a470 <.text+0x39470>
+140040703: 48 8d 87 a0 00 00 00        	lea	rax, [rdi + 0xa0]
+
+=================================================================
+File offset: 0x3fafa
+Virtual address: 0x1400406fa
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140001000 <.text>:
+1400406e2: 48 8d 87 c0 00 00 00        	lea	rax, [rdi + 0xc0]
+1400406e9: 44 0f 28 e0                 	movaps	xmm12, xmm0
+1400406ed: 83 78 1c 0c                 	cmp	dword ptr [rax + 0x1c], 0xc
+1400406f1: 72 03                       	jb	0x1400406f6 <.text+0x3f6f6>
+1400406f3: 48 8b 00                    	mov	rax, qword ptr [rax]
+1400406f6: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+1400406fa: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+1400406fe: e8 6d 9d ff ff              	call	0x14003a470 <.text+0x39470>
+140040703: 48 8d 87 a0 00 00 00        	lea	rax, [rdi + 0xa0]
+14004070a: 44 0f 28 d8                 	movaps	xmm11, xmm0
+14004070e: 83 78 1c 0c                 	cmp	dword ptr [rax + 0x1c], 0xc
+140040712: 72 03                       	jb	0x140040717 <.text+0x3f717>
+140040714: 48 8b 00                    	mov	rax, qword ptr [rax]
+140040717: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+14004071b: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+14004071f: e8 4c 9d ff ff              	call	0x14003a470 <.text+0x39470>
+140040724: 48 8d 87 80 00 00 00        	lea	rax, [rdi + 0x80]
+
+=================================================================
+File offset: 0x3fb1b
+Virtual address: 0x14004071b
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140001000 <.text>:
+140040703: 48 8d 87 a0 00 00 00        	lea	rax, [rdi + 0xa0]
+14004070a: 44 0f 28 d8                 	movaps	xmm11, xmm0
+14004070e: 83 78 1c 0c                 	cmp	dword ptr [rax + 0x1c], 0xc
+140040712: 72 03                       	jb	0x140040717 <.text+0x3f717>
+140040714: 48 8b 00                    	mov	rax, qword ptr [rax]
+140040717: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+14004071b: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+14004071f: e8 4c 9d ff ff              	call	0x14003a470 <.text+0x39470>
+140040724: 48 8d 87 80 00 00 00        	lea	rax, [rdi + 0x80]
+14004072b: 44 0f 28 d0                 	movaps	xmm10, xmm0
+14004072f: 83 78 1c 0c                 	cmp	dword ptr [rax + 0x1c], 0xc
+140040733: 72 03                       	jb	0x140040738 <.text+0x3f738>
+140040735: 48 8b 00                    	mov	rax, qword ptr [rax]
+140040738: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+14004073c: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+140040740: e8 2b 9d ff ff              	call	0x14003a470 <.text+0x39470>
+140040745: 83 7f 7c 0c                 	cmp	dword ptr [rdi + 0x7c], 0xc
+140040749: 48 8d 47 60                 	lea	rax, [rdi + 0x60]
+
+=================================================================
+File offset: 0x3fb3c
+Virtual address: 0x14004073c
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140001000 <.text>:
+140040724: 48 8d 87 80 00 00 00        	lea	rax, [rdi + 0x80]
+14004072b: 44 0f 28 d0                 	movaps	xmm10, xmm0
+14004072f: 83 78 1c 0c                 	cmp	dword ptr [rax + 0x1c], 0xc
+140040733: 72 03                       	jb	0x140040738 <.text+0x3f738>
+140040735: 48 8b 00                    	mov	rax, qword ptr [rax]
+140040738: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+14004073c: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+140040740: e8 2b 9d ff ff              	call	0x14003a470 <.text+0x39470>
+140040745: 83 7f 7c 0c                 	cmp	dword ptr [rdi + 0x7c], 0xc
+140040749: 48 8d 47 60                 	lea	rax, [rdi + 0x60]
+14004074d: 44 0f 28 c8                 	movaps	xmm9, xmm0
+140040751: 72 03                       	jb	0x140040756 <.text+0x3f756>
+140040753: 48 8b 00                    	mov	rax, qword ptr [rax]
+140040756: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+14004075a: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+14004075e: e8 0d 9d ff ff              	call	0x14003a470 <.text+0x39470>
+140040763: 83 7f 5c 0c                 	cmp	dword ptr [rdi + 0x5c], 0xc
+140040767: 48 8d 47 40                 	lea	rax, [rdi + 0x40]
+14004076b: 44 0f 28 c0                 	movaps	xmm8, xmm0
+
+=================================================================
+File offset: 0x3fb5a
+Virtual address: 0x14004075a
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140001000 <.text>:
+140040742: 9d                          	popfq
+140040743: ff ff                       	<unknown>
+140040745: 83 7f 7c 0c                 	cmp	dword ptr [rdi + 0x7c], 0xc
+140040749: 48 8d 47 60                 	lea	rax, [rdi + 0x60]
+14004074d: 44 0f 28 c8                 	movaps	xmm9, xmm0
+140040751: 72 03                       	jb	0x140040756 <.text+0x3f756>
+140040753: 48 8b 00                    	mov	rax, qword ptr [rax]
+140040756: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+14004075a: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+14004075e: e8 0d 9d ff ff              	call	0x14003a470 <.text+0x39470>
+140040763: 83 7f 5c 0c                 	cmp	dword ptr [rdi + 0x5c], 0xc
+140040767: 48 8d 47 40                 	lea	rax, [rdi + 0x40]
+14004076b: 44 0f 28 c0                 	movaps	xmm8, xmm0
+14004076f: 72 03                       	jb	0x140040774 <.text+0x3f774>
+140040771: 48 8b 00                    	mov	rax, qword ptr [rax]
+140040774: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+140040778: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+14004077c: e8 ef 9c ff ff              	call	0x14003a470 <.text+0x39470>
+140040781: 83 7f 3c 0c                 	cmp	dword ptr [rdi + 0x3c], 0xc
+140040785: 48 8d 47 20                 	lea	rax, [rdi + 0x20]
+140040789: 0f 28 f8                    	movaps	xmm7, xmm0
+
+=================================================================
+File offset: 0x3fb78
+Virtual address: 0x140040778
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140001000 <.text>:
+140040760: 9d                          	popfq
+140040761: ff ff                       	<unknown>
+140040763: 83 7f 5c 0c                 	cmp	dword ptr [rdi + 0x5c], 0xc
+140040767: 48 8d 47 40                 	lea	rax, [rdi + 0x40]
+14004076b: 44 0f 28 c0                 	movaps	xmm8, xmm0
+14004076f: 72 03                       	jb	0x140040774 <.text+0x3f774>
+140040771: 48 8b 00                    	mov	rax, qword ptr [rax]
+140040774: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+140040778: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+14004077c: e8 ef 9c ff ff              	call	0x14003a470 <.text+0x39470>
+140040781: 83 7f 3c 0c                 	cmp	dword ptr [rdi + 0x3c], 0xc
+140040785: 48 8d 47 20                 	lea	rax, [rdi + 0x20]
+140040789: 0f 28 f8                    	movaps	xmm7, xmm0
+14004078c: 72 03                       	jb	0x140040791 <.text+0x3f791>
+14004078e: 48 8b 00                    	mov	rax, qword ptr [rax]
+140040791: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+140040795: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+140040799: e8 d2 9c ff ff              	call	0x14003a470 <.text+0x39470>
+14004079e: 83 7f 1c 0c                 	cmp	dword ptr [rdi + 0x1c], 0xc
+1400407a2: 0f 28 f0                    	movaps	xmm6, xmm0
+1400407a5: 72 05                       	jb	0x1400407ac <.text+0x3f7ac>
+1400407a7: 48 8b 07                    	mov	rax, qword ptr [rdi]
+
+=================================================================
+File offset: 0x3fb95
+Virtual address: 0x140040795
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140001000 <.text>:
+14004077d: ef                          	out	dx, eax
+14004077e: 9c                          	pushfq
+14004077f: ff ff                       	<unknown>
+140040781: 83 7f 3c 0c                 	cmp	dword ptr [rdi + 0x3c], 0xc
+140040785: 48 8d 47 20                 	lea	rax, [rdi + 0x20]
+140040789: 0f 28 f8                    	movaps	xmm7, xmm0
+14004078c: 72 03                       	jb	0x140040791 <.text+0x3f791>
+14004078e: 48 8b 00                    	mov	rax, qword ptr [rax]
+140040791: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+140040795: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+140040799: e8 d2 9c ff ff              	call	0x14003a470 <.text+0x39470>
+14004079e: 83 7f 1c 0c                 	cmp	dword ptr [rdi + 0x1c], 0xc
+1400407a2: 0f 28 f0                    	movaps	xmm6, xmm0
+1400407a5: 72 05                       	jb	0x1400407ac <.text+0x3f7ac>
+1400407a7: 48 8b 07                    	mov	rax, qword ptr [rdi]
+1400407aa: eb 03                       	jmp	0x1400407af <.text+0x3f7af>
+1400407ac: 48 8b c7                    	mov	rax, rdi
+1400407af: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+1400407b3: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+1400407b7: e8 b4 9c ff ff              	call	0x14003a470 <.text+0x39470>
+1400407bc: 8b 74 24 38                 	mov	esi, dword ptr [rsp + 0x38]
+1400407c0: 48 8b df                    	mov	rbx, rdi
+1400407c3: f3 41 0f 11 06              	movss	dword ptr [r14], xmm0
+
+=================================================================
+File offset: 0x3fbb3
+Virtual address: 0x1400407b3
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140001000 <.text>:
+14004079b: 9c                          	pushfq
+14004079c: ff ff                       	<unknown>
+14004079e: 83 7f 1c 0c                 	cmp	dword ptr [rdi + 0x1c], 0xc
+1400407a2: 0f 28 f0                    	movaps	xmm6, xmm0
+1400407a5: 72 05                       	jb	0x1400407ac <.text+0x3f7ac>
+1400407a7: 48 8b 07                    	mov	rax, qword ptr [rdi]
+1400407aa: eb 03                       	jmp	0x1400407af <.text+0x3f7af>
+1400407ac: 48 8b c7                    	mov	rax, rdi
+1400407af: 48 8d 4d 60                 	lea	rcx, [rbp + 0x60]
+1400407b3: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+1400407b7: e8 b4 9c ff ff              	call	0x14003a470 <.text+0x39470>
+1400407bc: 8b 74 24 38                 	mov	esi, dword ptr [rsp + 0x38]
+1400407c0: 48 8b df                    	mov	rbx, rdi
+1400407c3: f3 41 0f 11 06              	movss	dword ptr [r14], xmm0
+1400407c8: f3 41 0f 11 76 04           	movss	dword ptr [r14 + 0x4], xmm6
+1400407ce: f3 41 0f 11 7e 08           	movss	dword ptr [r14 + 0x8], xmm7
+1400407d4: f3 45 0f 11 46 0c           	movss	dword ptr [r14 + 0xc], xmm8
+1400407da: f3 45 0f 11 4e 10           	movss	dword ptr [r14 + 0x10], xmm9
+1400407e0: f3 45 0f 11 56 14           	movss	dword ptr [r14 + 0x14], xmm10
+
+=================================================================
+File offset: 0x223002
+Virtual address: 0x140223c02
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140043540 <?Term@SpatialAudio@AK@@YAXXZ>:
+140223bea: 89 73 50                    	mov	dword ptr [rbx + 0x50], esi
+140223bed: 48 85 c9                    	test	rcx, rcx
+140223bf0: 74 05                       	je	0x140223bf7 <?Term@SpatialAudio@AK@@YAXXZ+0x1e06b7>
+140223bf2: e8 49 bf 28 02              	call	0x1424afb40 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fba80>
+140223bf7: 0f b6 47 58                 	movzx	eax, byte ptr [rdi + 0x58]
+140223bfb: 88 43 58                    	mov	byte ptr [rbx + 0x58], al
+140223bfe: 48 8b 47 60                 	mov	rax, qword ptr [rdi + 0x60]
+140223c02: 48 89 43 60                 	mov	qword ptr [rbx + 0x60], rax
+140223c06: 8b 47 68                    	mov	eax, dword ptr [rdi + 0x68]
+140223c09: 89 43 68                    	mov	dword ptr [rbx + 0x68], eax
+140223c0c: 0f b6 47 6c                 	movzx	eax, byte ptr [rdi + 0x6c]
+140223c10: 88 43 6c                    	mov	byte ptr [rbx + 0x6c], al
+140223c13: 8b 47 70                    	mov	eax, dword ptr [rdi + 0x70]
+140223c16: 89 43 70                    	mov	dword ptr [rbx + 0x70], eax
+140223c19: 0f b7 47 74                 	movzx	eax, word ptr [rdi + 0x74]
+140223c1d: 66 89 43 74                 	mov	word ptr [rbx + 0x74], ax
+140223c21: 0f b6 47 76                 	movzx	eax, byte ptr [rdi + 0x76]
+140223c25: 88 43 76                    	mov	byte ptr [rbx + 0x76], al
+140223c28: 8b 47 78                    	mov	eax, dword ptr [rdi + 0x78]
+140223c2b: 89 43 78                    	mov	dword ptr [rbx + 0x78], eax
+140223c2e: 0f b6 47 7c                 	movzx	eax, byte ptr [rdi + 0x7c]
+
+=================================================================
+File offset: 0x2297d1
+Virtual address: 0x14022a3d1
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140043540 <?Term@SpatialAudio@AK@@YAXXZ>:
+14022a3b9: ff 48 8d                    	dec	dword ptr [rax - 0x73]
+14022a3bc: 55                          	push	rbp
+14022a3bd: 60                          	<unknown>
+14022a3be: 44 89 6c 24 28              	mov	dword ptr [rsp + 0x28], r13d
+14022a3c3: 45 33 c9                    	xor	r9d, r9d
+14022a3c6: 45 33 c0                    	xor	r8d, r8d
+14022a3c9: 44 89 6c 24 20              	mov	dword ptr [rsp + 0x20], r13d
+14022a3ce: 48 8b cb                    	mov	rcx, rbx
+14022a3d1: 4c 89 6d 60                 	mov	qword ptr [rbp + 0x60], r13
+14022a3d5: e8 06 d3 2b 02              	call	0x1424e76e0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x2233620>
+14022a3da: 48 8b 06                    	mov	rax, qword ptr [rsi]
+14022a3dd: 48 8b 0d 6c b0 b5 07        	mov	rcx, qword ptr [rip + 0x7b5b06c] # 0x147d85450 <?g_LEngineDefaultPoolId@@3JA+0x85198>
+14022a3e4: 4c 39 68 18                 	cmp	qword ptr [rax + 0x18], r13
+14022a3e8: 48 0f 44 4d 60              	cmove	rcx, qword ptr [rbp + 0x60]
+14022a3ed: 48 89 0d 5c b0 b5 07        	mov	qword ptr [rip + 0x7b5b05c], rcx # 0x147d85450 <?g_LEngineDefaultPoolId@@3JA+0x85198>
+14022a3f4: 48 8b 06                    	mov	rax, qword ptr [rsi]
+14022a3f7: 4c 8b 40 18                 	mov	r8, qword ptr [rax + 0x18]
+14022a3fb: 4d 85 c0                    	test	r8, r8
+14022a3fe: 74 0f                       	je	0x14022a40f <?Term@SpatialAudio@AK@@YAXXZ+0x1e6ecf>
+14022a400: 48 8b d3                    	mov	rdx, rbx
+
+=================================================================
+File offset: 0x257d61
+Virtual address: 0x140258961
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140240820 <?SetPoolName@MemoryMgr@AK@@YA?AW4AKRESULT@@JPEB_W@Z>:
+140258949: cc                          	int3
+14025894a: cc                          	int3
+14025894b: cc                          	int3
+14025894c: cc                          	int3
+14025894d: cc                          	int3
+14025894e: cc                          	int3
+14025894f: cc                          	int3
+140258950: 41 8b 00                    	mov	eax, dword ptr [r8]
+140258953: 41 0f b7 48 04              	movzx	ecx, word ptr [r8 + 0x4]
+140258958: 45 0f b7 48 06              	movzx	r9d, word ptr [r8 + 0x6]
+14025895d: 4d 8b 40 08                 	mov	r8, qword ptr [r8 + 0x8]
+140258961: 4c 89 42 60                 	mov	qword ptr [rdx + 0x60], r8
+140258965: 89 42 58                    	mov	dword ptr [rdx + 0x58], eax
+140258968: 66 89 4a 5c                 	mov	word ptr [rdx + 0x5c], cx
+14025896c: 66 44 89 4a 5e              	mov	word ptr [rdx + 0x5e], r9w
+140258971: c3                          	ret
+140258972: cc                          	int3
+140258973: cc                          	int3
+140258974: cc                          	int3
+140258975: cc                          	int3
+140258976: cc                          	int3
+140258977: cc                          	int3
+140258978: cc                          	int3
+140258979: cc                          	int3
+14025897a: cc                          	int3
+14025897b: cc                          	int3
+14025897c: cc                          	int3
+14025897d: cc                          	int3
+14025897e: cc                          	int3
+14025897f: cc                          	int3
+140258980: 41 8b 00                    	mov	eax, dword ptr [r8]
+140258983: 41 0f b7 48 04              	movzx	ecx, word ptr [r8 + 0x4]
+140258988: 45 0f b7 48 06              	movzx	r9d, word ptr [r8 + 0x6]
+14025898d: 4d 8b 40 08                 	mov	r8, qword ptr [r8 + 0x8]
+
+=================================================================
+File offset: 0x25d901
+Virtual address: 0x14025e501
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140240820 <?SetPoolName@MemoryMgr@AK@@YA?AW4AKRESULT@@JPEB_W@Z>:
+14025e4e9: 10 55 48                    	adc	byte ptr [rbp + 0x48], dl
+14025e4ec: 8d 6c 24 90                 	lea	ebp, [rsp - 0x70]
+14025e4f0: 48 81 ec 70 01 00 00        	sub	rsp, 0x170
+14025e4f7: 48 8b 05 4a a2 aa 07        	mov	rax, qword ptr [rip + 0x7aaa24a] # 0x147d08748 <?g_LEngineDefaultPoolId@@3JA+0x8490>
+14025e4fe: 48 33 c4                    	xor	rax, rsp
+14025e501: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+14025e505: 0f 10 02                    	movups	xmm0, xmmword ptr [rdx]
+14025e508: 48 8d 4d c0                 	lea	rcx, [rbp - 0x40]
+14025e50c: 48 8b bd a0 00 00 00        	mov	rdi, qword ptr [rbp + 0xa0]
+14025e513: 41 0f 28 10                 	movaps	xmm2, xmmword ptr [r8]
+14025e517: 41 0f 28 58 10              	movaps	xmm3, xmmword ptr [r8 + 0x10]
+14025e51c: 4c 8d 45 a0                 	lea	r8, [rbp - 0x60]
+14025e520: 48 8b 9d a8 00 00 00        	mov	rbx, qword ptr [rbp + 0xa8]
+14025e527: 0f 29 44 24 50              	movaps	xmmword ptr [rsp + 0x50], xmm0
+14025e52c: 0f 10 42 10                 	movups	xmm0, xmmword ptr [rdx + 0x10]
+14025e530: 0f 29 55 90                 	movaps	xmmword ptr [rbp - 0x70], xmm2
+
+=================================================================
+File offset: 0x29aa50
+Virtual address: 0x14029b650
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140240820 <?SetPoolName@MemoryMgr@AK@@YA?AW4AKRESULT@@JPEB_W@Z>:
+14029b638: 8b 4c 24 20                 	mov	ecx, dword ptr [rsp + 0x20]
+14029b63c: e8 5f f9 28 02              	call	0x14252afa0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x2276ee0>
+14029b641: 48 8b c3                    	mov	rax, rbx
+14029b644: 48 8b 5c 24 50              	mov	rbx, qword ptr [rsp + 0x50]
+14029b649: 48 83 c4 40                 	add	rsp, 0x40
+14029b64d: 5f                          	pop	rdi
+14029b64e: c3                          	ret
+14029b64f: cc                          	int3
+14029b650: 4c 89 42 60                 	mov	qword ptr [rdx + 0x60], r8
+14029b654: c3                          	ret
+14029b655: cc                          	int3
+14029b656: cc                          	int3
+14029b657: cc                          	int3
+14029b658: cc                          	int3
+14029b659: cc                          	int3
+14029b65a: cc                          	int3
+14029b65b: cc                          	int3
+14029b65c: cc                          	int3
+14029b65d: cc                          	int3
+14029b65e: cc                          	int3
+14029b65f: cc                          	int3
+14029b660: 45 84 c0                    	test	r8b, r8b
+14029b663: 0f 95 c0                    	setne	al
+14029b666: 88 42 68                    	mov	byte ptr [rdx + 0x68], al
+14029b669: c3                          	ret
+14029b66a: cc                          	int3
+14029b66b: cc                          	int3
+14029b66c: cc                          	int3
+14029b66d: cc                          	int3
+14029b66e: cc                          	int3
+14029b66f: cc                          	int3
+14029b670: 40 53                       	push	rbx
+14029b672: 48 83 ec 40                 	sub	rsp, 0x40
+14029b676: 48 8b da                    	mov	rbx, rdx
+14029b679: 4d 85 c0                    	test	r8, r8
+14029b67c: 75 10                       	jne	0x14029b68e <?SetPoolName@MemoryMgr@AK@@YA?AW4AKRESULT@@JPEB_W@Z+0x5ae6e>
+14029b67e: ba 3c 00 00 00              	mov	edx, 0x3c
+
+=================================================================
+File offset: 0x2a32a3
+Virtual address: 0x1402a3ea3
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+0000000140240820 <?SetPoolName@MemoryMgr@AK@@YA?AW4AKRESULT@@JPEB_W@Z>:
+1402a3e8b: db 48 8b                    	fisttp	dword ptr [rax - 0x75]
+1402a3e8e: fa                          	cli
+1402a3e8f: 4d 85 c0                    	test	r8, r8
+1402a3e92: 74 0b                       	je	0x1402a3e9f <?SetPoolName@MemoryMgr@AK@@YA?AW4AKRESULT@@JPEB_W@Z+0x6367f>
+1402a3e94: 49 8b c8                    	mov	rcx, r8
+1402a3e97: 49 8b d8                    	mov	rbx, r8
+1402a3e9a: e8 c1 b4 20 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+1402a3e9f: 48 8b 4f 60                 	mov	rcx, qword ptr [rdi + 0x60]
+1402a3ea3: 48 89 5f 60                 	mov	qword ptr [rdi + 0x60], rbx
+1402a3ea7: 48 85 c9                    	test	rcx, rcx
+1402a3eaa: 74 05                       	je	0x1402a3eb1 <?SetPoolName@MemoryMgr@AK@@YA?AW4AKRESULT@@JPEB_W@Z+0x63691>
+1402a3eac: e8 8f bc 20 02              	call	0x1424afb40 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fba80>
+1402a3eb1: 48 8b 5c 24 30              	mov	rbx, qword ptr [rsp + 0x30]
+1402a3eb6: 48 83 c4 20                 	add	rsp, 0x20
+1402a3eba: 5f                          	pop	rdi
+1402a3ebb: c3                          	ret
+1402a3ebc: cc                          	int3
+1402a3ebd: cc                          	int3
+1402a3ebe: cc                          	int3
+1402a3ebf: cc                          	int3
+1402a3ec0: 48 8d 8a 9c 00 00 00        	lea	rcx, [rdx + 0x9c]
+1402a3ec7: e9 e4 32 59 02              	jmp	0x1428371b0 <?Clear@WriteBytesMem@AK@@UEAAXXZ+0x1ff50>
+1402a3ecc: cc                          	int3
+1402a3ecd: cc                          	int3
+1402a3ece: cc                          	int3
+1402a3ecf: cc                          	int3
+1402a3ed0: 0f b6 82 0a 01 00 00        	movzx	eax, byte ptr [rdx + 0x10a]
+
+=================================================================
+File offset: 0x2c7ab3
+Virtual address: 0x1402c86b3
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+1402c869b: e8 20 00 1f 02              	call	0x1424b86c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x2204600>
+1402c86a0: 49 8b 4e 60                 	mov	rcx, qword ptr [r14 + 0x60]
+1402c86a4: 48 3b cb                    	cmp	rcx, rbx
+1402c86a7: 74 1b                       	je	0x1402c86c4 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x14604>
+1402c86a9: 48 85 c9                    	test	rcx, rcx
+1402c86ac: 74 05                       	je	0x1402c86b3 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x145f3>
+1402c86ae: e8 cd 00 1f 02              	call	0x1424b8780 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x22046c0>
+1402c86b3: 49 89 5e 60                 	mov	qword ptr [r14 + 0x60], rbx
+1402c86b7: 48 85 db                    	test	rbx, rbx
+1402c86ba: 74 24                       	je	0x1402c86e0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x14620>
+1402c86bc: 48 8b cb                    	mov	rcx, rbx
+1402c86bf: e8 fc ff 1e 02              	call	0x1424b86c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x2204600>
+1402c86c4: 48 85 db                    	test	rbx, rbx
+1402c86c7: 74 17                       	je	0x1402c86e0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x14620>
+1402c86c9: 48 8b cb                    	mov	rcx, rbx
+1402c86cc: e8 af 00 1f 02              	call	0x1424b8780 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x22046c0>
+1402c86d1: 48 8b cb                    	mov	rcx, rbx
+1402c86d4: 48 83 c4 28                 	add	rsp, 0x28
+1402c86d8: 41 5e                       	pop	r14
+1402c86da: 5b                          	pop	rbx
+1402c86db: e9 a0 00 1f 02              	jmp	0x1424b8780 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x22046c0>
+1402c86e0: 48 83 c4 28                 	add	rsp, 0x28
+
+=================================================================
+File offset: 0x2ce790
+Virtual address: 0x1402cf390
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+1402cf378: 8b cb                       	mov	ecx, ebx
+1402cf37a: e8 e1 ff 1d 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+1402cf37f: 48 85 db                    	test	rbx, rbx
+1402cf382: 74 08                       	je	0x1402cf38c <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x1b2cc>
+1402cf384: 48 8b cb                    	mov	rcx, rbx
+1402cf387: e8 d4 ff 1d 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+1402cf38c: 48 8b 4e 60                 	mov	rcx, qword ptr [rsi + 0x60]
+1402cf390: 48 89 5e 60                 	mov	qword ptr [rsi + 0x60], rbx
+1402cf394: 48 85 c9                    	test	rcx, rcx
+1402cf397: 74 05                       	je	0x1402cf39e <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x1b2de>
+1402cf399: e8 a2 07 1e 02              	call	0x1424afb40 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fba80>
+1402cf39e: 48 85 db                    	test	rbx, rbx
+1402cf3a1: 74 10                       	je	0x1402cf3b3 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x1b2f3>
+1402cf3a3: 48 8b cb                    	mov	rcx, rbx
+1402cf3a6: e8 95 07 1e 02              	call	0x1424afb40 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fba80>
+1402cf3ab: 48 8b cb                    	mov	rcx, rbx
+1402cf3ae: e8 8d 07 1e 02              	call	0x1424afb40 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fba80>
+1402cf3b3: 48 8b 5c 24 30              	mov	rbx, qword ptr [rsp + 0x30]
+1402cf3b8: 48 8b 74 24 38              	mov	rsi, qword ptr [rsp + 0x38]
+1402cf3bd: 48 83 c4 20                 	add	rsp, 0x20
+
+=================================================================
+File offset: 0x2e7619
+Virtual address: 0x1402e8219
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+1402e8201: 1c 02                       	sbb	al, 0x2
+1402e8203: 48 8b 5c 24 30              	mov	rbx, qword ptr [rsp + 0x30]
+1402e8208: 48 83 c4 20                 	add	rsp, 0x20
+1402e820c: 5f                          	pop	rdi
+1402e820d: c3                          	ret
+1402e820e: cc                          	int3
+1402e820f: cc                          	int3
+1402e8210: 33 c0                       	xor	eax, eax
+1402e8212: 4d 85 c0                    	test	r8, r8
+1402e8215: 49 0f 45 c0                 	cmovne	rax, r8
+1402e8219: 48 89 42 60                 	mov	qword ptr [rdx + 0x60], rax
+1402e821d: c3                          	ret
+1402e821e: cc                          	int3
+1402e821f: cc                          	int3
+1402e8220: 45 84 c0                    	test	r8b, r8b
+1402e8223: 0f 95 c0                    	setne	al
+1402e8226: 88 82 a6 00 00 00           	mov	byte ptr [rdx + 0xa6], al
+1402e822c: c3                          	ret
+1402e822d: cc                          	int3
+1402e822e: cc                          	int3
+1402e822f: cc                          	int3
+1402e8230: 45 84 c0                    	test	r8b, r8b
+1402e8233: 0f 95 c0                    	setne	al
+1402e8236: 88 82 a7 00 00 00           	mov	byte ptr [rdx + 0xa7], al
+1402e823c: c3                          	ret
+1402e823d: cc                          	int3
+1402e823e: cc                          	int3
+1402e823f: cc                          	int3
+1402e8240: 48 89 5c 24 08              	mov	qword ptr [rsp + 0x8], rbx
+1402e8245: 48 89 74 24 18              	mov	qword ptr [rsp + 0x18], rsi
+
+=================================================================
+File offset: 0x309286
+Virtual address: 0x140309e86
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+140309e6e: 29 98 78 ff ff ff           	sub	dword ptr [rax - 0x88], ebx
+140309e74: 44 0f 29 a0 68 ff ff ff     	movaps	xmmword ptr [rax - 0x98], xmm12
+140309e7c: 48 8b 05 c5 e8 9f 07        	mov	rax, qword ptr [rip + 0x79fe8c5] # 0x147d08748 <?g_LEngineDefaultPoolId@@3JA+0x8490>
+140309e83: 48 33 c4                    	xor	rax, rsp
+140309e86: 48 89 45 60                 	mov	qword ptr [rbp + 0x60], rax
+140309e8a: 45 8b f0                    	mov	r14d, r8d
+140309e8d: 48 8b f2                    	mov	rsi, rdx
+140309e90: 4c 8b c2                    	mov	r8, rdx
+140309e93: 48 8b d9                    	mov	rbx, rcx
+140309e96: 48 8b d1                    	mov	rdx, rcx
+140309e99: 49 8b f9                    	mov	rdi, r9
+140309e9c: 48 8d 4c 24 60              	lea	rcx, [rsp + 0x60]
+140309ea1: e8 9a 18 12 00              	call	0x14042b740 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x177680>
+140309ea6: f3 44 0f 10 10              	movss	xmm10, dword ptr [rax]
+140309eab: f3 44 0f 10 58 04           	movss	xmm11, dword ptr [rax + 0x4]
+140309eb1: f3 44 0f 10 60 08           	movss	xmm12, dword ptr [rax + 0x8]
+
+=================================================================
+File offset: 0x31f2c4
+Virtual address: 0x14031fec4
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+14031feac: 8b 4e 50                    	mov	ecx, dword ptr [rsi + 0x50]
+14031feaf: 48 8b f8                    	mov	rdi, rax
+14031feb2: 48 83 79 18 00              	cmp	qword ptr [rcx + 0x18], 0x0
+14031feb7: 0f 85 3c 01 00 00           	jne	0x14031fff9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6bf39>
+14031febd: 8b 4b 08                    	mov	ecx, dword ptr [rbx + 0x8]
+14031fec0: 85 c9                       	test	ecx, ecx
+14031fec2: 79 06                       	jns	0x14031feca <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6be0a>
+14031fec4: 48 89 43 60                 	mov	qword ptr [rbx + 0x60], rax
+14031fec8: eb 3f                       	jmp	0x14031ff09 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6be49>
+14031feca: 48 3b 7b 60                 	cmp	rdi, qword ptr [rbx + 0x60]
+14031fece: 74 39                       	je	0x14031ff09 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6be49>
+14031fed0: 48 85 ff                    	test	rdi, rdi
+14031fed3: 74 08                       	je	0x14031fedd <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6be1d>
+14031fed5: 48 8b cf                    	mov	rcx, rdi
+14031fed8: e8 83 f4 18 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+14031fedd: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+14031fee1: 48 8b c1                    	mov	rax, rcx
+14031fee4: f0                          	lock
+14031fee5: 48 0f b1 7b 60              	cmpxchg	qword ptr [rbx + 0x60], rdi
+14031feea: 74 13                       	je	0x14031feff <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6be3f>
+14031feec: 0f 0d 4b 60                 	prefetchw	byte ptr [rbx + 0x60]
+14031fef0: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+
+=================================================================
+File offset: 0x3204a6
+Virtual address: 0x1403210a6
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+14032108e: f8                          	clc
+14032108f: e8 8c 51 fe ff              	call	0x140306220 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x52160>
+140321094: 48 8b 4e 50                 	mov	rcx, qword ptr [rsi + 0x50]
+140321098: 48 83 79 18 00              	cmp	qword ptr [rcx + 0x18], 0x0
+14032109d: 75 cb                       	jne	0x14032106a <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6cfaa>
+14032109f: 8b 43 08                    	mov	eax, dword ptr [rbx + 0x8]
+1403210a2: 85 c0                       	test	eax, eax
+1403210a4: 79 06                       	jns	0x1403210ac <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6cfec>
+1403210a6: 48 89 7b 60                 	mov	qword ptr [rbx + 0x60], rdi
+1403210aa: eb 4d                       	jmp	0x1403210f9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6d039>
+1403210ac: 48 3b 7b 60                 	cmp	rdi, qword ptr [rbx + 0x60]
+1403210b0: 74 47                       	je	0x1403210f9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6d039>
+1403210b2: 48 85 ff                    	test	rdi, rdi
+1403210b5: 74 08                       	je	0x1403210bf <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6cfff>
+1403210b7: 48 8b cf                    	mov	rcx, rdi
+1403210ba: e8 a1 e2 18 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+1403210bf: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+1403210c3: 48 8b c1                    	mov	rax, rcx
+1403210c6: f0                          	lock
+1403210c7: 48 0f b1 7b 60              	cmpxchg	qword ptr [rbx + 0x60], rdi
+1403210cc: 74 21                       	je	0x1403210ef <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6d02f>
+1403210ce: 0f 0d 4b 60                 	prefetchw	byte ptr [rbx + 0x60]
+1403210d2: 0f 1f 40 00                 	nop	dword ptr [rax]
+
+=================================================================
+File offset: 0x32249b
+Virtual address: 0x14032309b
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+140323083: 00 00                       	add	byte ptr [rax], al
+140323085: 48 8b 45 50                 	mov	rax, qword ptr [rbp + 0x50]
+140323089: 48 83 78 18 00              	cmp	qword ptr [rax + 0x18], 0x0
+14032308e: 0f 85 65 01 00 00           	jne	0x1403231f9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6f139>
+140323094: 8b 43 08                    	mov	eax, dword ptr [rbx + 0x8]
+140323097: 85 c0                       	test	eax, eax
+140323099: 79 06                       	jns	0x1403230a1 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6efe1>
+14032309b: 48 89 7b 60                 	mov	qword ptr [rbx + 0x60], rdi
+14032309f: eb 48                       	jmp	0x1403230e9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6f029>
+1403230a1: 48 3b 7b 60                 	cmp	rdi, qword ptr [rbx + 0x60]
+1403230a5: 74 42                       	je	0x1403230e9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6f029>
+1403230a7: 48 85 ff                    	test	rdi, rdi
+1403230aa: 74 08                       	je	0x1403230b4 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6eff4>
+1403230ac: 48 8b cf                    	mov	rcx, rdi
+1403230af: e8 ac c2 18 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+1403230b4: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+1403230b8: 48 8b c1                    	mov	rax, rcx
+1403230bb: f0                          	lock
+1403230bc: 48 0f b1 7b 60              	cmpxchg	qword ptr [rbx + 0x60], rdi
+1403230c1: 74 1c                       	je	0x1403230df <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x6f01f>
+1403230c3: 0f 0d 4b 60                 	prefetchw	byte ptr [rbx + 0x60]
+1403230c7: 66 0f 1f 84 00 00 00 00 00  	nop	word ptr [rax + rax]
+
+=================================================================
+File offset: 0x324ed6
+Virtual address: 0x140325ad6
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+140325abe: f8                          	clc
+140325abf: e8 5c 07 fe ff              	call	0x140306220 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x52160>
+140325ac4: 48 8b 4e 50                 	mov	rcx, qword ptr [rsi + 0x50]
+140325ac8: 48 83 79 18 00              	cmp	qword ptr [rcx + 0x18], 0x0
+140325acd: 75 cb                       	jne	0x140325a9a <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x719da>
+140325acf: 8b 43 08                    	mov	eax, dword ptr [rbx + 0x8]
+140325ad2: 85 c0                       	test	eax, eax
+140325ad4: 79 06                       	jns	0x140325adc <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x71a1c>
+140325ad6: 48 89 7b 60                 	mov	qword ptr [rbx + 0x60], rdi
+140325ada: eb 4d                       	jmp	0x140325b29 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x71a69>
+140325adc: 48 3b 7b 60                 	cmp	rdi, qword ptr [rbx + 0x60]
+140325ae0: 74 47                       	je	0x140325b29 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x71a69>
+140325ae2: 48 85 ff                    	test	rdi, rdi
+140325ae5: 74 08                       	je	0x140325aef <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x71a2f>
+140325ae7: 48 8b cf                    	mov	rcx, rdi
+140325aea: e8 71 98 18 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+140325aef: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+140325af3: 48 8b c1                    	mov	rax, rcx
+140325af6: f0                          	lock
+140325af7: 48 0f b1 7b 60              	cmpxchg	qword ptr [rbx + 0x60], rdi
+140325afc: 74 21                       	je	0x140325b1f <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x71a5f>
+140325afe: 0f 0d 4b 60                 	prefetchw	byte ptr [rbx + 0x60]
+140325b02: 0f 1f 40 00                 	nop	dword ptr [rax]
+
+=================================================================
+File offset: 0x32ae0b
+Virtual address: 0x14032ba0b
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+14032b9f3: 05 e8 47 41 18              	add	eax, 0x184147e8
+14032b9f8: 02 48 8b                    	add	cl, byte ptr [rax - 0x75]
+14032b9fb: 05 98 35 a9 07              	add	eax, 0x7a93598
+14032ba00: 48 8b 78 40                 	mov	rdi, qword ptr [rax + 0x40]
+14032ba04: 8b 43 08                    	mov	eax, dword ptr [rbx + 0x8]
+14032ba07: 85 c0                       	test	eax, eax
+14032ba09: 79 0f                       	jns	0x14032ba1a <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x7795a>
+14032ba0b: 48 89 7b 60                 	mov	qword ptr [rbx + 0x60], rdi
+14032ba0f: 48 8b 5c 24 50              	mov	rbx, qword ptr [rsp + 0x50]
+14032ba14: 48 83 c4 30                 	add	rsp, 0x30
+14032ba18: 5f                          	pop	rdi
+14032ba19: c3                          	ret
+14032ba1a: 48 3b 7b 60                 	cmp	rdi, qword ptr [rbx + 0x60]
+14032ba1e: 74 39                       	je	0x14032ba59 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x77999>
+14032ba20: 48 85 ff                    	test	rdi, rdi
+14032ba23: 74 08                       	je	0x14032ba2d <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x7796d>
+14032ba25: 48 8b cf                    	mov	rcx, rdi
+14032ba28: e8 33 39 18 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+14032ba2d: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+14032ba31: 48 8b c1                    	mov	rax, rcx
+14032ba34: f0                          	lock
+14032ba35: 48 0f b1 7b 60              	cmpxchg	qword ptr [rbx + 0x60], rdi
+14032ba3a: 74 13                       	je	0x14032ba4f <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x7798f>
+
+=================================================================
+File offset: 0x32d9a8
+Virtual address: 0x14032e5a8
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+14032e590: 04 0a                       	add	al, 0xa
+14032e592: a9 07 48 8b b8              	test	eax, 0xb88b4807
+14032e597: a8 0c                       	test	al, 0xc
+14032e599: 00 00                       	add	byte ptr [rax], al
+14032e59b: 0f 86 66 fc ff ff           	jbe	0x14032e207 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x7a147>
+14032e5a1: 8b 43 08                    	mov	eax, dword ptr [rbx + 0x8]
+14032e5a4: 85 c0                       	test	eax, eax
+14032e5a6: 79 06                       	jns	0x14032e5ae <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x7a4ee>
+14032e5a8: 48 89 7b 60                 	mov	qword ptr [rbx + 0x60], rdi
+14032e5ac: eb 4b                       	jmp	0x14032e5f9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x7a539>
+14032e5ae: 48 3b 7b 60                 	cmp	rdi, qword ptr [rbx + 0x60]
+14032e5b2: 74 45                       	je	0x14032e5f9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x7a539>
+14032e5b4: 48 85 ff                    	test	rdi, rdi
+14032e5b7: 74 08                       	je	0x14032e5c1 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x7a501>
+14032e5b9: 48 8b cf                    	mov	rcx, rdi
+14032e5bc: e8 9f 0d 18 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+14032e5c1: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+14032e5c5: 48 8b c1                    	mov	rax, rcx
+14032e5c8: f0                          	lock
+14032e5c9: 48 0f b1 7b 60              	cmpxchg	qword ptr [rbx + 0x60], rdi
+14032e5ce: 74 1f                       	je	0x14032e5ef <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x7a52f>
+14032e5d0: 0f 0d 4b 60                 	prefetchw	byte ptr [rbx + 0x60]
+14032e5d4: 0f 1f 40 00                 	nop	dword ptr [rax]
+
+=================================================================
+File offset: 0x3344c8
+Virtual address: 0x1403350c8
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+1403350b0: a7                          	cmpsd	dword ptr [rsi], dword ptr es:[rdi]
+1403350b1: 07                          	<unknown>
+1403350b2: 8b 05 70 7c a7 07           	mov	eax, dword ptr [rip + 0x7a77c70] # 0x147dacd28 <?g_LEngineDefaultPoolId@@3JA+0xaca70>
+1403350b8: 4c 8b 0d 71 7c a7 07        	mov	r9, qword ptr [rip + 0x7a77c71] # 0x147dacd30 <?g_LEngineDefaultPoolId@@3JA+0xaca78>
+1403350bf: 66 89 4a 5c                 	mov	word ptr [rdx + 0x5c], cx
+1403350c3: 66 44 89 42 5e              	mov	word ptr [rdx + 0x5e], r8w
+1403350c8: 4c 89 4a 60                 	mov	qword ptr [rdx + 0x60], r9
+1403350cc: 89 42 58                    	mov	dword ptr [rdx + 0x58], eax
+1403350cf: 0f b7 0d 56 7c a7 07        	movzx	ecx, word ptr [rip + 0x7a77c56] # 0x147dacd2c <?g_LEngineDefaultPoolId@@3JA+0xaca74>
+1403350d6: 44 0f b7 05 50 7c a7 07     	movzx	r8d, word ptr [rip + 0x7a77c50] # 0x147dacd2e <?g_LEngineDefaultPoolId@@3JA+0xaca76>
+1403350de: 48 8b 15 4b 7c a7 07        	mov	rdx, qword ptr [rip + 0x7a77c4b] # 0x147dacd30 <?g_LEngineDefaultPoolId@@3JA+0xaca78>
+1403350e5: 8b 05 3d 7c a7 07           	mov	eax, dword ptr [rip + 0x7a77c3d] # 0x147dacd28 <?g_LEngineDefaultPoolId@@3JA+0xaca70>
+1403350eb: 41 89 42 68                 	mov	dword ptr [r10 + 0x68], eax
+1403350ef: 66 41 89 4a 6c              	mov	word ptr [r10 + 0x6c], cx
+1403350f4: 66 45 89 42 6e              	mov	word ptr [r10 + 0x6e], r8w
+
+=================================================================
+File offset: 0x338837
+Virtual address: 0x140339437
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+14033941f: cc                          	int3
+140339420: 48 89 5c 24 08              	mov	qword ptr [rsp + 0x8], rbx
+140339425: 57                          	push	rdi
+140339426: 48 83 ec 20                 	sub	rsp, 0x20
+14033942a: 8b 42 08                    	mov	eax, dword ptr [rdx + 0x8]
+14033942d: 49 8b f8                    	mov	rdi, r8
+140339430: 48 8b da                    	mov	rbx, rdx
+140339433: 85 c0                       	test	eax, eax
+140339435: 79 0f                       	jns	0x140339446 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x85386>
+140339437: 4c 89 42 60                 	mov	qword ptr [rdx + 0x60], r8
+14033943b: 48 8b 5c 24 30              	mov	rbx, qword ptr [rsp + 0x30]
+140339440: 48 83 c4 20                 	add	rsp, 0x20
+140339444: 5f                          	pop	rdi
+140339445: c3                          	ret
+140339446: 48 3b 7a 60                 	cmp	rdi, qword ptr [rdx + 0x60]
+14033944a: 74 3d                       	je	0x140339489 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x853c9>
+14033944c: 48 85 ff                    	test	rdi, rdi
+14033944f: 74 08                       	je	0x140339459 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x85399>
+140339451: 48 8b cf                    	mov	rcx, rdi
+140339454: e8 07 5f 17 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+140339459: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+14033945d: 48 8b c1                    	mov	rax, rcx
+140339460: f0                          	lock
+140339461: 48 0f b1 7b 60              	cmpxchg	qword ptr [rbx + 0x60], rdi
+140339466: 74 17                       	je	0x14033947f <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x853bf>
+
+=================================================================
+File offset: 0x339594
+Virtual address: 0x14033a194
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+14033a17c: f0                          	lock
+14033a17d: e8 fe af 0d 02              	call	0x142415180 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21610c0>
+14033a182: 48 8b 4b 50                 	mov	rcx, qword ptr [rbx + 0x50]
+14033a186: 48 83 79 18 00              	cmp	qword ptr [rcx + 0x18], 0x0
+14033a18b: 75 61                       	jne	0x14033a1ee <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x8612e>
+14033a18d: 8b 4f 08                    	mov	ecx, dword ptr [rdi + 0x8]
+14033a190: 85 c9                       	test	ecx, ecx
+14033a192: 79 06                       	jns	0x14033a19a <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x860da>
+14033a194: 48 89 77 60                 	mov	qword ptr [rdi + 0x60], rsi
+14033a198: eb 3f                       	jmp	0x14033a1d9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x86119>
+14033a19a: 48 3b 77 60                 	cmp	rsi, qword ptr [rdi + 0x60]
+14033a19e: 74 39                       	je	0x14033a1d9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x86119>
+14033a1a0: 48 85 f6                    	test	rsi, rsi
+14033a1a3: 74 08                       	je	0x14033a1ad <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x860ed>
+14033a1a5: 48 8b ce                    	mov	rcx, rsi
+14033a1a8: e8 b3 51 17 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+14033a1ad: 48 8b 4f 60                 	mov	rcx, qword ptr [rdi + 0x60]
+14033a1b1: 48 8b c1                    	mov	rax, rcx
+14033a1b4: f0                          	lock
+14033a1b5: 48 0f b1 77 60              	cmpxchg	qword ptr [rdi + 0x60], rsi
+14033a1ba: 74 13                       	je	0x14033a1cf <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x8610f>
+14033a1bc: 0f 0d 4f 60                 	prefetchw	byte ptr [rdi + 0x60]
+14033a1c0: 48 8b 4f 60                 	mov	rcx, qword ptr [rdi + 0x60]
+
+=================================================================
+File offset: 0x33a14e
+Virtual address: 0x14033ad4e
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+14033ad36: 4e 17                       	<unknown>
+14033ad38: 02 48 8b                    	add	cl, byte ptr [rax - 0x75]
+14033ad3b: 05 58 42 a8 07              	add	eax, 0x7a84258
+14033ad40: 48 8b b8 c8 60 01 00        	mov	rdi, qword ptr [rax + 0x160c8]
+14033ad47: 8b 43 08                    	mov	eax, dword ptr [rbx + 0x8]
+14033ad4a: 85 c0                       	test	eax, eax
+14033ad4c: 79 0f                       	jns	0x14033ad5d <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x86c9d>
+14033ad4e: 48 89 7b 60                 	mov	qword ptr [rbx + 0x60], rdi
+14033ad52: 48 8b 5c 24 30              	mov	rbx, qword ptr [rsp + 0x30]
+14033ad57: 48 83 c4 20                 	add	rsp, 0x20
+14033ad5b: 5f                          	pop	rdi
+14033ad5c: c3                          	ret
+14033ad5d: 48 3b 7b 60                 	cmp	rdi, qword ptr [rbx + 0x60]
+14033ad61: 74 46                       	je	0x14033ada9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x86ce9>
+14033ad63: 48 85 ff                    	test	rdi, rdi
+14033ad66: 74 08                       	je	0x14033ad70 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x86cb0>
+14033ad68: 48 8b cf                    	mov	rcx, rdi
+14033ad6b: e8 f0 45 17 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+14033ad70: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+14033ad74: 48 8b c1                    	mov	rax, rcx
+14033ad77: f0                          	lock
+14033ad78: 48 0f b1 7b 60              	cmpxchg	qword ptr [rbx + 0x60], rdi
+14033ad7d: 74 20                       	je	0x14033ad9f <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x86cdf>
+
+=================================================================
+File offset: 0x340774
+Virtual address: 0x140341374
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+14034135c: a6                          	cmpsb	byte ptr [rsi], byte ptr es:[rdi]
+14034135d: 07                          	<unknown>
+14034135e: 0f 11 43 50                 	movups	xmmword ptr [rbx + 0x50], xmm0
+140341362: 48 8b 05 2f dc a7 07        	mov	rax, qword ptr [rip + 0x7a7dc2f] # 0x147dbef98 <?g_LEngineDefaultPoolId@@3JA+0xbece0>
+140341369: 48 8b 78 40                 	mov	rdi, qword ptr [rax + 0x40]
+14034136d: 8b 43 08                    	mov	eax, dword ptr [rbx + 0x8]
+140341370: 85 c0                       	test	eax, eax
+140341372: 79 06                       	jns	0x14034137a <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x8d2ba>
+140341374: 48 89 7b 60                 	mov	qword ptr [rbx + 0x60], rdi
+140341378: eb 3f                       	jmp	0x1403413b9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x8d2f9>
+14034137a: 48 3b 7b 60                 	cmp	rdi, qword ptr [rbx + 0x60]
+14034137e: 74 39                       	je	0x1403413b9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x8d2f9>
+140341380: 48 85 ff                    	test	rdi, rdi
+140341383: 74 08                       	je	0x14034138d <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x8d2cd>
+140341385: 48 8b cf                    	mov	rcx, rdi
+140341388: e8 d3 df 16 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+14034138d: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+140341391: 48 8b c1                    	mov	rax, rcx
+140341394: f0                          	lock
+140341395: 48 0f b1 7b 60              	cmpxchg	qword ptr [rbx + 0x60], rdi
+14034139a: 74 13                       	je	0x1403413af <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x8d2ef>
+14034139c: 0f 0d 4b 60                 	prefetchw	byte ptr [rbx + 0x60]
+1403413a0: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+
+=================================================================
+File offset: 0x343f57
+Virtual address: 0x140344b57
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+140344b3f: 33 f6                       	xor	esi, esi
+140344b41: 48 8b 43 50                 	mov	rax, qword ptr [rbx + 0x50]
+140344b45: 48 83 78 18 00              	cmp	qword ptr [rax + 0x18], 0x0
+140344b4a: 0f 85 88 03 00 00           	jne	0x140344ed8 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x90e18>
+140344b50: 8b 47 08                    	mov	eax, dword ptr [rdi + 0x8]
+140344b53: 85 c0                       	test	eax, eax
+140344b55: 79 06                       	jns	0x140344b5d <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x90a9d>
+140344b57: 48 89 77 60                 	mov	qword ptr [rdi + 0x60], rsi
+140344b5b: eb 4c                       	jmp	0x140344ba9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x90ae9>
+140344b5d: 48 3b 77 60                 	cmp	rsi, qword ptr [rdi + 0x60]
+140344b61: 74 46                       	je	0x140344ba9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x90ae9>
+140344b63: 48 85 f6                    	test	rsi, rsi
+140344b66: 74 08                       	je	0x140344b70 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x90ab0>
+140344b68: 48 8b ce                    	mov	rcx, rsi
+140344b6b: e8 f0 a7 16 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+140344b70: 48 8b 4f 60                 	mov	rcx, qword ptr [rdi + 0x60]
+140344b74: 48 8b c1                    	mov	rax, rcx
+140344b77: f0                          	lock
+140344b78: 48 0f b1 77 60              	cmpxchg	qword ptr [rdi + 0x60], rsi
+140344b7d: 74 20                       	je	0x140344b9f <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x90adf>
+140344b7f: 0f 0d 4f 60                 	prefetchw	byte ptr [rdi + 0x60]
+140344b83: 0f 1f 40 00                 	nop	dword ptr [rax]
+
+=================================================================
+File offset: 0x34fb69
+Virtual address: 0x140350769
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+140350751: 8b 56 50                    	mov	edx, dword ptr [rsi + 0x50]
+140350754: 48 8b f8                    	mov	rdi, rax
+140350757: 48 83 7a 18 00              	cmp	qword ptr [rdx + 0x18], 0x0
+14035075c: 0f 85 94 01 00 00           	jne	0x1403508f6 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x9c836>
+140350762: 8b 4b 08                    	mov	ecx, dword ptr [rbx + 0x8]
+140350765: 85 c9                       	test	ecx, ecx
+140350767: 79 06                       	jns	0x14035076f <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x9c6af>
+140350769: 48 89 43 60                 	mov	qword ptr [rbx + 0x60], rax
+14035076d: eb 4a                       	jmp	0x1403507b9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x9c6f9>
+14035076f: 48 3b 7b 60                 	cmp	rdi, qword ptr [rbx + 0x60]
+140350773: 74 44                       	je	0x1403507b9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x9c6f9>
+140350775: 48 85 ff                    	test	rdi, rdi
+140350778: 74 08                       	je	0x140350782 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x9c6c2>
+14035077a: 48 8b cf                    	mov	rcx, rdi
+14035077d: e8 de eb 15 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+140350782: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+140350786: 48 8b c1                    	mov	rax, rcx
+140350789: f0                          	lock
+14035078a: 48 0f b1 7b 60              	cmpxchg	qword ptr [rbx + 0x60], rdi
+14035078f: 74 1e                       	je	0x1403507af <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x9c6ef>
+140350791: 0f 0d 4b 60                 	prefetchw	byte ptr [rbx + 0x60]
+140350795: 66 66 66 0f 1f 84 00 00 00 00 00    	nop	word ptr [rax + rax]
+
+=================================================================
+File offset: 0x353f6e
+Virtual address: 0x140354b6e
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+140354b56: af                          	scasd	eax, dword ptr es:[rdi]
+140354b57: 15 02 48 8b 05              	adc	eax, 0x58b4802
+140354b5c: 38 a4 a6 07 48 8b b8        	cmp	byte ptr [rsi + 4*riz - 0x4774b7f9], ah
+140354b63: 08 04 01                    	or	byte ptr [rcx + rax], al
+140354b66: 00 8b 43 08 85 c0           	add	byte ptr [rbx - 0x3f7af7bd], cl
+140354b6c: 79 06                       	jns	0x140354b74 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa0ab4>
+140354b6e: 48 89 7b 60                 	mov	qword ptr [rbx + 0x60], rdi
+140354b72: eb 45                       	jmp	0x140354bb9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa0af9>
+140354b74: 48 3b 7b 60                 	cmp	rdi, qword ptr [rbx + 0x60]
+140354b78: 74 3f                       	je	0x140354bb9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa0af9>
+140354b7a: 48 85 ff                    	test	rdi, rdi
+140354b7d: 74 08                       	je	0x140354b87 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa0ac7>
+140354b7f: 48 8b cf                    	mov	rcx, rdi
+140354b82: e8 d9 a7 15 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+140354b87: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+140354b8b: 48 8b c1                    	mov	rax, rcx
+140354b8e: f0                          	lock
+140354b8f: 48 0f b1 7b 60              	cmpxchg	qword ptr [rbx + 0x60], rdi
+140354b94: 74 19                       	je	0x140354baf <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa0aef>
+140354b96: 0f 0d 4b 60                 	prefetchw	byte ptr [rbx + 0x60]
+140354b9a: 66 0f 1f 44 00 00           	nop	word ptr [rax + rax]
+
+=================================================================
+File offset: 0x3547bb
+Virtual address: 0x1403553bb
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+1403553a3: 00 0f                       	add	byte ptr [rdi], cl
+1403553a5: 85 a9 3b 00 00 83           	test	dword ptr [rcx - 0x7cffffc5], ebp
+1403553ab: 7b 1c                       	jnp	0x1403553c9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa1309>
+1403553ad: 08 0f                       	or	byte ptr [rdi], cl
+1403553af: 86 e6                       	xchg	ah, dh
+1403553b1: f9                          	stc
+1403553b2: ff ff                       	<unknown>
+1403553b4: 8b 43 08                    	mov	eax, dword ptr [rbx + 0x8]
+1403553b7: 85 c0                       	test	eax, eax
+1403553b9: 79 06                       	jns	0x1403553c1 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa1301>
+1403553bb: 48 89 73 60                 	mov	qword ptr [rbx + 0x60], rsi
+1403553bf: eb 48                       	jmp	0x140355409 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa1349>
+1403553c1: 48 3b 73 60                 	cmp	rsi, qword ptr [rbx + 0x60]
+1403553c5: 74 42                       	je	0x140355409 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa1349>
+1403553c7: 48 85 f6                    	test	rsi, rsi
+1403553ca: 74 08                       	je	0x1403553d4 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa1314>
+1403553cc: 48 8b ce                    	mov	rcx, rsi
+1403553cf: e8 8c 9f 15 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+1403553d4: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+1403553d8: 48 8b c1                    	mov	rax, rcx
+1403553db: f0                          	lock
+1403553dc: 48 0f b1 73 60              	cmpxchg	qword ptr [rbx + 0x60], rsi
+1403553e1: 74 1c                       	je	0x1403553ff <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa133f>
+1403553e3: 0f 0d 4b 60                 	prefetchw	byte ptr [rbx + 0x60]
+1403553e7: 66 0f 1f 84 00 00 00 00 00  	nop	word ptr [rax + rax]
+
+=================================================================
+File offset: 0x3565f0
+Virtual address: 0x1403571f0
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+1403571d8: 48 8b b0 68 04 01 00        	mov	rsi, qword ptr [rax + 0x10468]
+1403571df: 0f 86 b5 db ff ff           	jbe	0x140354d9a <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa0cda>
+1403571e5: 8b 43 08                    	mov	eax, dword ptr [rbx + 0x8]
+1403571e8: 85 c0                       	test	eax, eax
+1403571ea: 0f 89 06 00 00 00           	jns	0x1403571f6 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa3136>
+1403571f0: 48 89 73 60                 	mov	qword ptr [rbx + 0x60], rsi
+1403571f4: eb 47                       	jmp	0x14035723d <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa317d>
+1403571f6: 48 3b 73 60                 	cmp	rsi, qword ptr [rbx + 0x60]
+1403571fa: 74 41                       	je	0x14035723d <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa317d>
+1403571fc: 48 85 f6                    	test	rsi, rsi
+1403571ff: 0f 84 08 00 00 00           	je	0x14035720d <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa314d>
+140357205: 48 8b ce                    	mov	rcx, rsi
+140357208: e8 53 81 15 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+14035720d: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+140357211: 48 8b c1                    	mov	rax, rcx
+140357214: f0                          	lock
+140357215: 48 0f b1 73 60              	cmpxchg	qword ptr [rbx + 0x60], rsi
+14035721a: 74 13                       	je	0x14035722f <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa316f>
+14035721c: 0f 0d 4b 60                 	prefetchw	byte ptr [rbx + 0x60]
+
+=================================================================
+File offset: 0x357200
+Virtual address: 0x140357e00
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+140357de8: 48 8b b0 28 05 01 00        	mov	rsi, qword ptr [rax + 0x10528]
+140357def: 0f 86 a5 cf ff ff           	jbe	0x140354d9a <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa0cda>
+140357df5: 8b 43 08                    	mov	eax, dword ptr [rbx + 0x8]
+140357df8: 85 c0                       	test	eax, eax
+140357dfa: 0f 89 06 00 00 00           	jns	0x140357e06 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa3d46>
+140357e00: 48 89 73 60                 	mov	qword ptr [rbx + 0x60], rsi
+140357e04: eb 47                       	jmp	0x140357e4d <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa3d8d>
+140357e06: 48 3b 73 60                 	cmp	rsi, qword ptr [rbx + 0x60]
+140357e0a: 74 41                       	je	0x140357e4d <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa3d8d>
+140357e0c: 48 85 f6                    	test	rsi, rsi
+140357e0f: 0f 84 08 00 00 00           	je	0x140357e1d <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa3d5d>
+140357e15: 48 8b ce                    	mov	rcx, rsi
+140357e18: e8 43 75 15 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+140357e1d: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+140357e21: 48 8b c1                    	mov	rax, rcx
+140357e24: f0                          	lock
+140357e25: 48 0f b1 73 60              	cmpxchg	qword ptr [rbx + 0x60], rsi
+140357e2a: 74 13                       	je	0x140357e3f <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xa3d7f>
+140357e2c: 0f 0d 4b 60                 	prefetchw	byte ptr [rbx + 0x60]
+
+=================================================================
+File offset: 0x3620b6
+Virtual address: 0x140362cb6
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+140362c9e: 00 00                       	add	byte ptr [rax], al
+140362ca0: 48 8b 45 50                 	mov	rax, qword ptr [rbp + 0x50]
+140362ca4: 48 83 78 18 00              	cmp	qword ptr [rax + 0x18], 0x0
+140362ca9: 0f 85 43 09 00 00           	jne	0x1403635f2 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xaf532>
+140362caf: 8b 43 08                    	mov	eax, dword ptr [rbx + 0x8]
+140362cb2: 85 c0                       	test	eax, eax
+140362cb4: 79 06                       	jns	0x140362cbc <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xaebfc>
+140362cb6: 48 89 7b 60                 	mov	qword ptr [rbx + 0x60], rdi
+140362cba: eb 4d                       	jmp	0x140362d09 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xaec49>
+140362cbc: 48 3b 7b 60                 	cmp	rdi, qword ptr [rbx + 0x60]
+140362cc0: 74 47                       	je	0x140362d09 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xaec49>
+140362cc2: 48 85 ff                    	test	rdi, rdi
+140362cc5: 74 08                       	je	0x140362ccf <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xaec0f>
+140362cc7: 48 8b cf                    	mov	rcx, rdi
+140362cca: e8 91 c6 14 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+140362ccf: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+140362cd3: 48 8b c1                    	mov	rax, rcx
+140362cd6: f0                          	lock
+140362cd7: 48 0f b1 7b 60              	cmpxchg	qword ptr [rbx + 0x60], rdi
+140362cdc: 74 21                       	je	0x140362cff <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xaec3f>
+140362cde: 0f 0d 4b 60                 	prefetchw	byte ptr [rbx + 0x60]
+140362ce2: 0f 1f 40 00                 	nop	dword ptr [rax]
+
+=================================================================
+File offset: 0x396388
+Virtual address: 0x140396f88
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001402b40c0 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ>:
+140396f70: 40 40 48 8b 4e 50           	mov	rcx, qword ptr [rsi + 0x50]
+140396f76: 48 83 79 18 00              	cmp	qword ptr [rcx + 0x18], 0x0
+140396f7b: 0f 85 d8 00 00 00           	jne	0x140397059 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xe2f99>
+140396f81: 8b 4b 08                    	mov	ecx, dword ptr [rbx + 0x8]
+140396f84: 85 c9                       	test	ecx, ecx
+140396f86: 79 06                       	jns	0x140396f8e <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xe2ece>
+140396f88: 48 89 43 60                 	mov	qword ptr [rbx + 0x60], rax
+140396f8c: eb 3b                       	jmp	0x140396fc9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xe2f09>
+140396f8e: 48 3b 7b 60                 	cmp	rdi, qword ptr [rbx + 0x60]
+140396f92: 74 35                       	je	0x140396fc9 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xe2f09>
+140396f94: 48 8b cf                    	mov	rcx, rdi
+140396f97: e8 c4 83 11 02              	call	0x1424af360 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x21fb2a0>
+140396f9c: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+140396fa0: 48 8b c1                    	mov	rax, rcx
+140396fa3: f0                          	lock
+140396fa4: 48 0f b1 7b 60              	cmpxchg	qword ptr [rbx + 0x60], rdi
+140396fa9: 74 14                       	je	0x140396fbf <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0xe2eff>
+140396fab: 0f 0d 4b 60                 	prefetchw	byte ptr [rbx + 0x60]
+140396faf: 90                          	nop
+140396fb0: 48 8b 4b 60                 	mov	rcx, qword ptr [rbx + 0x60]
+140396fb4: 48 8b c1                    	mov	rax, rcx
+140396fb7: f0                          	lock
+
+
+Scan complete.

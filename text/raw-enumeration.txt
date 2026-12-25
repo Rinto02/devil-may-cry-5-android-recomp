@@ -1,0 +1,51 @@
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001425d0b00 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ>:
+1428026f3: 49 89 7b 20                 	mov	qword ptr [r11 + 0x20], rdi
+1428026f7: 33 c9                       	xor	ecx, ecx
+1428026f9: 4d 89 6b e8                 	mov	qword ptr [r11 - 0x18], r13
+1428026fd: 45 33 ed                    	xor	r13d, r13d
+142802700: 4d 89 73 e0                 	mov	qword ptr [r11 - 0x20], r14
+142802704: 44 89 6c 24 20              	mov	dword ptr [rsp + 0x20], r13d
+142802709: 45 8d 45 10                 	lea	r8d, [r13 + 0x10]
+14280270d: ff 15 c5 32 d1 01           	call	qword ptr [rip + 0x1d132c5] # 0x1445159d8
+142802713: 8b 44 24 20                 	mov	eax, dword ptr [rsp + 0x20]
+142802717: 41 8b dd                    	mov	ebx, r13d
+14280271a: 48 89 5c 24 38              	mov	qword ptr [rsp + 0x38], rbx
+14280271f: 41 8b fd                    	mov	edi, r13d
+142802722: 44 89 6c 24 40              	mov	dword ptr [rsp + 0x40], r13d
+142802727: 48 85 c0                    	test	rax, rax
+14280272a: 74 46                       	je	0x142802772 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x231c72>
+14280272c: 8b f8                       	mov	edi, eax
+14280272e: 48 83 f8 01                 	cmp	rax, 0x1
+142802732: 72 13                       	jb	0x142802747 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x231c47>
+142802734: 8b c8                       	mov	ecx, eax
+142802736: 48 c1 e1 04                 	shl	rcx, 0x4
+14280273a: e8 e1 84 d2 ff              	call	0x14252ac20 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x2276b60>
+14280273f: 48 8b d8                    	mov	rbx, rax
+142802742: 48 89 44 24 38              	mov	qword ptr [rsp + 0x38], rax
+142802747: 48 8b c7                    	mov	rax, rdi
+14280274a: 48 8b cb                    	mov	rcx, rbx
+14280274d: 48 85 ff                    	test	rdi, rdi
+142802750: 74 1c                       	je	0x14280276e <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x231c6e>
+142802752: 33 d2                       	xor	edx, edx
+142802754: 48 8d 49 10                 	lea	rcx, [rcx + 0x10]
+142802758: 48 89 55 a0                 	mov	qword ptr [rbp - 0x60], rdx
+14280275c: 48 89 55 a8                 	mov	qword ptr [rbp - 0x58], rdx
+142802760: 0f 10 45 a0                 	movups	xmm0, xmmword ptr [rbp - 0x60]
+142802764: 0f 11 41 f0                 	movups	xmmword ptr [rcx - 0x10], xmm0
+142802768: 48 83 e8 01                 	sub	rax, 0x1
+14280276c: 75 e4                       	jne	0x142802752 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x231c52>
+14280276e: 89 7c 24 40                 	mov	dword ptr [rsp + 0x40], edi
+142802772: 41 b8 10 00 00 00           	mov	r8d, 0x10
+142802778: 48 8d 54 24 20              	lea	rdx, [rsp + 0x20]
+14280277d: 48 8b cb                    	mov	rcx, rbx
+142802780: ff 15 52 32 d1 01           	call	qword ptr [rip + 0x1d13252] # 0x1445159d8
+142802786: 8b ff                       	mov	edi, edi
+142802788: 48 c1 e7 04                 	shl	rdi, 0x4
+14280278c: 48 03 fb                    	add	rdi, rbx
+14280278f: 48 3b df                    	cmp	rbx, rdi
+142802792: 0f 84 68 01 00 00           	je	0x142802900 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x231e00>

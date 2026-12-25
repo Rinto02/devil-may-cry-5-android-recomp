@@ -1,0 +1,107 @@
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+000000014443dc30 <?UnregisterEmitter@SpatialAudio@AK@@YA?AW4AKRESULT@@_K@Z>:
+1444b0837: 48 89 5c 24 40              	mov	qword ptr [rsp + 0x40], rbx
+1444b083c: 48 8b f9                    	mov	rdi, rcx
+1444b083f: c7 44 24 20 18 00 00 00     	mov	dword ptr [rsp + 0x20], 0x18
+1444b0847: 4c 8d 4c 24 50              	lea	r9, [rsp + 0x50]
+1444b084c: 45 33 c0                    	xor	r8d, r8d
+1444b084f: ba 03 00 00 10              	mov	edx, 0x10000003
+1444b0854: 48 8b 4e 08                 	mov	rcx, qword ptr [rsi + 0x8]
+1444b0858: ff 15 fa 51 06 00           	call	qword ptr [rip + 0x651fa] # 0x144515a58
+1444b085e: 8b 4c 24 50                 	mov	ecx, dword ptr [rsp + 0x50]
+1444b0862: e8 99 74 07 fe              	call	0x142527d00 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x2273c40>
+1444b0867: 48 8b 4e 08                 	mov	rcx, qword ptr [rsi + 0x8]
+1444b086b: 4c 8d 4c 24 50              	lea	r9, [rsp + 0x50]
+1444b0870: 4c 8b c0                    	mov	r8, rax
+1444b0873: c7 44 24 20 18 00 00 00     	mov	dword ptr [rsp + 0x20], 0x18
+1444b087b: ba 03 00 00 10              	mov	edx, 0x10000003
+1444b0880: 48 8b d8                    	mov	rbx, rax
+1444b0883: ff 15 cf 51 06 00           	call	qword ptr [rip + 0x651cf] # 0x144515a58
+1444b0889: 83 3b 01                    	cmp	dword ptr [rbx], 0x1
+1444b088c: 75 26                       	jne	0x1444b08b4 <?UnregisterEmitter@SpatialAudio@AK@@YA?AW4AKRESULT@@_K@Z+0x72c84>
+1444b088e: f6 43 1a 01                 	test	byte ptr [rbx + 0x1a], 0x1
+1444b0892: 74 20                       	je	0x1444b08b4 <?UnregisterEmitter@SpatialAudio@AK@@YA?AW4AKRESULT@@_K@Z+0x72c84>
+1444b0894: e8 67 92 11 fe              	call	0x1425c9b00 <?Count@WriteBytesMem@AK@@UEBAJXZ+0x5570>
+1444b0899: 48 8b 0f                    	mov	rcx, qword ptr [rdi]
+1444b089c: 45 33 c9                    	xor	r9d, r9d
+1444b089f: 44 0f b7 43 1e              	movzx	r8d, word ptr [rbx + 0x1e]
+1444b08a4: 4c 8b 10                    	mov	r10, qword ptr [rax]
+1444b08a7: 8b 51 10                    	mov	edx, dword ptr [rcx + 0x10]
+1444b08aa: 48 8b c8                    	mov	rcx, rax
+1444b08ad: 41 ff 92 90 00 00 00        	call	qword ptr [r10 + 0x90]
+1444b08b4: 83 3b 00                    	cmp	dword ptr [rbx], 0x0
+1444b08b7: 0f 85 e8 00 00 00           	jne	0x1444b09a5 <?UnregisterEmitter@SpatialAudio@AK@@YA?AW4AKRESULT@@_K@Z+0x72d75>
+1444b08bd: f6 43 1c 01                 	test	byte ptr [rbx + 0x1c], 0x1
+1444b08c1: 74 18                       	je	0x1444b08db <?UnregisterEmitter@SpatialAudio@AK@@YA?AW4AKRESULT@@_K@Z+0x72cab>
+1444b08c3: e8 38 92 11 fe              	call	0x1425c9b00 <?Count@WriteBytesMem@AK@@UEBAJXZ+0x5570>
+1444b08c8: 48 8b 0f                    	mov	rcx, qword ptr [rdi]
+1444b08cb: 45 33 c0                    	xor	r8d, r8d
+1444b08ce: 4c 8b 08                    	mov	r9, qword ptr [rax]
+1444b08d1: 8b 51 10                    	mov	edx, dword ptr [rcx + 0x10]
+1444b08d4: 48 8b c8                    	mov	rcx, rax
+1444b08d7: 41 ff 51 70                 	call	qword ptr [r9 + 0x70]
+1444b08db: f6 43 1c 02                 	test	byte ptr [rbx + 0x1c], 0x2
+1444b08df: 74 18                       	je	0x1444b08f9 <?UnregisterEmitter@SpatialAudio@AK@@YA?AW4AKRESULT@@_K@Z+0x72cc9>
+1444b08e1: e8 1a 92 11 fe              	call	0x1425c9b00 <?Count@WriteBytesMem@AK@@UEBAJXZ+0x5570>
+1444b08e6: 48 8b 0f                    	mov	rcx, qword ptr [rdi]
+1444b08e9: 45 33 c0                    	xor	r8d, r8d
+1444b08ec: 4c 8b 08                    	mov	r9, qword ptr [rax]
+1444b08ef: 8b 51 10                    	mov	edx, dword ptr [rcx + 0x10]
+1444b08f2: 48 8b c8                    	mov	rcx, rax
+1444b08f5: 41 ff 51 68                 	call	qword ptr [r9 + 0x68]
+1444b08f9: f6 43 1c 04                 	test	byte ptr [rbx + 0x1c], 0x4
+1444b08fd: 74 1b                       	je	0x1444b091a <?UnregisterEmitter@SpatialAudio@AK@@YA?AW4AKRESULT@@_K@Z+0x72cea>
+1444b08ff: e8 fc 91 11 fe              	call	0x1425c9b00 <?Count@WriteBytesMem@AK@@UEBAJXZ+0x5570>
+1444b0904: 48 8b 0f                    	mov	rcx, qword ptr [rdi]
+1444b0907: 41 b8 01 00 00 00           	mov	r8d, 0x1
+1444b090d: 4c 8b 08                    	mov	r9, qword ptr [rax]
+1444b0910: 8b 51 10                    	mov	edx, dword ptr [rcx + 0x10]
+1444b0913: 48 8b c8                    	mov	rcx, rax
+1444b0916: 41 ff 51 70                 	call	qword ptr [r9 + 0x70]
+1444b091a: f6 43 1c 08                 	test	byte ptr [rbx + 0x1c], 0x8
+1444b091e: 74 1b                       	je	0x1444b093b <?UnregisterEmitter@SpatialAudio@AK@@YA?AW4AKRESULT@@_K@Z+0x72d0b>
+1444b0920: e8 db 91 11 fe              	call	0x1425c9b00 <?Count@WriteBytesMem@AK@@UEBAJXZ+0x5570>
+1444b0925: 48 8b 0f                    	mov	rcx, qword ptr [rdi]
+1444b0928: 41 b8 01 00 00 00           	mov	r8d, 0x1
+1444b092e: 4c 8b 08                    	mov	r9, qword ptr [rax]
+1444b0931: 8b 51 10                    	mov	edx, dword ptr [rcx + 0x10]
+1444b0934: 48 8b c8                    	mov	rcx, rax
+1444b0937: 41 ff 51 68                 	call	qword ptr [r9 + 0x68]
+1444b093b: f6 43 1c 10                 	test	byte ptr [rbx + 0x1c], 0x10
+1444b093f: 74 1b                       	je	0x1444b095c <?UnregisterEmitter@SpatialAudio@AK@@YA?AW4AKRESULT@@_K@Z+0x72d2c>
+1444b0941: e8 ba 91 11 fe              	call	0x1425c9b00 <?Count@WriteBytesMem@AK@@UEBAJXZ+0x5570>
+1444b0946: 48 8b 0f                    	mov	rcx, qword ptr [rdi]
+1444b0949: 41 b8 02 00 00 00           	mov	r8d, 0x2
+1444b094f: 4c 8b 08                    	mov	r9, qword ptr [rax]
+1444b0952: 8b 51 10                    	mov	edx, dword ptr [rcx + 0x10]
+1444b0955: 48 8b c8                    	mov	rcx, rax
+1444b0958: 41 ff 51 70                 	call	qword ptr [r9 + 0x70]
+1444b095c: f6 43 1c 20                 	test	byte ptr [rbx + 0x1c], 0x20
+1444b0960: 74 1b                       	je	0x1444b097d <?UnregisterEmitter@SpatialAudio@AK@@YA?AW4AKRESULT@@_K@Z+0x72d4d>
+1444b0962: e8 99 91 11 fe              	call	0x1425c9b00 <?Count@WriteBytesMem@AK@@UEBAJXZ+0x5570>
+1444b0967: 48 8b 0f                    	mov	rcx, qword ptr [rdi]
+1444b096a: 41 b8 02 00 00 00           	mov	r8d, 0x2
+1444b0970: 4c 8b 08                    	mov	r9, qword ptr [rax]
+1444b0973: 8b 51 10                    	mov	edx, dword ptr [rcx + 0x10]
+1444b0976: 48 8b c8                    	mov	rcx, rax
+1444b0979: 41 ff 51 68                 	call	qword ptr [r9 + 0x68]
+1444b097d: b8 00 04 00 00              	mov	eax, 0x400
+1444b0982: 66 85 43 1c                 	test	word ptr [rbx + 0x1c], ax
+1444b0986: 74 1d                       	je	0x1444b09a5 <?UnregisterEmitter@SpatialAudio@AK@@YA?AW4AKRESULT@@_K@Z+0x72d75>
+1444b0988: e8 73 91 11 fe              	call	0x1425c9b00 <?Count@WriteBytesMem@AK@@UEBAJXZ+0x5570>
+1444b098d: 48 8b 0f                    	mov	rcx, qword ptr [rdi]
+1444b0990: 44 0f bf 43 1e              	movsx	r8d, word ptr [rbx + 0x1e]
+1444b0995: 4c 8b 08                    	mov	r9, qword ptr [rax]
+1444b0998: 8b 51 10                    	mov	edx, dword ptr [rcx + 0x10]
+1444b099b: 48 8b c8                    	mov	rcx, rax
+1444b099e: 41 ff 91 88 00 00 00        	call	qword ptr [r9 + 0x88]
+1444b09a5: 48 8b cb                    	mov	rcx, rbx
+1444b09a8: e8 63 73 07 fe              	call	0x142527d10 <?StopProfilerCapture@SoundEngine@AK@@YA?AW4AKRESULT@@XZ+0x2273c50>
+1444b09ad: 48 8b 5c 24 40              	mov	rbx, qword ptr [rsp + 0x40]
+1444b09b2: 48 8b 74 24 48              	mov	rsi, qword ptr [rsp + 0x48]
+1444b09b7: 48 83 c4 30                 	add	rsp, 0x30
+1444b09bb: 5f                          	pop	rdi
