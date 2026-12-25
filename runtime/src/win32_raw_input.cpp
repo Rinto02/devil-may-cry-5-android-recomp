@@ -183,7 +183,7 @@ void raw_input_emit_keyboard(uint64_t hwnd,uint16_t vk,uint16_t make_code,bool d
     const uint32_t message=down?WM_KEYDOWN:WM_KEYUP;
     std::memcpy(payload,&make_code,2);std::memcpy(payload+2,&flags,2);
     std::memcpy(payload+6,&vk,2);std::memcpy(payload+8,&message,4);
-    std::memcpy(payload+12,&repeat,2);
+    (void)repeat;  // RAWKEYBOARD has no repeat-count field.
     handle=add_record(RIM_TYPEKEYBOARD,kKeyboard,0,payload,sizeof(payload));
     target=reg.target?reg.target:hwnd;
   }
@@ -196,8 +196,10 @@ void raw_input_emit_mouse(uint64_t hwnd,int32_t x,int32_t y,uint16_t button_flag
     std::lock_guard<std::mutex> lock(g_raw_mutex);
     if(!has_registration(1,2,reg)) return;
     uint8_t payload[24]{};
-    std::memcpy(payload,&button_flags,2);std::memcpy(payload+2,&button_data,2);
-    std::memcpy(payload+4,&buttons,4);std::memcpy(payload+8,&x,4);std::memcpy(payload+12,&y,4);
+    const uint16_t mouse_flags=0;  // relative movement
+    std::memcpy(payload,&mouse_flags,2);
+    std::memcpy(payload+4,&button_flags,2);std::memcpy(payload+6,&button_data,2);
+    std::memcpy(payload+8,&buttons,4);std::memcpy(payload+12,&x,4);std::memcpy(payload+16,&y,4);
     handle=add_record(RIM_TYPEMOUSE,kMouse,0,payload,sizeof(payload));
     target=reg.target?reg.target:hwnd;
   }
