@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Owner-local staged lift pipeline. Generated code stays on this device.
 # Usage: bash tools/lift_pipeline.sh ./DevilMayCry5.exe
-# Env: CHUNK=1000 MAX_CHUNKS=10 CHUNK_TIMEOUT=600 LIFT_OUT=~/dmc5-lift-local
+# Env: CHUNK=1000 MAX_CHUNKS=all WORKERS=8 CHUNK_TIMEOUT=600 LIFT_OUT=~/dmc5-lift-local
 # Resume: rerun same command; finished stages/chunks are skipped.
 set -uo pipefail
 EXE="${1:?usage: lift_pipeline.sh <DevilMayCry5.exe>}"
@@ -13,7 +13,7 @@ if [ "${DMC5_LIFT_SKIP_SHA:-0}" != 1 ]; then
   echo "SHA OK $GOT"
 fi
 OUT="${LIFT_OUT:-$HOME/dmc5-lift-local}"; mkdir -p "$OUT/generated" "$OUT/logs"
-CHUNK="${CHUNK:-1000}"; MAX_CHUNKS="${MAX_CHUNKS:-10}"; CHUNK_TIMEOUT="${CHUNK_TIMEOUT:-600}"
+CHUNK="${CHUNK:-1000}"; MAX_CHUNKS="${MAX_CHUNKS:-100000}"; CHUNK_TIMEOUT="${CHUNK_TIMEOUT:-600}"; WORKERS="${WORKERS:-8}"
 STOP_REASON=""
 # Log-only status (owner order 2026-12-25: no RAM/thermal guard).
 # Never stops the pipeline; RAM/temp are recorded for visibility only.
@@ -65,35 +65,65 @@ if [ ! -s "$OUT/funcs.txt" ]; then
   [ $rc -eq 0 ] && [ -s "$OUT/funcs.txt" ] || { echo "FAIL: disasm64 rc=$rc, see $OUT/logs/disasm.log"; exit 1; }
 else echo "[stage 2/3] funcs.txt exists, skip"; fi
 TOTAL_FUNCS=$(wc -l < "$OUT/funcs.txt"); echo "catalog functions: $TOTAL_FUNCS"
-echo "[stage 3/3] lift chunks of $CHUNK, max $MAX_CHUNKS this run..."
+echo "[stage 3/3] lift chunks of $CHUNK, workers=$WORKERS, max $MAX_CHUNKS this run..."
 rm -f "$OUT"/chunk-*
 split -l "$CHUNK" -d -a 4 "$OUT/funcs.txt" "$OUT/chunk-"
-done_this_run=0; done_total=0
 total_chunks=$(( (TOTAL_FUNCS + CHUNK - 1) / CHUNK ))
 split_count=$(ls "$OUT"/chunk-* 2>/dev/null | wc -l)
-echo "chunks_total=$total_chunks (split files=$split_count, chunk_size=$CHUNK)"
+echo "chunks_total=$total_chunks (split files=$split_count, chunk_size=$CHUNK, workers=$WORKERS)"
 [ "$split_count" -eq "$total_chunks" ] || echo "WARN: split count != computed total"
+log_status
+# Pending = chunks without generated output (resume), capped by MAX_CHUNKS.
+PENDING="$OUT/logs/pending.txt"; : > "$PENDING"
+initial_done=0; queued=0
 for cf in "$OUT"/chunk-*; do
   [ -f "$cf" ] || continue
-  base=$(basename "$cf"); out_c="$OUT/generated/$base.c"
-  if [ -s "$out_c" ]; then done_total=$((done_total+1)); continue; fi
-  if [ "$done_this_run" -ge "$MAX_CHUNKS" ]; then
-    STOP_REASON="max_chunks_reached max=$MAX_CHUNKS"; break; fi
-  log_status
-  addrs=$(awk '{print $1}' "$cf" | tr '\n' ' ')
+  base=$(basename "$cf")
+  if [ -s "$OUT/generated/$base.c" ]; then initial_done=$((initial_done+1)); continue; fi
+  if [ "$queued" -lt "$MAX_CHUNKS" ]; then echo "$cf" >> "$PENDING"; queued=$((queued+1)); fi
+done
+echo "progress: chunks $initial_done/$total_chunks done, $queued queued this run (workers=$WORKERS)"
+export OUT EXE LIFT CHUNK CHUNK_TIMEOUT
+export TOTAL_CHUNKS="$total_chunks" INITIAL_DONE="$initial_done"
+export START_EPOCH=$(date +%s)
+rm -f "$OUT"/logs/chunk-*.fail
+# Parallel chunk lift: each worker is one lift64_cpu invocation writing
+# its own generated/<chunk>.c + log; failures leave a .fail marker and
+# do not stop sibling chunks. Rerun resumes only missing chunks.
+xargs -a "$PENDING" -P "$WORKERS" -I{} bash -c '
+  cf="$1"; base=$(basename "$cf"); out_c="$OUT/generated/$base.c"
+  [ -s "$out_c" ] && exit 0
+  addrs=$(awk "{print \$1}" "$cf" | tr "\n" " ")
   echo "lift $base ($(wc -l < "$cf") funcs)..."
   # shellcheck disable=SC2086
   timeout "$CHUNK_TIMEOUT" python3 "$LIFT" "$EXE" "$OUT/funcs.txt" "$out_c" $addrs \
     > "$OUT/logs/$base.log" 2>&1
   rc=$?
   if [ $rc -ne 0 ] || [ ! -s "$out_c" ]; then
-    echo "FAIL: lift $base rc=$rc, see $OUT/logs/$base.log"; rm -f "$out_c"
-    STOP_REASON="lift_fail chunk=$base rc=$rc log=$OUT/logs/$base.log"; break
+    echo "FAIL: lift $base rc=$rc, see $OUT/logs/$base.log"
+    rm -f "$out_c"; echo "$rc" > "$OUT/logs/$base.fail"; exit 1
   fi
-  done_this_run=$((done_this_run+1)); done_total=$((done_total+1))
-  echo "progress: chunks $done_total/$total_chunks (this run +$done_this_run)"
-done
+  done_files=$(ls "$OUT"/generated/chunk-*.c 2>/dev/null | wc -l)
+  elapsed=$(( $(date +%s) - START_EPOCH )); [ "$elapsed" -lt 1 ] && elapsed=1
+  done_run=$(( done_files - INITIAL_DONE )); [ "$done_run" -lt 1 ] && done_run=1
+  rate=$(( done_run * CHUNK * 60 / elapsed ))
+  remaining=$(( TOTAL_CHUNKS - done_files ))
+  eta=$(( elapsed * remaining / done_run ))
+  echo "progress: chunks $done_files/$TOTAL_CHUNKS rate=~${rate} func/min eta=~${eta}s elapsed=${elapsed}s"
+' _ {} || true
+done_total=$(ls "$OUT"/generated/chunk-*.c 2>/dev/null | wc -l)
+failed=$(ls "$OUT"/logs/chunk-*.fail 2>/dev/null | wc -l)
+elapsed_total=$(( $(date +%s) - START_EPOCH )); [ "$elapsed_total" -lt 1 ] && elapsed_total=1
+done_run=$(( done_total - initial_done ))
+if [ "$done_run" -gt 0 ]; then
+  echo "rate: ~$(( done_run * CHUNK * 60 / elapsed_total )) func/min this run (${elapsed_total}s, workers=$WORKERS)"
+fi
 echo "chunks done $done_total/$total_chunks, catalog funcs $TOTAL_FUNCS"
+if [ "$failed" -gt 0 ]; then
+  STOP_REASON="lift_fail failed_chunks=$failed logs=$OUT/logs/*.fail"
+elif [ "$done_total" -lt "$total_chunks" ]; then
+  STOP_REASON="max_chunks_reached max=$MAX_CHUNKS"
+fi
 python3 "$(dirname "$0")/lift_summary.py" "$OUT/generated" "$OUT/lift-summary.json"
 [ -z "$STOP_REASON" ] && STOP_REASON="complete"
 python3 - "$OUT" "$done_total" "$total_chunks" "$TOTAL_FUNCS" "$STOP_REASON" "$CHUNK" <<'PY'
@@ -106,5 +136,5 @@ json.dump(s,open(p,'w'),indent=2); print(json.dumps(s))
 PY
 echo "stop_reason: $STOP_REASON"
 echo "DONE send ONLY: $OUT/insn-counts.json $OUT/lift-summary.json"
-echo "Resume/continue: rerun same command (MAX_CHUNKS=$MAX_CHUNKS per run)"
+echo "Resume/continue: rerun same command (workers=$WORKERS, finished chunks skipped)"
 case "$STOP_REASON" in lift_fail*) exit 3;; esac

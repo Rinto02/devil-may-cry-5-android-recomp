@@ -18,14 +18,29 @@ cat > "$T/pc/tools/lift64_cpu.py" <<'PY'
 import sys
 pe,funcs,out=sys.argv[1],sys.argv[2],sys.argv[3]; addrs=sys.argv[4:]
 assert addrs, 'chunk addresses required'
+import fcntl,os,time
+lockp=os.path.join(os.path.dirname(out),'..','conc.lock')
+def bump(delta):
+    with open(lockp,'a+') as lf:
+        fcntl.flock(lf,fcntl.LOCK_EX); lf.seek(0)
+        cur,mx=(lf.read().split()+['0','0'])[:2]; cur=int(cur)+delta; mx=max(int(mx),cur)
+        lf.seek(0); lf.truncate(); lf.write('%d %d'%(cur,mx))
+bump(1); time.sleep(0.3); bump(-1)
 with open(out,'w') as f:
     for a in addrs: f.write('func_%s RECOMP_TODO unresolved\n' % a[2:])
 PY
 printf 'MZ fake' > "$T/fake.exe"
 mkdir -p "$T/out"; echo '{"vex_ymm_zmm":0}' > "$T/out/insn-counts.json"
 run() { DMC5_LIFT_SKIP_SHA=1 LIFT_OUT="$T/out" PCRECOMP_DIR="$T/pc" \
-  MIN_FREE_MB="${MIN_FREE_MB:-0}" CHUNK=10 MAX_CHUNKS=2 bash "$ROOT/tools/lift_pipeline.sh" "$T/fake.exe"; }
+  MIN_FREE_MB="${MIN_FREE_MB:-0}" CHUNK=10 MAX_CHUNKS=2 WORKERS=2 bash "$ROOT/tools/lift_pipeline.sh" "$T/fake.exe"; }
 run > "$T/run1.log"; grep -q 'chunks done 2/3' "$T/run1.log"
+grep -q 'workers=2' "$T/run1.log"; grep -q 'rate=~' "$T/run1.log"
+python3 - "$T/out/conc.lock" <<'PYC'
+import sys
+cur,mx=open(sys.argv[1]).read().split()
+assert int(mx)>=2, ('chunks did not run in parallel',cur,mx)
+print('lift pipeline parallel: max concurrency',mx)
+PYC
 run > "$T/run2.log"; grep -q 'chunks done 3/3' "$T/run2.log"
 python3 - "$T/out/lift-summary.json" <<'PY'
 import json,sys
