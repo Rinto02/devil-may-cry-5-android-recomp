@@ -119,7 +119,7 @@ def build_pe():
 def test_instruction_census_excludes_bind():
     pe = census_mod.PE(build_pe())
     text_sec = next(s for s in pe.sections if s["name"] == ".text")
-    bind_code = b"\\x90\\x90\\xc3"
+    bind_code = bytes.fromhex("9090c3")
     bind_offset = len(pe.data)
     pe.data += bind_code
     pe.sections.append(dict(
