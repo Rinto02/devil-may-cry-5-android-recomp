@@ -215,7 +215,7 @@ int64_t sbumpc_impl(GuestCtx& c, uint64_t self, int elem) {
   if (v >= 0) buf(self).gptr += elem;
   return v;
 }
-void s_buf_ctor(GuestCtx& c) { Buf& b = buf(c.gpr[RCX]); b.eback=b.gptr=b.egptr=b.pbase=b.pptr=b.epptr=0; buf_init_guest(c, c.gpr[RCX]); if (c.identity_mem) dump_obj("streambuf", c.gpr[RCX], 14); c.gpr[RAX] = c.gpr[RCX]; }
+void s_buf_ctor(GuestCtx& c) { Buf& b = buf(c.gpr[RCX]); b.eback=b.gptr=b.egptr=b.pbase=b.pptr=b.epptr=0; buf_init_guest(c, c.gpr[RCX]); if (c.identity_mem) dump_obj("streambuf", c.gpr[RCX], 20); c.gpr[RAX] = c.gpr[RCX]; }
 void s_buf_dtor(GuestCtx& c) {
   std::lock_guard<std::mutex> g(g_m);
   auto it = g_bufs.find(c.gpr[RCX]);
@@ -321,7 +321,15 @@ void s_stream_ctor(GuestCtx& c) {  // (streambuf*, bool _MostDerived)
       (unsigned long long)sb, (unsigned long long)c.gpr[8],
       (unsigned long long)vb_before, (unsigned long long)rd64g(c, self),
       (unsigned long long)ios_at, (unsigned long long)g_last_ios_ctor);
-  if (ios_at) ios_init_guest(c, ios_at, sb);
+  if (ios_at) {
+    ios_init_guest(c, ios_at, sb);
+    wr64g(c, ios_at + 0x48, sb);  // _Mystrbuf explicit (dump was pre-ctor)
+    std::fprintf(stderr,
+        "checkpoint msvcp_mystrbuf ios=0x%llx sb=0x%llx readback=0x%llx\n",
+        (unsigned long long)ios_at, (unsigned long long)sb,
+        (unsigned long long)rd64g(c, ios_at + 0x48));
+    if (c.identity_mem) dump_obj("basic_ios_after_stream_ctor", ios_at, 12);
+  }
   Ios& i = ios(self); i = Ios(); i.rdbuf = sb;  // host alias by stream this
   if (ISTREAM) wr64g(c, self + 8, 0);           // _Chcount
   c.gpr[RAX] = self;
