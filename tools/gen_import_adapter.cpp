@@ -76,6 +76,21 @@ extern "C" void recomp_call_import(void *cpu_ptr, int index) {
   ctx.identity_mem = true;  // guest_write must reach real VAs
   ctx.mem_size = (size_t)(1ULL << 48);  // identity: stack/image/host VAs
   ctx.bump = 0x150000000ULL;              // guest heap above image
+  // Win64 call frame: generated call pushed the return address, so
+  // [rsp] is that return address and stack args sit at rsp+0x28.
+  // The shim is the callee: like a guest ret it must pop the return
+  // address and preserve callee-saved regs (rbx,rbp,rsi,rdi,r12-15,
+  // xmm6-15). Not popping leaked rsp by 8 per import; on device
+  // three MSVCP ctor imports shifted rsp by 0x18, the wostringstream
+  // epilogue popped rbx from a zero slot, and the caller faulted
+  // mov (%rbx) with rbx=0 (guest_rip 0x1424a43be).
+  const uint64_t entry_rsp = cpu->gpr[4];
+  uint64_t saved_gpr[16];
+  std::memcpy(saved_gpr, cpu->gpr, sizeof saved_gpr);
+  uint8_t saved_xmm[10][16];
+  for (int i = 0; i < 10; i++) std::memcpy(saved_xmm[i], cpu->xmm[6 + i], 16);
+  uint64_t ret_addr = 0;
+  if (entry_rsp) std::memcpy(&ret_addr, (const void *)(uintptr_t)entry_rsp, 8);
   try {
     b.fn(ctx);
   } catch (const dmc5rt::GuestExit &e) {
@@ -86,6 +101,15 @@ extern "C" void recomp_call_import(void *cpu_ptr, int index) {
   }
   std::memcpy(cpu->gpr, ctx.gpr, sizeof cpu->gpr);
   for (int i = 0; i < 16; i++) std::memcpy(cpu->xmm[i], ctx.ymm[i], 16);
+  if (ctx.gpr[4] == entry_rsp) {
+    // Normal return (longjmp-style shims move rsp themselves and
+    // keep their restored callee-saved regs; leave those alone).
+    static const int kCalleeSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
+    for (int r : kCalleeSaved) cpu->gpr[r] = saved_gpr[r];
+    for (int i = 0; i < 10; i++) std::memcpy(cpu->xmm[6 + i], saved_xmm[i], 16);
+    cpu->gpr[4] = entry_rsp + 8;  // pop return address, like ret
+    if (ret_addr) cpu->rip = ret_addr;
+  }
 }
 
 // Synthetic dispatch VA for a shim by name (vtable slots): route_special

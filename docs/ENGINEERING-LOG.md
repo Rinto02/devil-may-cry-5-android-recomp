@@ -337,3 +337,20 @@ widths semantics incl. inconsistent idiv sign-extension, 7 #DE
 abort cases, pmulld mem forms, idempotence, stamp scope — PASS.
 Device rerun pending: no re-lift, compile_generated.sh recompiles
 only changed chunks; D4 not complete, title/boot not claimed.
+
+## 2026-12-25 import call frame: shim never popped return address
+Device: caller 0x1424a7070 lea rdx,[rsp+0x20] (valid int*), callee
+0x1424a4380 mov rbx,rdx, nested wostringstream ctor, then fault
+mov (%rbx) guest_rip 0x1424a43be rbx=0; fault rsp 0x18 below the
+expected frame. Root cause: generated call push64(return) +
+dispatch, guest ret pops it, but the import adapter returned
+without popping -- rsp leaked 8 per import. Three MSVCP ctor
+imports = 0x18 shift, epilogue pop rbx read a zero slot. Fix in
+gen_import_adapter: normal shim return pops the return address
+(rsp=entry+8, rip=return) and restores callee-saved rbx/rbp/rsi/
+rdi/r12-15/xmm6-15; longjmp-style shims that move rsp themselves
+keep their restored state. Mock asserts rsp/rbx preservation.
+Also todo_count excluded postprocess div/idiv #DE guard text
+(464 -> 4072 inflation); guards counted separately as
+todo_guard_count in compile/lift summaries. Device rerun pending
+(link only, no recompile); D4 not complete, title/boot not claimed.

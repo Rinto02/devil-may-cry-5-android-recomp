@@ -272,8 +272,15 @@ for lp in glob.glob(os.path.join(out, 'compile-logs', 'chunk-*.log')):
             if re.search(rx, line):
                 kinds[name] += 1
                 break
+# Guard RECOMP_TODOs inserted by postprocess (div/idiv #DE checks)
+# are implemented semantics, not untranslated TODOs; counting them
+# inflated todo_count 464 -> 4072 on device. Count only real ones.
+GUARD = re.compile(r'RECOMP_TODO\([^)]*"(?:i?div\d*: )?(?:divide by zero|quotient overflow)"\)')
+todo_guard = 0
 for cf in glob.glob(os.path.join(out, 'generated', 'chunk-*.c')):
     t = open(cf, errors='ignore').read()
+    todo_guard += len(GUARD.findall(t))
+    t = GUARD.sub('', t)
     todo_total += t.count('RECOMP_TODO') + len(re.findall(r'\bTODO\b', t))
     for m in re.findall(r'RECOMP_TODO[^\n]{0,60}', t):
         key = re.sub(r'[^A-Za-z_ ]', '', m).strip()[:40] or 'RECOMP_TODO'
@@ -283,6 +290,7 @@ s = {
  'chunks_compiled': len(obj),
  'chunks_failed': len(fails),
  'todo_count': todo_total,
+ 'todo_guard_count': todo_guard,
  'todo_kinds_top': dict(todo_kinds.most_common(20)),
  'error_kinds': dict(kinds.most_common()),
  'flags_signature': flags_sig,

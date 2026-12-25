@@ -11,7 +11,17 @@ void L_000144494c50(void *cpu) { (void)cpu; }
 void sub_144492134(void *cpu) {
   RECOMP_TODO(div);
   dispatch(cpu, 0x144494c50ULL); /* supplement symbol via self handle */
-  dispatch(cpu, 0x7f1000000000ULL); /* synthetic import slot 0 */
+  /* Import call frame: generated call pushes return address; the
+   * shim callee must pop it and preserve callee-saved rbx. Leaking
+   * rsp by 8/import shifted epilogue pops on device (rbx=0 fault). */
+  {
+    unsigned long long *g = (unsigned long long *)cpu; /* rax rcx rdx rbx rsp */
+    unsigned long long rsp0 = g[4];
+    g[3] = 0x1122334455667788ULL;
+    g[4] -= 8; *(unsigned long long *)g[4] = 0x144492200ULL;
+    dispatch(cpu, 0x7f1000000000ULL); /* synthetic import slot 0 */
+    if (g[4] != rsp0 || g[3] != 0x1122334455667788ULL) __builtin_trap();
+  }
   /* streambuf vtable underflow slot: synthetic VA must name underflow,
    * not whichever IAT binding overwrote its index (device dispatch #22) */
   dispatch(cpu, ((unsigned long long *)recomp_data_import(
