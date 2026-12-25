@@ -54,6 +54,7 @@ int main() {
   // Device-info structure and UTF-16 device name.
   auto info=find_shim("user32.dll","GetRawInputDeviceInfoW");assert(info);
   assert(guest_write(c,0x2400,uint32_t{32}));
+  assert(guest_write(c,0x2500,uint32_t{32}));
   c.gpr[RCX]=0x71000001ull;c.gpr[RDX]=RIDI_DEVICEINFO;
   c.gpr[8]=0x2400;c.gpr[9]=0x2500;info(c);
   assert(c.gpr[RAX]==32);
