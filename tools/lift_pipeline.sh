@@ -15,10 +15,12 @@ fi
 OUT="${LIFT_OUT:-$HOME/dmc5-lift-local}"; mkdir -p "$OUT/generated" "$OUT/logs"
 CHUNK="${CHUNK:-1000}"; MAX_CHUNKS="${MAX_CHUNKS:-10}"; CHUNK_TIMEOUT="${CHUNK_TIMEOUT:-600}"
 STOP_REASON=""
-guard() {
+# Log-only status (owner order 2026-12-25: no RAM/thermal guard).
+# Never stops the pipeline; RAM/temp are recorded for visibility only.
+log_status() {
   local avail_kb avail_mb temp_mc=0 temp_zone=none z v
-  avail_kb=$(awk '/MemAvailable/{print $2}' /proc/meminfo 2>/dev/null || echo 9999999)
-  avail_mb=$(( ${avail_kb:-9999999} / 1024 ))
+  avail_kb=$(awk '/MemAvailable/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  avail_mb=$(( ${avail_kb:-0} / 1024 ))
   for z in /sys/class/thermal/thermal_zone*/temp; do
     v=$(cat "$z" 2>/dev/null || echo 0)
     case "$v" in ''|*[!0-9-]*) continue;; esac
@@ -26,15 +28,7 @@ guard() {
     if [ "$v" -gt "$temp_mc" ] && [ "$v" -lt 150000 ]; then
       temp_mc=$v; temp_zone=$(basename "$(dirname "$z")"); fi
   done
-  echo "guard: MemAvailable=${avail_mb}MB (min ${MIN_FREE_MB:-800}MB) temp_max=${temp_mc}mC zone=$temp_zone (max 40000mC)" | tee -a "$OUT/logs/guard.log"
-  if [ "$avail_mb" -lt "${MIN_FREE_MB:-800}" ]; then
-    STOP_REASON="guard_ram avail_mb=$avail_mb min_mb=${MIN_FREE_MB:-800}"
-    echo "STOP: $STOP_REASON. Close apps, rerun same command to resume."
-    return 1; fi
-  if [ "$temp_mc" -gt 40000 ]; then
-    STOP_REASON="guard_thermal temp_mc=$temp_mc zone=$temp_zone max_mc=40000"
-    echo "STOP: $STOP_REASON. Cool phone, rerun same command to resume."
-    return 1; fi
+  echo "status: MemAvailable=${avail_mb}MB temp_max=${temp_mc}mC zone=$temp_zone (log only, no guard)" | tee -a "$OUT/logs/status.log"
   return 0
 }
 if [ ! -s "$OUT/insn-counts.json" ]; then
@@ -63,7 +57,7 @@ DIS=$(find "$PC" -name 'disasm64.py' | head -1); LIFT=$(find "$PC" -name 'lift64
 # Verified rev 8988811: disasm64.py IMAGE [-o catalog.json] [--funcs-txt funcs.txt]
 # lift64_cpu.py PE FUNCS_TXT OUT_C [ADDR_HEX ...] (no flags)
 if [ ! -s "$OUT/funcs.txt" ]; then
-  guard || exit 3
+  log_status
   echo "[stage 2/3] disasm64 catalog (can take minutes)..."
   timeout "$CHUNK_TIMEOUT" python3 "$DIS" "$EXE" -o "$OUT/catalog.json" \
     --funcs-txt "$OUT/funcs.txt" > "$OUT/logs/disasm.log" 2>&1
@@ -85,7 +79,7 @@ for cf in "$OUT"/chunk-*; do
   if [ -s "$out_c" ]; then done_total=$((done_total+1)); continue; fi
   if [ "$done_this_run" -ge "$MAX_CHUNKS" ]; then
     STOP_REASON="max_chunks_reached max=$MAX_CHUNKS"; break; fi
-  guard || break
+  log_status
   addrs=$(awk '{print $1}' "$cf" | tr '\n' ' ')
   echo "lift $base ($(wc -l < "$cf") funcs)..."
   # shellcheck disable=SC2086
@@ -113,4 +107,4 @@ PY
 echo "stop_reason: $STOP_REASON"
 echo "DONE send ONLY: $OUT/insn-counts.json $OUT/lift-summary.json"
 echo "Resume/continue: rerun same command (MAX_CHUNKS=$MAX_CHUNKS per run)"
-case "$STOP_REASON" in guard_*|lift_fail*) exit 3;; esac
+case "$STOP_REASON" in lift_fail*) exit 3;; esac

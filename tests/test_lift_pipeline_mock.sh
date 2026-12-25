@@ -37,19 +37,18 @@ assert s['stop_reason']=='complete' and s['chunk_size']==10, s
 print('lift pipeline mock: ok', s)
 PY
 
-# Guard-stop regression: total must stay 3 (not 1), reason logged, rc=3.
+# No-guard regression (owner order): absurd MIN_FREE_MB must NOT stop
+# the pipeline; RAM/temp are log-only. MAX_CHUNKS=2 caps this run.
 rm -rf "$T/out/generated"; mkdir -p "$T/out/generated"
-set +e
-MIN_FREE_MB=999999999 run > "$T/run3.log"; rc=$?
-set -e
-[ "$rc" -eq 3 ] || { echo "guard rc=$rc want 3"; cat "$T/run3.log"; exit 1; }
-grep -q 'chunks done 0/3' "$T/run3.log"
-grep -q 'guard: MemAvailable=' "$T/run3.log"
-python3 - "$T/out/lift-summary.json" <<'PY'
+MIN_FREE_MB=999999999 run > "$T/run3.log"
+grep -q 'chunks done 2/3' "$T/run3.log"
+grep -q 'status: MemAvailable=' "$T/run3.log"
+! grep -q 'STOP: guard' "$T/run3.log"
+python3 - "$T/out/lift-summary.json" <<'PY2'
 import json,sys
 s=json.load(open(sys.argv[1]))
-assert s['chunks_done']==0 and s['chunks_total']==3, s
+assert s['chunks_done']==2 and s['chunks_total']==3, s
 assert s['catalog_functions']==25, s
-assert s['stop_reason'].startswith('guard_ram'), s
-print('lift pipeline guard-stop: ok', s)
-PY
+assert not s['stop_reason'].startswith('guard'), s
+print('lift pipeline no-guard: ok', s)
+PY2

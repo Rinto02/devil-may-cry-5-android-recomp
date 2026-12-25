@@ -98,7 +98,7 @@ Phase B — M1/M2 qualification:
 - ✅ Staged lift pipeline (`tools/lift_pipeline.sh`): disasm64 catalog
   (`-o/--funcs-txt`, flags verified rev `8988811`) → chunked
   `lift64_cpu.py PE funcs.txt out.c ADDR...`, 1000 funcs/chunk,
-  10 chunks/run, 600s/chunk timeout, RAM<800MB / >40C guard, resume
+  10 chunks/run, 600s/chunk timeout, RAM/temp log-only (no guard, owner order), resume
   skips finished chunks, summary TODO/unresolved/chunks. Mock test CI.
   Real disasm+lift run on owner phone ⬜
 - ⬜ Caller-path tracing (`path_class` still unknown for all imports)

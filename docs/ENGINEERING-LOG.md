@@ -95,3 +95,12 @@ every check (`logs/guard.log`), summary carries `stop_reason`
 `chunk_size`, guard/lift-fail exits 3 after writing summary, resume
 unchanged (finished chunks skipped). Mock test covers guard-stop
 (total stays 3, rc=3, reason logged) + resume + complete.
+
+### Lift pipeline guard removed (2026-12-25)
+
+Owner order "Guard e uthai dao": RAM/thermal guard removed entirely
+from `tools/lift_pipeline.sh` after SoC zone48 67C tripped the 40C
+battery threshold. `log_status()` records MemAvailable + max thermal
+zone to `logs/status.log` only and never stops; `stop_reason` is now
+lift_fail/max_chunks_reached/complete. Mock test: absurd MIN_FREE_MB
+no longer stops (2/3 chunks, rc=0). Nothing deleted.
