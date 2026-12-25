@@ -169,3 +169,18 @@ runtime shim sources linked into libdmc5gen.so. Mocks: synthetic PE
 image+import+entry-return, supplement scan/lift/compile. Next owner
 run: supplement, then ENTRY_CALL=1 EXE=... link_entry; deeper trace
 is the next evidence.
+
+## 2026-12-25 supplement compile + dlopen __android_log_print fix
+Owner phone: supplement scan missing=1175, supp-0000/0001 compile
+FAIL; link rc=0 but dlopen fail 'cannot locate symbol
+__android_log_print'. Root causes: supplement compile lacked the
+pcrecomp header include dirs compile_generated.sh adds (generated C
+includes cpu64.h by bare name), and Termux clang defines
+__ANDROID__ so runtime log.cpp needs -llog at link. Fixes:
+supplement reuses compile_generated includes/flags/stamp, compiles
+via .tmp (no partial .o skip), round>1 chunk prefix, prints compile
+log tails and writes supp-summary.json with error_kinds/log_tails
+even on failure; link_entry tries -llog combos first with host
+fallthrough, summary gains link_extra_libs/link_log_tail; empty
+include-dir guard in both compile scripts. Mocks: cpu64.h include,
+broken-header fail summary, link fallthrough. Device rerun pending.

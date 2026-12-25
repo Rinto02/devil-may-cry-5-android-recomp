@@ -30,7 +30,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # Include dirs: runtime headers + any pcrecomp headers (owner-local).
 INCLUDES="-I$ROOT/runtime/include -I$GEN -I$OUT"
 if [ -d "$OUT/pcrecomp" ]; then
-  while IFS= read -r d; do INCLUDES="$INCLUDES -I$d"; done <<EOF
+  while IFS= read -r d; do [ -n "$d" ] && INCLUDES="$INCLUDES -I$d"; done <<EOF
 $(find "$OUT/pcrecomp" -name '*.h' -exec dirname {} \; 2>/dev/null | sort -u | head -20)
 EOF
 fi

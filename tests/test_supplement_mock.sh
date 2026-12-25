@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/obj" "$TMP/generated" "$TMP/pcrecomp/tools/lift"
+mkdir -p "$TMP/obj" "$TMP/generated" "$TMP/pcrecomp/tools/lift" \
+  "$TMP/pcrecomp/runtime/recomp64_cpu"
+# Generated C includes cpu64.h by bare name (as real lift output
+# does); supplement compile must add pcrecomp header dirs like
+# compile_generated.sh or it fails 'cpu64.h file not found'.
+printf '#define SUPP_CPU64_OK 1\n' > "$TMP/pcrecomp/runtime/recomp64_cpu/cpu64.h"
 cat > "$TMP/generated/chunk-0000.c" <<'EOF2'
 void dispatch(void *cpu, unsigned long long t);
 void L_000144492134(void *cpu) { dispatch(cpu, 0x144494c50ULL); }
@@ -13,8 +18,10 @@ cat > "$TMP/pcrecomp/tools/lift/lift64_cpu.py" <<'PY'
 import sys
 out, addrs = sys.argv[3], sys.argv[4:]
 with open(out, 'w') as f:
+    f.write('#include "cpu64.h"\n')
     for a in addrs:
-        f.write('void L_%012x(void *cpu) { (void)cpu; }\n' % int(a, 16))
+        f.write('void L_%012x(void *cpu) { (void)cpu; '
+                'int ok = SUPP_CPU64_OK; (void)ok; }\n' % int(a, 16))
 PY
 # Minimal PE for pdata size lookup (no exception dir).
 python3 - "$TMP/fake.exe" <<'PY'
@@ -33,4 +40,32 @@ import json, sys
 s = json.load(open(sys.argv[1]))
 assert s['missing'] == 0 and s['supp_objects'] >= 1, s
 print('supplement mock OK', s)
+PY
+# Failure case: broken supp C must exit nonzero, print the compile
+# log tail, and still write supp-summary.json with error kinds.
+TMP2=$(mktemp -d); trap 'rm -rf "$TMP" "$TMP2"' EXIT
+mkdir -p "$TMP2/obj" "$TMP2/generated" "$TMP2/pcrecomp/tools/lift"
+cp "$TMP/generated/chunk-0000.c" "$TMP2/generated/"
+cp "$TMP/obj/chunk-0000.o" "$TMP2/obj/"
+cp "$TMP/funcs.txt" "$TMP/fake.exe" "$TMP2/"
+cat > "$TMP2/pcrecomp/tools/lift/lift64_cpu.py" <<'PY'
+import sys
+out, addrs = sys.argv[3], sys.argv[4:]
+with open(out, 'w') as f:
+    f.write('#include "no_such_header_xyz.h"\n')
+    for a in addrs:
+        f.write('void L_%012x(void *cpu) { (void)cpu; }\n' % int(a, 16))
+PY
+if LIFT_OUT="$TMP2" PCRECOMP_DIR="$TMP2/pcrecomp" \
+     bash tools/supplement_lift.sh "$TMP2/fake.exe" > "$TMP2/out.txt" 2>&1; then
+  echo "FAIL: broken supplement compile unexpectedly succeeded"; exit 1
+fi
+grep -q 'no_such_header_xyz.h' "$TMP2/out.txt"
+python3 - "$TMP2/supp-summary.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s['stop_reason'] == 'compile_fail', s
+assert s['error_kinds'].get('missing_header', 0) >= 1, s
+assert s['log_tails'], s
+print('supplement fail-summary mock OK', s['error_kinds'])
 PY

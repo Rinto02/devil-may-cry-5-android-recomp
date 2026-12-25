@@ -52,6 +52,9 @@ python3 - "$TMP/link-summary.json" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
 assert s['link_rc'] == 0, s
+# -llog attempts must fall through on host (no liblog) to a working
+# combo; on Termux the -llog combo wins for __android_log_print.
+assert 'link_extra_libs' in s and 'link_log_tail' in s, s
 assert s['harness_rc'] == '0', s
 log = '\n'.join(s['entry_log'])
 assert 'image_map=ok' in log and 'bound_shims=1' in log, log

@@ -33,16 +33,22 @@ nm -u $OBJS > "$LOG/undefined.txt" 2>/dev/null || true
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CXX="${CXX:-c++}"
-# Shim registry sources (host/Termux-safe subset; vulkan/android-log
-# excluded). Adapter binds synthetic IAT VAs to find_shim().
+# Shim registry sources (host/Termux-safe subset; vulkan excluded).
+# log.cpp uses __android_log_print under __ANDROID__, which Termux
+# clang defines, so the link needs -llog there or dlopen fails with
+# 'cannot locate symbol __android_log_print'. Adapter binds
+# synthetic IAT VAs to find_shim().
 RT_SRC="$ROOT/runtime/src/log.cpp $ROOT/runtime/src/guest.cpp $ROOT/runtime/src/win32_shim.cpp
 $ROOT/runtime/src/msvcp_shim.cpp $ROOT/runtime/src/win32_window.cpp
 $ROOT/runtime/src/shim_batch3.cpp $ROOT/runtime/src/shim_batch4.cpp
 $ROOT/runtime/src/win32_raw_input.cpp $ROOT/runtime/src/input.cpp
 $ROOT/runtime/src/audio.cpp $ROOT/runtime/src/save.cpp
 $ROOT/runtime/src/gen_loader.cpp $ROOT/runtime/src/dx11_vulkan.cpp"
-LINK_RC=1
-for EXTRA in "-latomic" "-latomic -lgcc" "-lgcc" ""; do
+LINK_RC=1; USED_EXTRA=""
+# -llog first (Termux/Android log.cpp), then atomic/emutls variants;
+# host has no liblog, so those attempts fail and fall through.
+for EXTRA in "-llog -latomic" "-llog -latomic -lgcc" "-llog" \
+             "-latomic" "-latomic -lgcc" "-lgcc" ""; do
   # shellcheck disable=SC2086
   if "$CXX" -shared -fPIC -O0 -g0 -w -std=c++17 \
        -I"$ROOT/runtime/include" $OBJS \
@@ -50,10 +56,14 @@ for EXTRA in "-latomic" "-latomic -lgcc" "-lgcc" ""; do
        "$SCRIPT_DIR/gen_image_map.c" \
        "$SCRIPT_DIR/gen_import_adapter.cpp" $RT_SRC \
        -o "$OUT/libdmc5gen.so" -lm -ldl $EXTRA > "$LOG/link.log" 2>&1; then
-    LINK_RC=0; echo "link extra libs: ${EXTRA:-none}"; break
+    LINK_RC=0; USED_EXTRA="$EXTRA"
+    echo "link extra libs: ${EXTRA:-none}"; break
   fi
 done
 echo "link rc=$LINK_RC $([ $LINK_RC -eq 0 ] && echo OK || echo FAIL) lib=$OUT/libdmc5gen.so"
+if [ $LINK_RC -ne 0 ]; then
+  echo "--- tail $LOG/link.log (last attempt)"; tail -15 "$LOG/link.log"
+fi
 # Harness: dlopen, find entry candidate, optional guarded call.
 cat > "$LOG/harness.c" <<'EOF'
 #define _GNU_SOURCE
@@ -129,9 +139,10 @@ if [ $LINK_RC -eq 0 ] && [ -x "$LOG/harness" ]; then
   HARNESS_RC=$?
   cat "$LOG/entry.log"
 fi
-python3 - "$OUT" "$LINK_RC" "$HARNESS_RC" "$ENTRY_RVA" <<'PY'
+python3 - "$OUT" "$LINK_RC" "$HARNESS_RC" "$ENTRY_RVA" "$USED_EXTRA" <<'PY'
 import collections, glob, json, os, re, sys
 out, link_rc, harness_rc, entry_rva = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+used_extra = sys.argv[5] if len(sys.argv) > 5 else ''
 log = os.path.join(out, 'link-logs')
 def read(p):
     try: return open(p, errors='ignore').read()
@@ -161,6 +172,8 @@ s = {
  'entry_rva': '0x'+entry_rva,
  'entry_candidates': entry_cands,
  'link_rc': link_rc,
+ 'link_extra_libs': used_extra,
+ 'link_log_tail': read(os.path.join(log,'link.log')).splitlines()[-15:],
  'harness_rc': harness_rc,
  'entry_log': read(os.path.join(log,'entry.log')).splitlines()[:200],
  'todo_kinds': dict(todo),

@@ -16,6 +16,58 @@ WORKERS="${WORKERS:-8}"; CHUNK="${CHUNK:-1000}"
 CC="${CC:-clang}"; command -v "$CC" >/dev/null || CC=cc
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PC="${PCRECOMP_DIR:-$OUT/pcrecomp}"
+# Same include set as compile_generated.sh: generated C includes
+# pcrecomp headers (cpu64.h, guest-TEB patched) by bare name, so
+# every pcrecomp header dir must be on the path or supp compile
+# fails 'cpu64.h file not found' while chunk compile succeeds.
+INCLUDES="-I$ROOT/runtime/include -I$GEN -I$OUT"
+if [ -d "$PC" ]; then
+  while IFS= read -r d; do [ -n "$d" ] && INCLUDES="$INCLUDES -I$d"; done <<EOF
+$(find "$PC" -name '*.h' -exec dirname {} \; 2>/dev/null | sort -u | head -20)
+EOF
+fi
+FLAGS_SIG="v2 cc=$CC opt=-O0 -fPIC -g0 extra="
+# On failure still write supp-summary.json (error kinds + log tails)
+# so the owner sends one file instead of hunting logs.
+write_fail_summary() {  # $1=stop_reason $2=log-glob
+  python3 - "$OUT" "$1" "$2" <<'PY'
+import collections, glob, json, os, re, sys
+out, reason, pat = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    s = json.load(open(os.path.join(out, 'supp-scan.json')))
+except OSError:
+    s = {}
+kinds = collections.Counter(); tails = {}
+classify = [
+ ('missing_header', r'file not found'),
+ ('undeclared_identifier', r'undeclared identifier|use of undeclared'),
+ ('unknown_type', r'unknown type name'),
+ ('implicit_function', r'implicit declaration of function'),
+ ('conflicting_types', r'conflicting types'),
+ ('inline_asm', r'unknown token in expression|invalid operand'),
+ ('syntax', r'expected .* before|expected expression|expected .;'),
+ ('other_error', r'error:'),
+]
+for lp in sorted(glob.glob(os.path.join(out, 'logs', pat))):
+    lines = open(lp, errors='ignore').read().splitlines()
+    errs = [l for l in lines if 'error:' in l or 'fatal error' in l]
+    if not errs:
+        continue
+    tails[os.path.basename(lp)] = lines[-15:]
+    for line in errs:
+        for name, rx in classify:
+            if re.search(rx, line):
+                kinds[name] += 1
+                break
+s['supp_objects'] = len(glob.glob(os.path.join(out, 'obj', 'supp-*.o')))
+s['error_kinds'] = dict(kinds.most_common())
+s['log_tails'] = tails
+s['stop_reason'] = reason
+json.dump(s, open(os.path.join(out, 'supp-summary.json'), 'w'), indent=2)
+print(json.dumps(s, indent=2))
+PY
+  echo "DONE send ONLY: $OUT/supp-summary.json"
+}
 LIFT=$(find "$PC" -name 'lift64_cpu.py' | head -1)
 [ -n "$LIFT" ] || { echo "FAIL: lift64_cpu.py not found under $PC"; exit 1; }
 [ -s "$OUT/funcs.txt" ] || { echo "FAIL: $OUT/funcs.txt missing (run lift_pipeline first)"; exit 1; }
@@ -94,27 +146,58 @@ PY
   [ "$MISSING" -eq 0 ] && break
   rm -f "$OUT"/suppchunk-*
   split -l "$CHUNK" -d -a 4 "$OUT/supp-missing.txt" "$OUT/suppchunk-"
-  export OUT EXE LIFT
-  ls "$OUT"/suppchunk-* | xargs -P "$WORKERS" -I{} bash -c '
-    cf="$1"; base="supp-$(basename "$cf" | sed "s/suppchunk-//")"
+  # Round>1 chunks get a round prefix: reusing supp-0000 would make
+  # the lift/compile skip checks reuse round-1 code for new targets.
+  SUPP_PREFIX=supp; [ "$round" -gt 1 ] && SUPP_PREFIX="supp-r$round"
+  export OUT EXE LIFT INCLUDES FLAGS_SIG CC SUPP_PREFIX
+  if ! ls "$OUT"/suppchunk-* | xargs -P "$WORKERS" -I{} bash -c '
+    cf="$1"; base="$SUPP_PREFIX-$(basename "$cf" | sed "s/suppchunk-//")"
     out_c="$OUT/generated/$base.c"
-    [ -s "$out_c" ] && [ -s "$OUT/obj/$base.o" ] && exit 0
+    [ -s "$out_c" ] && exit 0
     addrs=$(awk "{print \$1}" "$cf" | tr "\n" " ")
     timeout 600 python3 "$LIFT" "$EXE" "$OUT/funcs-supp.txt" "$out_c" $addrs \
       > "$OUT/logs/$base.log" 2>&1 || { echo "FAIL lift $base"; exit 1; }
     echo "lifted $base"
-  ' _ {} || { echo "FAIL: supplement lift round $round"; exit 1; }
-  # Compile supp chunks -O0 -fPIC (cpu64.h already TEB-patched).
-  ls "$GEN"/supp-*.c | xargs -P "$WORKERS" -I{} bash -c '
+  ' _ {}; then
+    echo "FAIL: supplement lift round $round"
+    for lf in "$LOG"/supp-*.log; do
+      case "$lf" in *-compile.log) continue;; esac
+      echo "--- tail $lf"; tail -15 "$lf"
+    done
+    write_fail_summary lift_fail 'supp-*.log'
+    exit 1
+  fi
+  # Compile supp chunks -O0 -fPIC (cpu64.h already TEB-patched),
+  # same flags/includes/stamp as compile_generated.sh. Skip only
+  # stamp-matching objects; compile via .tmp so a failed compile
+  # never leaves a partial .o that a rerun would skip.
+  if ! ls "$GEN"/supp-*.c | xargs -P "$WORKERS" -I{} bash -c '
     cf="$1"; base=$(basename "$cf" .c)
-    [ -s "$OUT/obj/$base.o" ] && exit 0
-    '"$CC"' -c -O0 -fPIC -g0 -w -ferror-limit=5 \
-      -I"'"$ROOT"'/runtime/include" -I"$OUT/generated" -I"$OUT" \
-      "$cf" -o "$OUT/obj/$base.o" > "$OUT/logs/$base-compile.log" 2>&1 \
-      || { echo "FAIL compile $base (see logs/$base-compile.log)"; exit 1; }
-    printf "v2 cc=%s opt=-O0 -fPIC -g0 extra=\n" "'"$CC"'" > "$OUT/obj/$base.o.flags"
+    if [ -s "$OUT/obj/$base.o" ] && \
+       [ "$(cat "$OUT/obj/$base.o.flags" 2>/dev/null)" = "$FLAGS_SIG" ]; then
+      exit 0
+    fi
+    # shellcheck disable=SC2086
+    "$CC" -c -O0 -fPIC -g0 -w -ferror-limit=20 $INCLUDES \
+      "$cf" -o "$OUT/obj/$base.o.tmp" > "$OUT/logs/$base-compile.log" 2>&1
+    rc=$?
+    if [ $rc -ne 0 ] || [ ! -s "$OUT/obj/$base.o.tmp" ]; then
+      rm -f "$OUT/obj/$base.o.tmp"
+      echo "FAIL compile $base rc=$rc (see logs/$base-compile.log)"
+      exit 1
+    fi
+    mv "$OUT/obj/$base.o.tmp" "$OUT/obj/$base.o"
+    printf "%s\n" "$FLAGS_SIG" > "$OUT/obj/$base.o.flags"
     echo "compiled $base"
-  ' _ {} || { echo "FAIL: supplement compile round $round"; exit 1; }
+  ' _ {}; then
+    echo "FAIL: supplement compile round $round"
+    for lf in "$LOG"/supp-*-compile.log; do
+      grep -q 'error:' "$lf" 2>/dev/null || continue
+      echo "--- tail $lf"; tail -15 "$lf"
+    done
+    write_fail_summary compile_fail 'supp-*-compile.log'
+    exit 1
+  fi
 done
 python3 - "$OUT" <<'PY'
 import glob, json, os, sys
