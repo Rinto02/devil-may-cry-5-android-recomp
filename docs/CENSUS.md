@@ -42,6 +42,110 @@ scan; `--max-insns N` caps it for a quick smoke run.
 | instruction census | VEX/AVX, EVEX/AVX-512, FMA, BMI, x87 counts; lock-prefixed atomics (ARM64 ordering); GS/TLS-TEB accesses; cpuid/rdtsc/syscall sites; direct vs indirect calls/jumps; direct-call targets landing on .pdata starts (function-discovery quality) |
 | gate notes | plain-language readings of the above for the M1 go/no-go |
 
+## Real executable metadata (pinned build)
+
+The first metadata-only report is committed as
+[`census-real-exe.json`](../census-real-exe.json). It was generated from
+the player's own `DevilMayCry5.exe` with `--no-insns`; it contains no
+executable bytes or game assets.
+
+| Identity / PE field | Measured value |
+|---|---:|
+| SHA-256 | `1ba17bb03b4666be03e42fe04f214bea23898765a2d37934da73b045320ac6d5` |
+| File size | 136,837,096 bytes |
+| Format | PE32+ / AMD64 (`0x8664`) |
+| Image base | `0x140000000` |
+| Entry RVA | `0x4492134` |
+| Image size | 139,128,832 bytes |
+| PE subsystem | Windows GUI (2) |
+
+### Section layout
+
+| Section | Virtual size | Raw size | Flags | Entropy |
+|---|---:|---:|---|---:|
+| `.text` | 72,430,823 | 72,431,104 | execute, read, code | 6.226 |
+| `.rdata` | 11,245,584 | 11,246,080 | read | 6.198 |
+| `.data` | 49,724,224 | 47,443,968 | read, write | 4.726 |
+| `.pdata` | 3,235,476 | 3,235,840 | read | 7.056 |
+| `_RDATA` | 54,064 | 54,272 | read | 6.696 |
+| `.rsrc` | 217,456 | 217,600 | read | 5.632 |
+| `.reloc` | 1,962,460 | 1,962,496 | read | 5.454 |
+| `.bind` | 234,056 | 234,056 | execute, read | 7.960 |
+
+There are no writable+executable sections. This rules out that specific
+PE-section characteristic; it does **not** prove that the executable is
+unpacked or that runtime code modification is impossible. The high-entropy
+executable `.bind` section is recorded as metadata only and is excluded
+from instruction scanning. Do not unpack, patch, or bypass it.
+
+### Imports and dependency classification
+
+The report records 539 ordinary imports from 35 DLLs plus 14 delayed
+imports from 2 DLLs: 553 imported functions across 37 DLLs.
+
+| Area | Census evidence | Porting implication |
+|---|---|---|
+| D3D11 / DXGI | `D3D11CreateDevice`; `CreateDXGIFactory1` | D3D11 and DXGI are the measured primary graphics interfaces. Implement only the actually used call surface after tracing callers. |
+| D3D12 | Delayed imports: `D3D12SerializeVersionedRootSignature` and ordinal 101 | D3D12 is present as a delayed dependency; this alone does not show that the game selects the DX12 renderer. |
+| Steam | 12 delayed `steam_api64.dll` imports | Steam initialization, callbacks and interface acquisition need an explicit offline/runtime policy. |
+| Input | DirectInput 8, four XInput ordinals, HID and SetupAPI imports | Gamepad and device enumeration are present; identify ordinal meanings before implementing compatibility functions. |
+| Media Foundation | Five `MFPlat` imports and one `MFReadWrite` import | Media Foundation is part of the dependency surface; identify which media features call it. |
+| Networking | 25 `WS2_32` and 13 `WINHTTP` imports | Socket and HTTP paths exist. Determine which are required for offline campaign operation before designing stubs. |
+| Windows UI / COM | 64 `USER32` imports and 11 COM imports | Window, message/input and COM dependencies need caller-level classification. |
+
+The executable exports 313 named symbols. Many are Wwise `AK` audio
+symbols, but exports are not imported DLL dependencies. No XAudio2 DLL is
+listed in the import tables. The actual audio initialization path therefore
+remains to be established; do not assume an XAudio2 shim is the correct
+backend from this census alone.
+
+### Previously unclassified DLLs
+
+The five DLLs labelled unknown by the census can now be described from
+their imported symbol names:
+
+| DLL | Imported symbols indicate | Remaining question |
+|---|---|---|
+| `CONCRT140.dll` | MSVC Concurrency Runtime concurrent-queue operations | Which engine/job-system paths use these queues, and can they map to the runtime threading model? |
+| `IMM32.dll` | Input Method Manager context association and IME-window lookup | Is text/IME input needed beyond basic game controls? |
+| `IPHLPAPI.DLL` | Adapter-address, adapter-info and interface-entry queries | Are these only network/device discovery or required for online features? |
+| `amd_ags_x64.dll` | AMD AGS initialization, D3D11/D3D12 device hooks, UAV overlap, markers and display mode | Determine whether the game has a safe generic graphics fallback when AGS is absent. |
+| `dbghelp.dll` | Image-directory lookup and symbol initialization/cleanup | Determine whether this is optional diagnostics or a startup dependency. |
+
+These descriptions classify the observed API names; they do not establish
+that every imported function is called or that each DLL is mandatory.
+
+### Loader, relocation and exception metadata
+
+- TLS is present, with zero callbacks and an 8-byte template.
+- The relocation directory has 2,772 blocks and 970,142 entries:
+  968,704 type-10 (DIR64) entries and 1,438 type-0 padding entries.
+- The load-config directory is 256 bytes and contains a security cookie
+  plus Guard CF check/dispatch pointers. The reported Guard CF function
+  count is zero; validate the loader implications before implementing CFG.
+- The exception directory contains 269,623 `RUNTIME_FUNCTION` records.
+  Their ranges sum to 69,883,185 bytes, or 96.48% of the `.text` virtual
+  size. The census reports no overlapping ranges, 8,002 gaps over 64 bytes,
+  and a largest gap of 5,290 bytes.
+- Unwind metadata reports 6,388 EH-handler functions, 3 distinct handler
+  RVAs and 131,209 chained-unwind records. Chained records must not be
+  treated as independent functions without further validation.
+- A certificate/security directory is present (10,656 bytes); this census
+  does not verify the Authenticode signature.
+
+### Step 1 conclusions and hand-off
+
+1. Pin this exact executable hash as the input identity for all later
+   measurements. A different hash requires a fresh census and function map.
+2. Build the dependency inventory around D3D11/DXGI, Steam, input,
+   Media Foundation, networking, COM and the five now-classified DLLs.
+3. Trace actual call sites before deciding which imports need shims,
+   can be no-ops, or are irrelevant to offline gameplay.
+4. Keep `.bind` out of analysis and implementation unless its role can
+   be established through a lawful, non-circumventing method.
+5. Treat the `.pdata` data as a function-catalog seed, not a complete
+   proof of function discovery or liftability.
+
 ## Honest limits
 
 - Counts prove **presence**, not **mandatory**: AVX instructions in the
@@ -55,5 +159,6 @@ scan; `--max-insns N` caps it for a quick smoke run.
   player's own Steam account is out of bounds for this project.
 - Tooling is proven on a synthetic PE in `tests/test_census.py`
   (imports, delay imports, .pdata/EH, cpuid/VEX/lock/GS/indirect-call
-  counts, degraded mode labelling). Real-exe behaviour is unproven
-  until the first census JSON comes back.
+  counts, degraded mode labelling). A real-executable metadata-only
+  report is now committed in `census-real-exe.json`; the Capstone
+  instruction census is still pending because that run used `--no-insns`.
