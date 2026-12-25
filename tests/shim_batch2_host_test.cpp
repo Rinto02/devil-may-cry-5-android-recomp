@@ -178,6 +178,21 @@ int main() {
     guest_read(ctx,os,v); CHECK(v!=0);
     guest_read(ctx,os+8+0x48,v); CHECK(v==sb);
   }
+  // Device shape: wostringstream, vbptr not yet installed at ostream
+  // ctor, embedded streambuf at +8, virtual basic_ios at +0x88.
+  // Shim must init the real ios (_Mystrbuf), not ios-over-streambuf.
+  {
+    const uint64_t os=0xa000, sb=os+8, ios_at=os+0x88;
+    std::memset(ctx.mem+os,0,0x200);
+    call(M,"??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",ios_at);
+    call(M,"??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z",os,sb,1);
+    call(M,"??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",sb);
+    uint64_t v=0; guest_read(ctx,ios_at+0x48,v); CHECK(v==sb);
+    uint32_t st=9; guest_read(ctx,ios_at+0x10,st); CHECK(st==0);
+    guest_read(ctx,os,v); CHECK(v!=0);
+    int32_t off=0; std::memcpy(&off,(void*)(uintptr_t)(v+4),4); CHECK(off==0x88);
+    guest_read(ctx,ios_at+0x40,v); CHECK(v!=0);  // _Ploc
+  }
   std::printf("[shim-batch2] %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }

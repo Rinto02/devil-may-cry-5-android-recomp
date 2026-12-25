@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -69,6 +70,12 @@ int32_t g_istream_vbtable[2] = {0, 16};
 uint64_t g_ios_vtbl[8] = {};
 uint64_t g_buf_vtbl[16] = {};
 uint64_t g_locale_obj[8] = {};
+uint64_t g_locimp[16] = {};
+uint64_t g_facetvec[64] = {};
+uint64_t g_facet_obj[16] = {};
+int32_t g_vb_pool[64][2] = {};
+int g_vb_pool_next = 0;
+uint64_t g_last_ios_ctor = 0;  // virtual-base basic_ios constructed first
 bool g_tables_init = false;
 void init_tables() {
   if (g_tables_init) return;
@@ -94,6 +101,24 @@ void init_tables() {
   g_buf_vtbl[12] = synth("?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z");
   g_buf_vtbl[13] = synth("?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ");
   g_buf_vtbl[14] = synth("?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z");
+  // locale::_Ptr must be non-null: guest use_facet/getloc inline code
+  // dereferences _Ploc->_Facetvec[id]; a zeroed locale faults at 0.
+  for (auto& f : g_facetvec) f = (uint64_t)(uintptr_t)g_facet_obj;
+  g_facet_obj[0] = (uint64_t)(uintptr_t)g_ios_vtbl;
+  g_locimp[0] = 0x7fffffff;  // refcount-ish
+  g_locimp[1] = (uint64_t)(uintptr_t)g_facetvec;
+  g_locimp[2] = 64;          // _Facetcount
+  g_locale_obj[0] = (uint64_t)(uintptr_t)g_locimp;
+}
+void dump_obj(const char* kind, uint64_t self, int qwords) {
+  std::fprintf(stderr, "checkpoint msvcp_dump %s this=0x%llx:", kind,
+               (unsigned long long)self);
+  for (int i = 0; i < qwords; i++) {
+    uint64_t v = 0;
+    std::memcpy(&v, (void*)(uintptr_t)(self + i * 8), 8);
+    std::fprintf(stderr, " [%x]=0x%llx", i * 8, (unsigned long long)v);
+  }
+  std::fprintf(stderr, "\n");
 }
 uint64_t rd64g(GuestCtx& c, uint64_t a) { uint64_t v = 0; guest_read(c, a, v); return v; }
 void wr64g(GuestCtx& c, uint64_t a, uint64_t v) { guest_write(c, a, v); }
@@ -138,10 +163,30 @@ void buf_init_guest(GuestCtx& c, uint64_t self) {
 // Resolve virtual-base basic_ios via guest vbptr (preserve it); only
 // when vbptr is null AND _MostDerived set do we install our vbtable.
 uint64_t stream_ios_guest(GuestCtx& c, uint64_t self, bool most_derived,
-                          bool istream) {
+                          bool istream, uint64_t sb = 0) {
   if (!self) return 0;
   init_tables();
   uint64_t vbptr = rd64g(c, self);
+  // Device fault (wostringstream-shaped object): basic_ios ctor ran at
+  // self+0x88, ostream ctor sb=self+8, then guest faulted at 0. If the
+  // guest vbptr is not installed yet at ostream-ctor time, installing
+  // our {0,8} vbtable initializes ios OVER the embedded streambuf and
+  // leaves the real basic_ios _Mystrbuf null. The just-constructed
+  // virtual-base ios nearby (with embedded sb between) is the real one:
+  // point a pooled vbtable at it so guest vbptr reads agree.
+  if (!vbptr && g_last_ios_ctor > self && g_last_ios_ctor - self <= 0x200 &&
+      sb > self && sb < g_last_ios_ctor) {
+    int slot = g_vb_pool_next++ & 63;
+    g_vb_pool[slot][0] = 0;
+    g_vb_pool[slot][1] = (int32_t)(g_last_ios_ctor - self);
+    wr64g(c, self, (uint64_t)(uintptr_t)g_vb_pool[slot]);
+    std::fprintf(stderr,
+        "checkpoint msvcp_vbptr_fallback this=0x%llx ios=0x%llx off=0x%llx sb=0x%llx most=%d\n",
+        (unsigned long long)self, (unsigned long long)g_last_ios_ctor,
+        (unsigned long long)(g_last_ios_ctor - self),
+        (unsigned long long)sb, (int)most_derived);
+    return g_last_ios_ctor;
+  }
   if (!vbptr && most_derived) {
     wr64g(c, self, (uint64_t)(uintptr_t)(istream ? g_istream_vbtable
                                                  : g_ostream_vbtable));
@@ -170,7 +215,7 @@ int64_t sbumpc_impl(GuestCtx& c, uint64_t self, int elem) {
   if (v >= 0) buf(self).gptr += elem;
   return v;
 }
-void s_buf_ctor(GuestCtx& c) { Buf& b = buf(c.gpr[RCX]); b.eback=b.gptr=b.egptr=b.pbase=b.pptr=b.epptr=0; buf_init_guest(c, c.gpr[RCX]); c.gpr[RAX] = c.gpr[RCX]; }
+void s_buf_ctor(GuestCtx& c) { Buf& b = buf(c.gpr[RCX]); b.eback=b.gptr=b.egptr=b.pbase=b.pptr=b.epptr=0; buf_init_guest(c, c.gpr[RCX]); if (c.identity_mem) dump_obj("streambuf", c.gpr[RCX], 14); c.gpr[RAX] = c.gpr[RCX]; }
 void s_buf_dtor(GuestCtx& c) {
   std::lock_guard<std::mutex> g(g_m);
   auto it = g_bufs.find(c.gpr[RCX]);
@@ -260,7 +305,7 @@ void s_imbue(GuestCtx& c) { c.gpr[RAX] = 0; }
 void s_buf_lock(GuestCtx& c) { buf(c.gpr[RCX]).lock.lock(); c.gpr[RAX] = 0; }
 void s_buf_unlock(GuestCtx& c) { buf(c.gpr[RCX]).lock.unlock(); c.gpr[RAX] = 0; }
 // --- ios_base / basic_ios ---
-void s_ios_ctor(GuestCtx& c) { ios_init_guest(c, c.gpr[RCX], 0); c.gpr[RAX] = c.gpr[RCX]; }
+void s_ios_ctor(GuestCtx& c) { g_last_ios_ctor = c.gpr[RCX]; ios_init_guest(c, c.gpr[RCX], 0); if (c.identity_mem) dump_obj("basic_ios", c.gpr[RCX], 12); c.gpr[RAX] = c.gpr[RCX]; }
 void s_ios_dtor(GuestCtx& c) {
   std::lock_guard<std::mutex> g(g_m); g_ios.erase(c.gpr[RCX]);
   c.gpr[RAX] = c.gpr[RCX];
@@ -268,7 +313,14 @@ void s_ios_dtor(GuestCtx& c) {
 template <bool ISTREAM>
 void s_stream_ctor(GuestCtx& c) {  // (streambuf*, bool _MostDerived)
   uint64_t self = c.gpr[RCX], sb = c.gpr[RDX];
-  uint64_t ios_at = stream_ios_guest(c, self, c.gpr[8] != 0, ISTREAM);
+  uint64_t vb_before = rd64g(c, self);
+  uint64_t ios_at = stream_ios_guest(c, self, c.gpr[8] != 0, ISTREAM, sb);
+  std::fprintf(stderr,
+      "checkpoint msvcp_stream_ctor %s this=0x%llx sb=0x%llx most=%llu vbptr_before=0x%llx vbptr_after=0x%llx ios=0x%llx last_ios=0x%llx\n",
+      ISTREAM ? "istream" : "ostream", (unsigned long long)self,
+      (unsigned long long)sb, (unsigned long long)c.gpr[8],
+      (unsigned long long)vb_before, (unsigned long long)rd64g(c, self),
+      (unsigned long long)ios_at, (unsigned long long)g_last_ios_ctor);
   if (ios_at) ios_init_guest(c, ios_at, sb);
   Ios& i = ios(self); i = Ios(); i.rdbuf = sb;  // host alias by stream this
   if (ISTREAM) wr64g(c, self + 8, 0);           // _Chcount

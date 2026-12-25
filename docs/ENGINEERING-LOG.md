@@ -297,3 +297,22 @@ then 8 KERNEL32 imports) and asserts the underflow slot routes to
 underflow@basic_streambuf<wchar> at index >=4096. Device rerun
 pending (link only, no recompile); D4 not complete, title/boot not
 claimed.
+
+## 2026-12-25 MSVCP derived-stream vbptr fallback + ctor dumps
+Owner phone rerun: same SIGSEGV fault_addr=0 guest_rip=0x1424a43be
+after basic_streambuf<wchar> ctor; dispatch #33 was the ctor itself
+(synthetic index 127), so no vtable virtual call is involved. Object
+shape is wostringstream-like: ostream this, embedded streambuf at +8,
+virtual basic_ios constructed first at +0x88. If guest vbptr is not
+installed yet at basic_ostream ctor time, the shim installed its
+{0,8} vbtable and initialized basic_ios over the embedded streambuf,
+leaving the real basic_ios _Mystrbuf null for guest inline code.
+Fix: track the just-constructed virtual-base basic_ios; when vbptr is
+null, that ios is nearby, and sb is embedded between, point a pooled
+per-object vbtable at the real ios and initialize it there. Locale
+_Ploc now points at a non-null _Locimp with a facet vector (guest
+use_facet dereferences it). Ctor diagnostics: msvcp_stream_ctor line
+(this/sb/most/vbptr before+after/ios/last_ios), msvcp_vbptr_fallback,
+and qword dumps of basic_ios/streambuf objects. Host test adds the
+device shape (87 checks pass). Device rerun pending (link only, no
+recompile); D4 not complete, title/boot not claimed.
