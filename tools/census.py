@@ -638,6 +638,8 @@ def parse_objdump_iat_refs(lines, slots, image_base, funcs=()):
         return None
 
     found_functions = collections.defaultdict(set)
+    found_callers = collections.defaultdict(set)
+    function_ends = {begin: end for begin, end, _unwind in funcs}
     line_re = re.compile(r"^\s*([0-9a-fA-F]+):")
     target_re = re.compile(
         r"\[\s*rip\s*[+-]\s*0x[0-9a-fA-F]+\s*\].*?#\s*0x([0-9a-fA-F]+)",
@@ -658,6 +660,7 @@ def parse_objdump_iat_refs(lines, slots, image_base, funcs=()):
             function_rva = containing_function(instruction_rva)
             if function_rva is not None:
                 found_functions[target_rva].add(function_rva)
+                found_callers[target_rva].add((instruction_rva, function_rva))
 
     results = []
     for rva in sorted(found):
@@ -674,6 +677,13 @@ def parse_objdump_iat_refs(lines, slots, image_base, funcs=()):
             instruction_rvas=[hex(value) for value in instructions],
             unique_function_count=len(functions),
             function_rvas=[hex(value) for value in functions],
+            callers=[
+                dict(instruction_rva=hex(instruction),
+                     function_begin_rva=hex(begin),
+                     function_end_rva=hex(function_ends[begin]),
+                     function_size=function_ends[begin] - begin)
+                for instruction, begin in sorted(found_callers[rva])
+            ],
         ))
 
     return dict(
