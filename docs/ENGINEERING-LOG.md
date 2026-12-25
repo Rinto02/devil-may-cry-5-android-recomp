@@ -354,3 +354,20 @@ Also todo_count excluded postprocess div/idiv #DE guard text
 (464 -> 4072 inflation); guards counted separately as
 todo_guard_count in compile/lift summaries. Device rerun pending
 (link only, no recompile); D4 not complete, title/boot not claimed.
+
+## 2026-12-25 istream vbptr fallback: most=0 null vbptr faulted [vbptr+4]
+Device dispatch #39: basic_istream<wchar> ctor this=...8250
+sb=...81e0 (stringbuf below istream) most=0 vbptr_before=0
+ios=0, then FATAL signal=11 fault_addr=0x4 guest_rip=0x1424a4d0f
+-- guest inline code reads [vbptr+4] right after the base ctor.
+Root cause: stream_ios_guest only installed a fallback vbtable
+when _MostDerived was set; most=0 + null vbptr returned ios=0.
+Fix: null vbptr always installs the standard fallback vbtable
+(istream {0,16}, ostream {0,8}, pooled table for the
+just-constructed-ios-nearby wostringstream shape), ios initialized
+there with _Mystrbuf=sb; g_last_ios_ctor cleared once consumed so
+a stale ios from a previous object is never reused. basic_iostream
+guest vbptrs (istream off=24, ostream off=8, shared ios) preserved.
+Host test: device shape + iostream shape, 96 checks PASS.
+Device rerun pending (link only, no recompile); D4 not complete,
+title/boot not claimed.

@@ -193,6 +193,37 @@ int main() {
     int32_t off=0; std::memcpy(&off,(void*)(uintptr_t)(v+4),4); CHECK(off==0x88);
     guest_read(ctx,ios_at+0x40,v); CHECK(v!=0);  // _Ploc
   }
+  // Device dispatch #39 shape: wistringstream-ish, stringbuf BELOW
+  // istream this, vbptr null, _MostDerived=0, stale last_ios from the
+  // previous wostringstream object. Guest read [vbptr+4] -> fault 0x4.
+  // Shim must install istream vbtable {0,16}, ios at this+16 with
+  // _Mystrbuf=sb, and not reuse the stale ios.
+  {
+    const uint64_t sb=0xb000, is=sb+0x70, ios_at=is+16;
+    std::memset(ctx.mem+sb,0,0x200);
+    call(M,"??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",sb);
+    call(M,"??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z",is,sb,0);
+    uint64_t v=0; guest_read(ctx,is,v); CHECK(v!=0);
+    int32_t off=0; std::memcpy(&off,(void*)(uintptr_t)(v+4),4); CHECK(off==16);
+    guest_read(ctx,ios_at+0x48,v); CHECK(v==sb);          // _Mystrbuf
+    uint32_t st=9; guest_read(ctx,ios_at+0x10,st); CHECK(st==0);
+    guest_read(ctx,is+8,v); CHECK(v==0);                   // _Chcount
+    // basic_iostream shape: most-derived sets both vbptrs (istream
+    // off=24, ostream at +16 off=8) sharing one ios at +24; both
+    // base ctors most=0 must preserve vbptrs and set _Mystrbuf=sb.
+    const uint64_t io=0xc000, sb2=0xc200, vb1=0xc300, vb2=0xc308;
+    std::memset(ctx.mem+io,0,0x400);
+    guest_write(ctx,vb1,(int32_t)0); guest_write(ctx,vb1+4,(int32_t)24);
+    guest_write(ctx,vb2,(int32_t)0); guest_write(ctx,vb2+4,(int32_t)8);
+    guest_write(ctx,io,vb1); guest_write(ctx,io+16,vb2);
+    call(M,"??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",io+24);
+    call(M,"??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z",io,sb2,0);
+    call(M,"??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z",io+16,sb2,0);
+    guest_read(ctx,io,v); CHECK(v==vb1);
+    guest_read(ctx,io+16,v); CHECK(v==vb2);
+    guest_read(ctx,io+24+0x48,v); CHECK(v==sb2);
+    uint32_t st2=9; guest_read(ctx,io+24+0x10,st2); CHECK(st2==0);
+  }
   std::printf("[shim-batch2] %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }

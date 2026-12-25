@@ -161,8 +161,12 @@ void buf_init_guest(GuestCtx& c, uint64_t self) {
   wr64g(c, self + 0x50, self + 0x48); wr64g(c, self + 0x58, self + 0x4c);
   wr64g(c, self + 0x60, (uint64_t)(uintptr_t)g_locale_obj);
 }
-// Resolve virtual-base basic_ios via guest vbptr (preserve it); only
-// when vbptr is null AND _MostDerived set do we install our vbtable.
+// Resolve virtual-base basic_ios via guest vbptr (preserve it). When
+// vbptr is null we must install a fallback vbtable regardless of
+// _MostDerived: guest inline code reads [vbptr+4] right after the
+// base ctor returns (device dispatch #39: istream ctor most=0,
+// vbptr=0, ios unresolved -> fault_addr=0x4 at guest_rip
+// 0x1424a4d0f). Returning 0 there is a certain fault, not a deferral.
 uint64_t stream_ios_guest(GuestCtx& c, uint64_t self, bool most_derived,
                           bool istream, uint64_t sb = 0) {
   if (!self) return 0;
@@ -175,8 +179,11 @@ uint64_t stream_ios_guest(GuestCtx& c, uint64_t self, bool most_derived,
   // leaves the real basic_ios _Mystrbuf null. The just-constructed
   // virtual-base ios nearby (with embedded sb between) is the real one:
   // point a pooled vbtable at it so guest vbptr reads agree.
+  // g_last_ios_ctor is cleared once a stream ctor consumes it, so a
+  // stale ios from a previous object (device: wostringstream ios at
+  // +0x1b8 from the next istream) is never reused here.
   if (!vbptr && g_last_ios_ctor > self && g_last_ios_ctor - self <= 0x200 &&
-      sb > self && sb < g_last_ios_ctor) {
+      g_last_ios_ctor != sb && (sb < self || sb < g_last_ios_ctor)) {
     int slot = g_vb_pool_next++ & 63;
     g_vb_pool[slot][0] = 0;
     g_vb_pool[slot][1] = (int32_t)(g_last_ios_ctor - self);
@@ -188,11 +195,24 @@ uint64_t stream_ios_guest(GuestCtx& c, uint64_t self, bool most_derived,
         (unsigned long long)sb, (int)most_derived);
     return g_last_ios_ctor;
   }
-  if (!vbptr && most_derived) {
+  if (!vbptr) {
+    // No guest vbptr and no just-constructed ios nearby (device
+    // wistringstream shape: stringbuf below istream this, ios at
+    // this+16). Install the standard fallback vbtable -- istream
+    // {0,16} (vbptr+_Chcount), ostream {0,8} -- so [vbptr+4] reads
+    // the ios offset and s_stream_ctor initializes _Mystrbuf there.
+    // basic_iostream reaches here twice (istream base, then ostream
+    // base at +16); each gets a vbtable + ios with _Mystrbuf=sb.
     wr64g(c, self, (uint64_t)(uintptr_t)(istream ? g_istream_vbtable
                                                  : g_ostream_vbtable));
     uint64_t ios_at = self + (istream ? 16 : 8);
     if (!rd64g(c, ios_at)) wr64g(c, ios_at, (uint64_t)(uintptr_t)g_ios_vtbl);
+    std::fprintf(stderr,
+        "checkpoint msvcp_vbptr_install %s this=0x%llx ios=0x%llx off=%d sb=0x%llx most=%d%s\n",
+        istream ? "istream" : "ostream", (unsigned long long)self,
+        (unsigned long long)ios_at, istream ? 16 : 8,
+        (unsigned long long)sb, (int)most_derived,
+        ios_at == sb ? " OVERLAP_SB" : "");
     vbptr = rd64g(c, self);
   }
   if (!vbptr) return 0;
@@ -331,6 +351,7 @@ void s_stream_ctor(GuestCtx& c) {  // (streambuf*, bool _MostDerived)
         (unsigned long long)rd64g(c, ios_at + 0x48));
     if (c.identity_mem) dump_obj("basic_ios_after_stream_ctor", ios_at, 12);
   }
+  if (ios_at && ios_at == g_last_ios_ctor) g_last_ios_ctor = 0;  // consumed
   Ios& i = ios(self); i = Ios(); i.rdbuf = sb;  // host alias by stream this
   if (ISTREAM) wr64g(c, self + 8, 0);           // _Chcount
   c.gpr[RAX] = self;
