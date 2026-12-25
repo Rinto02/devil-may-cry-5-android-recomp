@@ -1,0 +1,109 @@
+#include "dmc5rt/guest.h"
+#include "dmc5rt/win32_shim.h"
+#include "dmc5rt/window.h"
+#include <cassert>
+#include <cstdio>
+
+using namespace dmc5rt;
+static uint32_t g_seen_message = 0;
+static uint64_t g_seen_hwnd = 0;
+static uint64_t g_seen_wparam = 0;
+static uint64_t g_seen_lparam = 0;
+static void test_wndproc(GuestCtx& c) {
+  g_seen_hwnd = c.gpr[RCX];
+  g_seen_message = static_cast<uint32_t>(c.gpr[RDX]);
+  g_seen_wparam = c.gpr[8];
+  g_seen_lparam = c.gpr[9];
+  c.gpr[RAX] = 0x12345678;
+}
+static void put_wide(GuestCtx& c, uint64_t address, const char* value) {
+  for (size_t i = 0;; ++i) {
+    uint16_t ch = static_cast<uint8_t>(value[i]);
+    assert(guest_write(c, address + i * 2, ch));
+    if (!ch) break;
+  }
+}
+static void put_stack_arg(GuestCtx& c, uint64_t offset, uint64_t value) {
+  assert(guest_write(c, c.gpr[RSP] + offset, value));
+}
+int main() {
+  GuestCtx c;
+  assert(guest_init(c, 1 << 20));
+  c.image_base = 0x140000000ull;
+  register_win32_shims();
+  reset_virtual_windows_for_test();
+  register_guest_fn(0x1234, test_wndproc);
+
+  // WNDCLASSEXW: cbSize, WndProc, hInstance, class-name pointer.
+  put_wide(c, 0x2000, "DmcVirtualWindow");
+  assert(guest_write(c, 0x3000, uint32_t{80}));
+  assert(guest_write(c, 0x3008, uint64_t{c.image_base + 0x1234}));
+  assert(guest_write(c, 0x3018, uint64_t{0x55}));
+  assert(guest_write(c, 0x3040, uint64_t{0x2000}));
+  auto reg = find_shim("user32.dll", "RegisterClassExW");
+  assert(reg);
+  c.gpr[RCX] = 0x3000; reg(c);
+  assert(c.gpr[RAX] != 0);
+
+  // CreateWindowExW first four args in registers, remaining args on stack.
+  put_wide(c, 0x2100, "DmcVirtualWindow");
+  put_wide(c, 0x2200, "Virtual test");
+  c.gpr[RSP] = 0x8000;
+  put_stack_arg(c, 0x28, 10); put_stack_arg(c, 0x30, 20);
+  put_stack_arg(c, 0x38, 640); put_stack_arg(c, 0x40, 480);
+  put_stack_arg(c, 0x48, 0); put_stack_arg(c, 0x50, 0);
+  put_stack_arg(c, 0x58, 0x55);
+  c.gpr[RCX] = 0; c.gpr[RDX] = 0x2100; c.gpr[8] = 0x2200;
+  c.gpr[9] = 0x10;
+  auto create = find_shim("user32.dll", "CreateWindowExW");
+  assert(create); create(c);
+  const uint64_t hwnd = c.gpr[RAX];
+  assert(hwnd >= 0x70000000ull);
+  auto is_window = find_shim("user32.dll", "IsWindow");
+  assert(is_window); c.gpr[RCX] = hwnd; is_window(c); assert(c.gpr[RAX] == 1);
+
+  // PostMessage -> PeekMessage(PM_REMOVE) -> DispatchMessage -> guest WndProc.
+  auto post = find_shim("user32.dll", "PostMessageW");
+  assert(post);
+  c.gpr[RCX] = hwnd; c.gpr[RDX] = 0x0400; c.gpr[8] = 0xabc;
+  c.gpr[9] = 0xdef; post(c); assert(c.gpr[RAX] == 1);
+  c.gpr[RSP] = 0x8000;
+  put_stack_arg(c, 0x28, 0); put_stack_arg(c, 0x30, 0);
+  put_stack_arg(c, 0x38, PM_REMOVE);
+  c.gpr[RCX] = 0x4000; c.gpr[RDX] = hwnd;
+  auto peek = find_shim("user32.dll", "PeekMessageW");
+  assert(peek); peek(c); assert(c.gpr[RAX] == 1);
+  auto dispatch = find_shim("user32.dll", "DispatchMessageW");
+  assert(dispatch); c.gpr[RCX] = 0x4000; dispatch(c);
+  assert(c.gpr[RAX] == 0x12345678);
+  assert(g_seen_hwnd == hwnd && g_seen_message == 0x0400);
+  assert(g_seen_wparam == 0xabc && g_seen_lparam == 0xdef);
+
+  // SendMessage is synchronous and preserves the WndProc result.
+  c.gpr[RCX] = hwnd; c.gpr[RDX] = 0x000f; c.gpr[8] = 7; c.gpr[9] = 8;
+  auto send = find_shim("user32.dll", "SendMessageW");
+  assert(send); send(c); assert(c.gpr[RAX] == 0x12345678);
+  assert(g_seen_message == 0x000f && g_seen_wparam == 7 && g_seen_lparam == 8);
+
+  // Window state and geometry are backed by the virtual handle table.
+  auto show = find_shim("user32.dll", "ShowWindow");
+  assert(show); c.gpr[RCX] = hwnd; c.gpr[RDX] = 5; show(c);
+  auto visible = find_shim("user32.dll", "IsWindowVisible");
+  assert(visible); c.gpr[RCX] = hwnd; visible(c); assert(c.gpr[RAX] == 1);
+  auto rect = find_shim("user32.dll", "GetWindowRect");
+  assert(rect); c.gpr[RCX] = hwnd; c.gpr[RDX] = 0x5000; rect(c);
+  int32_t value = 0;
+  assert(guest_read(c, 0x5000, value) && value == 10);
+  assert(guest_read(c, 0x5004, value) && value == 20);
+  assert(guest_read(c, 0x5008, value) && value == 650);
+  assert(guest_read(c, 0x500c, value) && value == 500);
+
+  auto destroy = find_shim("user32.dll", "DestroyWindow");
+  assert(destroy); c.gpr[RCX] = hwnd; destroy(c);
+  assert(c.gpr[RAX] == 1);
+  c.gpr[RCX] = hwnd; is_window(c); assert(c.gpr[RAX] == 0);
+
+  guest_shutdown(c);
+  std::puts("[user32-host-test] virtual handles, window state, queue and WndProc dispatch OK");
+  return 0;
+}
