@@ -91,6 +91,7 @@ int main() {
   assert(call_peek(c,0x3000)==1); // WM_INPUT
   assert(guest_read(c,0x3008,message)&&message==WM_INPUT);
   assert(guest_read(c,0x3018,raw_handle)&&raw_handle!=0);
+  assert(guest_write(c,0x4000,uint32_t{48}));
   c.gpr[RSP]=0x5000;arg(c,0x28,24);
   c.gpr[RCX]=raw_handle;c.gpr[RDX]=RID_INPUT;c.gpr[8]=0x4100;c.gpr[9]=0x4000;get(c);
   int32_t raw_x=0,raw_y=0;
