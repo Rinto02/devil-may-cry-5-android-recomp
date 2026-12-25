@@ -68,8 +68,7 @@ int main() {
   c.gpr[RCX] = hwnd; c.gpr[RDX] = 0x0400; c.gpr[8] = 0xabc;
   c.gpr[9] = 0xdef; post(c); assert(c.gpr[RAX] == 1);
   c.gpr[RSP] = 0x8000;
-  put_stack_arg(c, 0x28, 0); put_stack_arg(c, 0x30, 0);
-  put_stack_arg(c, 0x38, PM_REMOVE);
+  put_stack_arg(c, 0x28, PM_REMOVE);
   c.gpr[RCX] = 0x4000; c.gpr[RDX] = hwnd;
   c.gpr[8] = 0; c.gpr[9] = 0;
   auto peek = find_shim("user32.dll", "PeekMessageW");
