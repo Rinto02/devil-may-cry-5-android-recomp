@@ -142,7 +142,7 @@ void s_get_device_info(GuestCtx& c) {
   if(!read_at(c,size_ptr,size)){c.gpr[RAX]=0xffffffffull;return;}
   if(device!=kMouse && device!=kKeyboard){c.gpr[RAX]=0xffffffffull;return;}
   if(command==kRidiDeviceName){
-    const char16_t* name=device==kMouse?u"\\?\ROOT#VIRTUALMOUSE":u"\\?\ROOT#VIRTUALKEYBOARD";
+    const char16_t* name=device==kMouse?u"\\\\?\\ROOT#VIRTUALMOUSE":u"\\\\?\\ROOT#VIRTUALKEYBOARD";
     const uint32_t required=static_cast<uint32_t>(std::char_traits<char16_t>::length(name)+1);
     if(!data){write_at(c,size_ptr,required);c.gpr[RAX]=0;return;}
     if(size<required || !guest_range(c,data,static_cast<size_t>(required)*2)){write_at(c,size_ptr,required);c.gpr[RAX]=0xffffffffull;return;}
@@ -178,12 +178,14 @@ void raw_input_emit_keyboard(uint64_t hwnd,uint16_t vk,uint16_t make_code,bool d
   {
     std::lock_guard<std::mutex> lock(g_raw_mutex);
     if(!has_registration(1,6,reg)) return;
-    uint8_t payload[24]{};
+    uint8_t payload[16]{};
     const uint16_t flags=down?0:1;
     const uint32_t message=down?WM_KEYDOWN:WM_KEYUP;
     std::memcpy(payload,&make_code,2);std::memcpy(payload+2,&flags,2);
     std::memcpy(payload+6,&vk,2);std::memcpy(payload+8,&message,4);
-    (void)repeat;  // RAWKEYBOARD has no repeat-count field.
+    const uint32_t extra_information=0;
+    std::memcpy(payload+12,&extra_information,4);
+    (void)repeat;  // Win32 RAWKEYBOARD carries no repeat-count field.
     handle=add_record(RIM_TYPEKEYBOARD,kKeyboard,0,payload,sizeof(payload));
     target=reg.target?reg.target:hwnd;
   }
