@@ -18,6 +18,7 @@ extern "C" {
 #endif
 extern int64_t g_image_delta;
 extern int recomp_bind_import(int index, const char *dll, const char *name);
+extern uint64_t recomp_data_import(const char *dll, const char *name);
 
 static uint16_t r16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static uint32_t r32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -58,6 +59,13 @@ static int bind_thunks(uint32_t int_rva, uint32_t iat_rva, const char *dll,
             const uint8_t *hn = rva_ptr((uint32_t)thunk);
             if (!hn) break;
             name = (const char *)hn + 2;
+        }
+        uint64_t data_va = recomp_data_import(dll, name);
+        if (data_va) {  // vtable/vbtable/std-stream object, not a call
+            memcpy(slot, &data_va, 8);
+            bound++;
+            (*index)++;
+            continue;
         }
         uint64_t synth = IMPORT_BASE + (uint64_t)(*index) * 16;
         memcpy(slot, &synth, 8);

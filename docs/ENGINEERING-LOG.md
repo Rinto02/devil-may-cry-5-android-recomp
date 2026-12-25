@@ -258,3 +258,22 @@ TODO. Only changed files lose their stamp (affected chunks only).
 Synthetic test extended: ret/ret-imm rsp, jmp goto/dispatch/reg,
 call direct/mem return-address+rip+rsp semantics, idempotence.
 Device rerun pending; D4 not complete, title/boot not claimed.
+
+## 2026-12-25 MSVCP ctor guest layout + fault diagnostics
+Owner phone: bnd ret passed, entry deeper through dispatch #20/#21 to
+MSVCP basic_ios/basic_ostream/basic_streambuf ctors, then SIGSEGV
+fault_addr=0. Root: ctors kept state host-side only and wrote nothing
+guest-visible (vtable/vbptr/_Mystrbuf/streambuf pointers stayed null),
+and the import adapter set ctx.mem=nullptr with mem_size below the
+guest stack VA, so every guest_write silently failed. Fix: identity_mem
+guest model (VA==host VA, mem_size 2^48); basic_ios/streambuf ctors
+initialize MSVC x64 fields preserving guest-set vtable/vbptr at +0
+(hybrid vbptr-wipe lesson), ostream/istream ctor resolves basic_ios
+via guest vbptr offset and sets _Mystrbuf, installing vbtable only
+when null + _MostDerived; data imports (vtables/vbtables/std streams)
+bind IAT slots to real objects instead of synthetic dispatch VAs;
+vtable slots hold synthetic import VAs. Fault handler now prints
+guest_rip/rax/rcx/rdx/rsp + last_dispatch + last_import. Host test
+82 checks (vbptr/vtable preserve, _Mystrbuf, most-derived install),
+link_entry mock OK. Device rerun pending (link only, no recompile);
+D4 not complete, title/boot not claimed.

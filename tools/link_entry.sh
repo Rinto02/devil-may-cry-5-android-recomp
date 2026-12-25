@@ -75,11 +75,32 @@ cat > "$LOG/harness.c" <<'EOF'
 #include <string.h>
 #include <ucontext.h>
 #include <unistd.h>
+static unsigned char *g_cpu;
+static void *g_lib;
 static void on_fault(int sig, siginfo_t *si, void *uc) {
     (void)uc;
+    uint64_t *g = (uint64_t *)g_cpu;  // rax rcx rdx rbx rsp.. rip@+128
     fprintf(stderr, "checkpoint FATAL signal=%d fault_addr=%p "
-            "(SIGABRT=TODO/unresolved abort, see line above)\n",
-            sig, si ? si->si_addr : (void*)0);
+            "guest_rip=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rsp=0x%llx\n",
+            sig, si ? si->si_addr : (void*)0,
+            g ? (unsigned long long)g[16] : 0,
+            g ? (unsigned long long)g[0] : 0,
+            g ? (unsigned long long)g[1] : 0,
+            g ? (unsigned long long)g[2] : 0,
+            g ? (unsigned long long)g[4] : 0);
+    if (g_lib) {
+        uint64_t (*last_disp)(void) =
+            (uint64_t (*)(void))dlsym(g_lib, "recomp_last_dispatch");
+        unsigned long (*last_no)(void) =
+            (unsigned long (*)(void))dlsym(g_lib, "recomp_last_dispatch_no");
+        const char *(*last_imp)(void) =
+            (const char *(*)(void))dlsym(g_lib, "recomp_last_import");
+        fprintf(stderr, "checkpoint FATAL last_dispatch=#%lu target=0x%llx "
+                "last_import=%s\n",
+                last_no ? last_no() : 0,
+                last_disp ? (unsigned long long)last_disp() : 0,
+                last_imp ? last_imp() : "-");
+    }
     fflush(stderr);
     _exit(sig == 6 ? 134 : 4);
 }
@@ -89,6 +110,7 @@ int main(int argc, char **argv) {
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGABRT, &sa, NULL); sigaction(SIGILL, &sa, NULL);
     void *h = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);
+    g_lib = h;
     printf("checkpoint dlopen=%s err=%s\n", h ? "ok" : "fail",
            h ? "-" : dlerror());
     if (!h) return 2;
@@ -127,6 +149,7 @@ int main(int argc, char **argv) {
     }
     if (fn && getenv("ENTRY_CALL")) {
         static unsigned char cpu[65536];
+        g_cpu = cpu;
         static unsigned char stack[1 << 20];
         /* CPU layout: rax,rcx,rdx,rbx,rsp,... rsp at offset 32.
          * Guest stack grows down from a real host buffer. */

@@ -37,6 +37,9 @@ typedef void (*gen_fn)(void *cpu);
 extern void recomp_call_import(void *cpu, int index);
 static jmp_buf g_entry_jmp; static int g_entry_armed;
 static unsigned long g_dispatch_count;
+static uint64_t g_last_dispatch; static unsigned long g_last_dispatch_no;
+uint64_t recomp_last_dispatch(void) { return g_last_dispatch; }
+unsigned long recomp_last_dispatch_no(void) { return g_last_dispatch_no; }
 static void *g_self_handle;
 
 void recomp_set_self_handle(void *handle) { g_self_handle = handle; }
@@ -144,6 +147,7 @@ static int route_special(void *cpu, uint64_t target) {
     return 0;
 }
 void dispatch(void *cpu, uint64_t target) {
+    g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
     if (route_special(cpu, target)) return;
     resolve(target, "dispatch")(cpu);
 }
@@ -161,6 +165,7 @@ int recomp_run_entry(void *fn, void *cpu) {
 }
 
 void dispatch_jmp(void *cpu, uint64_t target) {
+    g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
     if (route_special(cpu, target)) return;
     resolve(target, "dispatch_jmp")(cpu);
 }

@@ -42,13 +42,119 @@ Ios& ios(uint64_t self) {
   return g_ios[self];
 }
 uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
-  if (!c.mem || !size) return 0;
+  if ((!c.mem && !c.identity_mem) || !size) return 0;
   if (!c.bump) c.bump = 0x100000;
   uint64_t at = (c.bump + 15) & ~15ull;
   if (size > c.mem_size || at > c.mem_size - size) return 0;
-  std::memset(c.mem + at, 0, (size_t)size);
+  std::memset(guest_ptr(c, at), 0, (size_t)size);
   c.bump = at + size;
   return at;
+}
+
+// --- guest-visible object layout (MSVC x64) ---
+// Hybrid lesson: guest derived ctor writes vbptr/vtable at +0 BEFORE the
+// base ctor import runs; wiping it faults at [vbptr+4]. Preserve any
+// nonzero +0/+8 the guest set; only install our tables when null, and
+// always initialize the fields guest inline code reads (state/flags/
+// _Mystrbuf/streambuf pointers), which host-side state alone left null
+// -> SIGSEGV fault_addr=0 after basic_streambuf ctor on device.
+extern "C" __attribute__((weak)) uint64_t recomp_synthetic_import(
+    const char* dll, const char* name);
+uint64_t synth(const char* name) {
+  return recomp_synthetic_import
+             ? recomp_synthetic_import("msvcp140.dll", name) : 0;
+}
+int32_t g_ostream_vbtable[2] = {0, 8};
+int32_t g_istream_vbtable[2] = {0, 16};
+uint64_t g_ios_vtbl[8] = {};
+uint64_t g_buf_vtbl[16] = {};
+uint64_t g_locale_obj[8] = {};
+bool g_tables_init = false;
+void init_tables() {
+  if (g_tables_init) return;
+  g_tables_init = true;
+  // ios vtable: [0]=scalar deleting dtor-ish, rest dtor; guest virtual
+  // calls land in shim via synthetic dispatch VA, never a host pointer.
+  uint64_t d = synth("??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ");
+  for (auto& v : g_ios_vtbl) v = d;
+  uint64_t bd = synth("??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ");
+  for (auto& v : g_buf_vtbl) v = bd;
+  // streambuf virtuals (MSVC order): dtor, _Lock, _Unlock, overflow,
+  // pbackfail, showmanyc, underflow, uflow, xsgetn, xsputn, seekoff,
+  // seekpos, setbuf, sync, imbue
+  g_buf_vtbl[1] = synth("?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ");
+  g_buf_vtbl[2] = synth("?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ");
+  g_buf_vtbl[3] = synth("?overflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGG@Z");
+  g_buf_vtbl[4] = synth("?pbackfail@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGG@Z");
+  g_buf_vtbl[5] = synth("?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ");
+  g_buf_vtbl[6] = synth("?underflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ");
+  g_buf_vtbl[7] = synth("?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ");
+  g_buf_vtbl[8] = synth("?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z");
+  g_buf_vtbl[9] = synth("?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z");
+  g_buf_vtbl[12] = synth("?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z");
+  g_buf_vtbl[13] = synth("?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ");
+  g_buf_vtbl[14] = synth("?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z");
+}
+uint64_t rd64g(GuestCtx& c, uint64_t a) { uint64_t v = 0; guest_read(c, a, v); return v; }
+void wr64g(GuestCtx& c, uint64_t a, uint64_t v) { guest_write(c, a, v); }
+void wr32g(GuestCtx& c, uint64_t a, uint32_t v) { guest_write(c, a, v); }
+// basic_ios (sizeof 0x60): +0 vtbl, +0x10 _Mystate, +0x18 _Fmtfl,
+// +0x20 _Prec, +0x28 _Wide, +0x40 _Ploc, +0x48 _Mystrbuf,
+// +0x50 _Tiestr, +0x58 _Fillch. Preserve guest vtable at +0.
+void ios_init_guest(GuestCtx& c, uint64_t self, uint64_t sb) {
+  if (!self) return;
+  init_tables();
+  if (!rd64g(c, self)) wr64g(c, self, (uint64_t)(uintptr_t)g_ios_vtbl);
+  wr32g(c, self + 0x10, sb ? 0 : 4);  // badbit when no streambuf
+  wr32g(c, self + 0x14, 0);
+  wr32g(c, self + 0x18, 0x201);       // skipws | dec
+  wr64g(c, self + 0x20, 6);           // precision
+  wr64g(c, self + 0x28, 0);           // width
+  wr64g(c, self + 0x30, 0);
+  wr64g(c, self + 0x38, 0);
+  wr64g(c, self + 0x40, (uint64_t)(uintptr_t)g_locale_obj);
+  wr64g(c, self + 0x48, sb);          // _Mystrbuf
+  wr64g(c, self + 0x50, 0);           // _Tiestr
+  guest_write(c, self + 0x58, (uint16_t)' ');
+  Ios& i = ios(self); i = Ios(); i.rdbuf = sb;
+  if (!sb) i.state = 4;
+}
+// basic_streambuf (sizeof 0x68): +0 vtbl, +8 _Gfirst, +0x10 _Pfirst,
+// +0x18 _IGfirst, +0x20 _IPfirst, +0x28 _Gnext, +0x30 _Pnext,
+// +0x38 _IGnext, +0x40 _IPnext, +0x48 _Gcount, +0x4c _Pcount,
+// +0x50 _IGcount, +0x58 _IPcount, +0x60 _Plocale. Preserve +0.
+void buf_init_guest(GuestCtx& c, uint64_t self) {
+  if (!self) return;
+  init_tables();
+  if (!rd64g(c, self)) wr64g(c, self, (uint64_t)(uintptr_t)g_buf_vtbl);
+  wr64g(c, self + 0x08, 0); wr64g(c, self + 0x10, 0);
+  wr64g(c, self + 0x18, self + 0x08); wr64g(c, self + 0x20, self + 0x10);
+  wr64g(c, self + 0x28, 0); wr64g(c, self + 0x30, 0);
+  wr64g(c, self + 0x38, self + 0x28); wr64g(c, self + 0x40, self + 0x30);
+  wr32g(c, self + 0x48, 0); wr32g(c, self + 0x4c, 0);
+  wr64g(c, self + 0x50, self + 0x48); wr64g(c, self + 0x58, self + 0x4c);
+  wr64g(c, self + 0x60, (uint64_t)(uintptr_t)g_locale_obj);
+}
+// Resolve virtual-base basic_ios via guest vbptr (preserve it); only
+// when vbptr is null AND _MostDerived set do we install our vbtable.
+uint64_t stream_ios_guest(GuestCtx& c, uint64_t self, bool most_derived,
+                          bool istream) {
+  if (!self) return 0;
+  init_tables();
+  uint64_t vbptr = rd64g(c, self);
+  if (!vbptr && most_derived) {
+    wr64g(c, self, (uint64_t)(uintptr_t)(istream ? g_istream_vbtable
+                                                 : g_ostream_vbtable));
+    uint64_t ios_at = self + (istream ? 16 : 8);
+    if (!rd64g(c, ios_at)) wr64g(c, ios_at, (uint64_t)(uintptr_t)g_ios_vtbl);
+    vbptr = rd64g(c, self);
+  }
+  if (!vbptr) return 0;
+  int32_t off = 0;
+  if (c.identity_mem || vbptr >= c.mem_size) std::memcpy(&off, (void*)(uintptr_t)(vbptr + 4), 4);
+  else if (!guest_read(c, vbptr + 4, off)) return 0;
+  if (off < 0 || off > 0x1000) return 0;
+  return self + (uint64_t)off;
 }
 // --- streambuf core (elem = 1 or 2 bytes) ---
 int64_t sgetc_impl(GuestCtx& c, uint64_t self, int elem) {
@@ -64,7 +170,7 @@ int64_t sbumpc_impl(GuestCtx& c, uint64_t self, int elem) {
   if (v >= 0) buf(self).gptr += elem;
   return v;
 }
-void s_buf_ctor(GuestCtx& c) { Buf& b = buf(c.gpr[RCX]); b.eback=b.gptr=b.egptr=b.pbase=b.pptr=b.epptr=0; c.gpr[RAX] = c.gpr[RCX]; }
+void s_buf_ctor(GuestCtx& c) { Buf& b = buf(c.gpr[RCX]); b.eback=b.gptr=b.egptr=b.pbase=b.pptr=b.epptr=0; buf_init_guest(c, c.gpr[RCX]); c.gpr[RAX] = c.gpr[RCX]; }
 void s_buf_dtor(GuestCtx& c) {
   std::lock_guard<std::mutex> g(g_m);
   auto it = g_bufs.find(c.gpr[RCX]);
@@ -125,7 +231,7 @@ template <int E> void s_xsgetn(GuestCtx& c) {  // (dst,count) -> copied
   if (n < 0) n = 0;
   if (n && guest_range(c, c.gpr[RDX], (size_t)n * E) &&
       guest_range(c, b.gptr, (size_t)n * E)) {
-    std::memcpy(c.mem + c.gpr[RDX], c.mem + b.gptr, (size_t)n * E);
+    std::memcpy(guest_ptr(c, c.gpr[RDX]), guest_ptr(c, b.gptr), (size_t)n * E);
     b.gptr += (uint64_t)n * E;
   } else n = 0;
   c.gpr[RAX] = (uint64_t)n;
@@ -138,7 +244,7 @@ template <int E> void s_xsputn(GuestCtx& c) {  // (src,count) -> copied
   if (n < 0) n = 0;
   if (n && guest_range(c, c.gpr[RDX], (size_t)n * E) &&
       guest_range(c, b.pptr, (size_t)n * E)) {
-    std::memcpy(c.mem + b.pptr, c.mem + c.gpr[RDX], (size_t)n * E);
+    std::memcpy(guest_ptr(c, b.pptr), guest_ptr(c, c.gpr[RDX]), (size_t)n * E);
     b.pptr += (uint64_t)n * E;
   } else n = 0;
   c.gpr[RAX] = (uint64_t)n;
@@ -154,14 +260,19 @@ void s_imbue(GuestCtx& c) { c.gpr[RAX] = 0; }
 void s_buf_lock(GuestCtx& c) { buf(c.gpr[RCX]).lock.lock(); c.gpr[RAX] = 0; }
 void s_buf_unlock(GuestCtx& c) { buf(c.gpr[RCX]).lock.unlock(); c.gpr[RAX] = 0; }
 // --- ios_base / basic_ios ---
-void s_ios_ctor(GuestCtx& c) { ios(c.gpr[RCX]) = Ios(); c.gpr[RAX] = c.gpr[RCX]; }
+void s_ios_ctor(GuestCtx& c) { ios_init_guest(c, c.gpr[RCX], 0); c.gpr[RAX] = c.gpr[RCX]; }
 void s_ios_dtor(GuestCtx& c) {
   std::lock_guard<std::mutex> g(g_m); g_ios.erase(c.gpr[RCX]);
   c.gpr[RAX] = c.gpr[RCX];
 }
-void s_stream_ctor(GuestCtx& c) {  // (streambuf*, bool) istream/ostream
-  Ios& i = ios(c.gpr[RCX]); i = Ios(); i.rdbuf = c.gpr[RDX];
-  c.gpr[RAX] = c.gpr[RCX];
+template <bool ISTREAM>
+void s_stream_ctor(GuestCtx& c) {  // (streambuf*, bool _MostDerived)
+  uint64_t self = c.gpr[RCX], sb = c.gpr[RDX];
+  uint64_t ios_at = stream_ios_guest(c, self, c.gpr[8] != 0, ISTREAM);
+  if (ios_at) ios_init_guest(c, ios_at, sb);
+  Ios& i = ios(self); i = Ios(); i.rdbuf = sb;  // host alias by stream this
+  if (ISTREAM) wr64g(c, self + 8, 0);           // _Chcount
+  c.gpr[RAX] = self;
 }
 void s_fail(GuestCtx& c) { c.gpr[RAX] = (ios(c.gpr[RCX]).state & 6) ? 1 : 0; }
 void s_good(GuestCtx& c) { c.gpr[RAX] = ios(c.gpr[RCX]).state == 0 ? 1 : 0; }
@@ -333,10 +444,10 @@ void register_msvcp_shims() {
   register_shim("msvcp140.dll", "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ", s_ios_ctor);
   register_shim("msvcp140.dll", "??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", s_ios_dtor);
   register_shim("msvcp140.dll", "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ", s_ios_dtor);
-  register_shim("msvcp140.dll", "??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z", s_stream_ctor);
-  register_shim("msvcp140.dll", "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", s_stream_ctor);
-  register_shim("msvcp140.dll", "??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z", s_stream_ctor);
-  register_shim("msvcp140.dll", "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", s_stream_ctor);
+  register_shim("msvcp140.dll", "??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z", s_stream_ctor<true>);
+  register_shim("msvcp140.dll", "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", s_stream_ctor<true>);
+  register_shim("msvcp140.dll", "??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z", s_stream_ctor<false>);
+  register_shim("msvcp140.dll", "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", s_stream_ctor<false>);
   register_shim("msvcp140.dll", "??1?$basic_ostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", s_ios_dtor);
   register_shim("msvcp140.dll", "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", s_ios_dtor);
   register_shim("msvcp140.dll", "??_D?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", s_ios_dtor);
@@ -376,4 +487,45 @@ void register_msvcp_shims() {
   register_shim("msvcp140.dll", "?_Xout_of_range@std@@YAXPEBD@Z", s_xthrow);
   DMC5RT_LOG("dmc5rt", "[msvcp] iostream batch registered");
 }
+// Data imports (vtables/vbtables/std streams): IAT slot must hold the
+// real object VA, not a synthetic dispatch VA guest code dereferences.
+extern "C" uint64_t recomp_data_import(const char* dll, const char* name) {
+  if (!dll || !name) return 0;
+  std::string d = dll;
+  for (auto& ch : d) ch = (char)std::tolower((unsigned char)ch);
+  if (d != "msvcp140.dll") return 0;
+  init_tables();
+  std::string n = name;
+  static uint64_t streams[8][32] = {};
+  static uint64_t ids[8] = {};
+  auto stream_obj = [&](int idx, bool istream) -> uint64_t {
+    uint64_t self = (uint64_t)(uintptr_t)streams[idx];
+    if (!streams[idx][0]) {
+      streams[idx][0] = (uint64_t)(uintptr_t)(istream ? g_istream_vbtable
+                                                       : g_ostream_vbtable);
+      uint64_t ios_at = self + (istream ? 16 : 8);
+      std::memcpy((void*)(uintptr_t)ios_at, &g_ios_vtbl, 8);
+      uint64_t sb = self + 0x100;
+      GuestCtx c; c.identity_mem = true; c.mem_size = (size_t)(1ULL << 48);
+      buf_init_guest(c, sb);
+      ios_init_guest(c, ios_at, sb);
+    }
+    return self;
+  };
+  if (n.find("??_7?$basic_ios@") == 0) return (uint64_t)(uintptr_t)g_ios_vtbl;
+  if (n.find("??_7?$basic_streambuf@") == 0) return (uint64_t)(uintptr_t)g_buf_vtbl;
+  if (n.find("??_8?$basic_ostream@") == 0) return (uint64_t)(uintptr_t)g_ostream_vbtable;
+  if (n.find("??_8?$basic_istream@") == 0) return (uint64_t)(uintptr_t)g_istream_vbtable;
+  if (n.rfind("?cout@std@@", 0) == 0) return stream_obj(0, false);
+  if (n.rfind("?cerr@std@@", 0) == 0) return stream_obj(1, false);
+  if (n.rfind("?clog@std@@", 0) == 0) return stream_obj(2, false);
+  if (n.rfind("?cin@std@@", 0) == 0) return stream_obj(3, true);
+  if (n.rfind("?wcout@std@@", 0) == 0) return stream_obj(4, false);
+  if (n.rfind("?wcerr@std@@", 0) == 0) return stream_obj(5, false);
+  if (n.rfind("?wclog@std@@", 0) == 0) return stream_obj(6, false);
+  if (n.rfind("?wcin@std@@", 0) == 0) return stream_obj(7, true);
+  if (n.find("?id@") != std::string::npos) return (uint64_t)(uintptr_t)ids;
+  return 0;
+}
 }  // namespace dmc5rt
+

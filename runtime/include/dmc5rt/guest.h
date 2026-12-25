@@ -15,21 +15,25 @@ struct GuestCtx {
   uint8_t* mem = nullptr;
   size_t mem_size = 0;
   size_t bump = 0;  // guest heap bump offset (VirtualAlloc shim)
+  bool identity_mem = false;  // guest VA == host VA (image mapped at base)
 };
 enum : int { RAX=0, RCX=1, RDX=2, RBX=3, RSP=4, RBP=5, RSI=6, RDI=7 };
 bool guest_init(GuestCtx& ctx, size_t bytes);
 void guest_shutdown(GuestCtx& ctx);
 // Bounds-checked guest memory access (generated code helpers).
 inline bool guest_range(const GuestCtx& c, uint64_t a, size_t n) {
-  return c.mem && a < c.mem_size && n <= c.mem_size - a;
+  return (c.mem || c.identity_mem) && a < c.mem_size && n <= c.mem_size - a;
+}
+inline uint8_t* guest_ptr(const GuestCtx& c, uint64_t a) {
+  return c.mem ? c.mem + a : (uint8_t*)(uintptr_t)a;
 }
 template <typename T> bool guest_read(const GuestCtx& c, uint64_t a, T& v) {
   if (!guest_range(c, a, sizeof(T))) return false;
-  std::memcpy(&v, c.mem + a, sizeof(T)); return true;
+  std::memcpy(&v, guest_ptr(c, a), sizeof(T)); return true;
 }
 template <typename T> bool guest_write(GuestCtx& c, uint64_t a, const T& v) {
   if (!guest_range(c, a, sizeof(T))) return false;
-  std::memcpy(c.mem + a, &v, sizeof(T)); return true;
+  std::memcpy(guest_ptr(c, a), &v, sizeof(T)); return true;
 }
 // EFLAGS helpers for lifted cmp/test.
 inline void set_eflags_sub(GuestCtx& c, uint64_t a, uint64_t b) {

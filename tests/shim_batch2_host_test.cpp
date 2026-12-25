@@ -153,6 +153,31 @@ int main() {
   CHECK(call(M,"?is@?$ctype@D@std@@QEBA_NFD@Z",0x5200,0x01,' ')==1);
   call(M,"??0_Lockit@std@@QEAA@H@Z",0x5300,0);
   call(M,"??1_Lockit@std@@QEAA@XZ",0x5300);
+  // Guest-visible ctor layout: derived vbptr/vtable preserved, ios
+  // fields + _Mystrbuf initialized (device SIGSEGV fault_addr=0 root).
+  {
+    const uint64_t os=0x9000, sb=0x9200, ios_at=0x9088, vb=0x9300;
+    std::memset(ctx.mem+os,0,0x300);
+    guest_write(ctx,vb,(int32_t)0); guest_write(ctx,vb+4,(int32_t)0x88);
+    guest_write(ctx,os,vb);                    // guest-set vbptr
+    guest_write(ctx,ios_at,(uint64_t)0x14000); // guest-set ios vtable
+    guest_write(ctx,sb,(uint64_t)0x15000);     // guest-set buf vtable
+    call(M,"??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",ios_at);
+    call(M,"??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z",os,sb,0);
+    call(M,"??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",sb);
+    uint64_t v=0; guest_read(ctx,os,v); CHECK(v==vb);
+    guest_read(ctx,ios_at,v); CHECK(v==0x14000);
+    guest_read(ctx,sb,v); CHECK(v==0x15000);
+    guest_read(ctx,ios_at+0x48,v); CHECK(v==sb);          // _Mystrbuf
+    uint32_t st=9; guest_read(ctx,ios_at+0x10,st); CHECK(st==0);
+    guest_read(ctx,sb+0x18,v); CHECK(v==sb+8);            // _IGfirst
+    guest_read(ctx,sb+0x50,v); CHECK(v==sb+0x48);         // _IGcount
+    // Most-derived standalone: vbptr installed when null.
+    std::memset(ctx.mem+os,0,0x100);
+    call(M,"??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z",os,sb,1);
+    guest_read(ctx,os,v); CHECK(v!=0);
+    guest_read(ctx,os+8+0x48,v); CHECK(v==sb);
+  }
   std::printf("[shim-batch2] %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }
