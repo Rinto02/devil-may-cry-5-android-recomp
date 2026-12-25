@@ -124,10 +124,20 @@ void init_tables() {
     g_facetvec[i] = (uint64_t)(uintptr_t)g_facet_objs[i];
   }
   g_facet_obj[0] = (uint64_t)(uintptr_t)g_facet_vtbl;
+  // Guest use_facet assembly (dispatch #53, rip 0x140042b38):
+  // locale._Ptr at locale+8, then cmp id,[Locimp+0x18] (_Facetcount)
+  // and _Facetvec at Locimp+0x10. Old layout (_Ptr+0, vec+8, count
+  // +0x10) left [locale+8]=0 -> fault_addr=0x18. Fill every offset a
+  // guest reader may use so locale/Locimp are interchangeable:
+  // locale+0/+8 = Locimp; Locimp+8/+0x10 = facetvec, +0x18 = count.
   g_locimp[0] = 0x7fffffff;  // refcount-ish
   g_locimp[1] = (uint64_t)(uintptr_t)g_facetvec;
-  g_locimp[2] = 64;          // _Facetcount
+  g_locimp[2] = (uint64_t)(uintptr_t)g_facetvec;  // _Facetvec +0x10
+  g_locimp[3] = 64;                               // _Facetcount +0x18
   g_locale_obj[0] = (uint64_t)(uintptr_t)g_locimp;
+  g_locale_obj[1] = (uint64_t)(uintptr_t)g_locimp;  // _Ptr +8
+  g_locale_obj[2] = (uint64_t)(uintptr_t)g_facetvec;
+  g_locale_obj[3] = 64;
 }
 void dump_obj(const char* kind, uint64_t self, int qwords) {
   if (!self) { std::fprintf(stderr, "checkpoint msvcp_dump %s this=0x0 (null, skipped)\n", kind); return; }
@@ -405,9 +415,14 @@ void s_showmanyc(GuestCtx& c) {
   c.gpr[RAX] = b.gptr && b.egptr > b.gptr ? (b.egptr - b.gptr) / b.elem : 0;
 }
 void s_setbuf(GuestCtx& c) { c.gpr[RAX] = c.gpr[RCX]; }  // returns this
-void s_imbue(GuestCtx& c) {  // (locale&): store _Plocale from locale._Ptr
-  uint64_t loc = c.gpr[RDX] ? rd64g(c, c.gpr[RDX]) : 0;
-  if (loc) wr64g(c, c.gpr[RCX] + 0x60, loc);
+void s_imbue(GuestCtx& c) {  // (locale&): _Ptr at locale+8 (fallback +0)
+  init_tables();
+  uint64_t ptr = c.gpr[RDX] ? rd64g(c, c.gpr[RDX] + 8) : 0;
+  if (!ptr && c.gpr[RDX]) ptr = rd64g(c, c.gpr[RDX]);
+  // Store the locale object (dual-layout g_locale_obj fallback): guest
+  // readers use either [obj+8]=Locimp or obj itself as Locimp.
+  uint64_t loc = ptr ? c.gpr[RDX] : (uint64_t)(uintptr_t)g_locale_obj;
+  wr64g(c, c.gpr[RCX] + 0x60, loc);
   c.gpr[RAX] = 0;
 }
 void s_buf_lock(GuestCtx& c) { buf(c.gpr[RCX]).lock.lock(); c.gpr[RAX] = 0; }
@@ -546,8 +561,15 @@ void s_getloc(GuestCtx& c) {  // locale by value: rcx=hidden ret, rdx=this
   init_tables();
   uint64_t at = ios_at_of(c, c.gpr[RDX]);
   uint64_t ploc = at ? rd64g(c, at + 0x40) : 0;
-  if (!ploc) ploc = (uint64_t)(uintptr_t)g_locale_obj;
-  guest_write(c, c.gpr[RCX], ploc);  // locale._Ptr -> _Locimp (facetvec live)
+  // Resolve Locimp from locale object (_Ptr at +8, fallback +0);
+  // ios _Ploc may itself be the dual-layout g_locale_obj.
+  uint64_t locimp = ploc ? rd64g(c, ploc + 8) : 0;
+  if (!locimp && ploc) locimp = rd64g(c, ploc);
+  if (!locimp) locimp = (uint64_t)(uintptr_t)g_locimp;
+  // use_facet reads [locale+8] as Locimp (dispatch #53 fault 0x18
+  // when only +0 was written); write both offsets.
+  guest_write(c, c.gpr[RCX], locimp);
+  guest_write(c, c.gpr[RCX] + 8, locimp);
   c.gpr[RAX] = c.gpr[RCX];
 }
 void s_ipfx(GuestCtx& c) {  // sentry _Ipfx(bool): flush tie, true if good
@@ -625,22 +647,48 @@ void s_lockit_dtor(GuestCtx& c) {
   c.gpr[RAX] = c.gpr[RCX];
 }
 void s_locale_bid(GuestCtx& c) {  // locale::id::operator size_t
-  static std::mutex m; static uint64_t next = 1;
-  uint64_t id = rd64g(c, c.gpr[RCX]);
-  if (!id) {
-    std::lock_guard<std::mutex> g(m);
-    id = next++; if (next > 63) next = 63;
+  // Stable id per id-object address (ctype<char>/<wchar> data symbols
+  // are distinct objects); guest use_facet indexes _Facetvec[id] and
+  // compares id < _Facetcount (64), so ids stay in [1,63], never 0
+  // from a stale/garbage first qword at a host-side id object.
+  static std::mutex m;
+  static std::unordered_map<uint64_t, uint64_t> ids;
+  static uint64_t next = 1;
+  init_tables();
+  std::lock_guard<std::mutex> g(m);
+  auto it = ids.find(c.gpr[RCX]);
+  uint64_t id;
+  if (it != ids.end()) id = it->second;
+  else {
+    uint64_t stored = rd64g(c, c.gpr[RCX]);
+    id = (stored >= 1 && stored < 64) ? stored : next;
+    if (id >= next) next = id + 1;
+    if (next > 63) next = 63;
+    ids[c.gpr[RCX]] = id;
     wr64g(c, c.gpr[RCX], id);
   }
-  c.gpr[RAX] = id % 64;
+  c.gpr[RAX] = id;
 }
 void s_getgloballocale(GuestCtx& c) {
   init_tables();
-  c.gpr[RAX] = (uint64_t)(uintptr_t)g_locimp;  // _Facetvec/_Facetcount live
+  c.gpr[RAX] = (uint64_t)(uintptr_t)g_locimp;  // vec+0x10 count+0x18
 }
 template <int E> void s_getcat(GuestCtx& c) {  // ctype::_Getcat(facet**, locale*)
   init_tables();
-  guest_write(c, c.gpr[RCX], (uint64_t)(uintptr_t)g_facet_obj);
+  // Prefer the facet already in the passed locale's _Facetvec (locale
+  // _Ptr at +8); fall back to the shared generic facet object.
+  uint64_t facet = (uint64_t)(uintptr_t)g_facet_obj;
+  uint64_t locimp = c.gpr[RDX] ? rd64g(c, c.gpr[RDX] + 8) : 0;
+  if (!locimp && c.gpr[RDX]) locimp = rd64g(c, c.gpr[RDX]);
+  if (locimp) {
+    uint64_t vec = rd64g(c, locimp + 0x10);
+    uint64_t count = rd64g(c, locimp + 0x18);
+    if (vec && count > 1) {
+      uint64_t f = rd64g(c, vec + 8);  // slot 1: a live generic facet
+      if (f) facet = f;
+    }
+  }
+  if (c.gpr[RCX]) guest_write(c, c.gpr[RCX], facet);
   c.gpr[RAX] = 0x10;  // _M_ctype category bit (MSVC _CATMASK)
 }
 // Generic facet virtual: num_put::put / num_get::get / ctype::do_* /

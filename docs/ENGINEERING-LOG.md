@@ -392,3 +392,19 @@ null on device: identity now host-callocs (guest VA == host VA).
 CommandLineToArgvW Windows backslash/quote rules + empty-cmdline
 argv[0]. Host: shim_batch2 115 checks + full host suite PASS.
 Device rerun pending (link only); D4/title not claimed.
+
+## 2026-12-25 locale layout batch (dispatch #53 fault)
+Device: dispatch #51 use_facet 0x140042b00, _Lockit, locale::id
+import #25, then SIGSEGV fault_addr=0x18 rip=0x140042b38 rax=0.
+Assembly: locale._Ptr at locale+8, cmp id,[Locimp+0x18]
+(_Facetcount), _Facetvec at Locimp+0x10. Old shim layout wrote
+_Ptr at locale+0, facetvec at Locimp+8, count at +0x10, so
+[locale+8]=0. Batch: dual-layout locale/Locimp (locale+0/+8=Locimp,
+Locimp+8/+0x10=facetvec, +0x18=count=64), getloc writes Locimp at
+ret+0 and ret+8, imbue reads locale+8 and stores locale object,
+_Getgloballocale returns live Locimp, _Getcat prefers facet from
+passed locale _Facetvec, locale::id stable distinct ids in [1,63]
+per id-object address, ctype<char>/<wchar> id data symbols are
+distinct objects, shim_batch4 identity-mem alloc fixed.
+Host: shim_batch2 127 checks + batch1/3/4 PASS.
+Device rerun pending (link only); D4/title not claimed.

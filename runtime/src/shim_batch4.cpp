@@ -1,4 +1,5 @@
 #include "dmc5rt/win32_shim.h"
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -23,7 +24,12 @@ uint64_t sarg(GuestCtx& c, int i) {
   return v;
 }
 uint64_t alloc_g(GuestCtx& c, uint64_t n) {
-  if (!c.mem || !n) return 0;
+  if (!n) return 0;
+  if (c.identity_mem) {  // guest VA == host VA (device)
+    void* p = std::calloc(1, (size_t)n);
+    return (uint64_t)(uintptr_t)p;
+  }
+  if (!c.mem) return 0;
   if (!c.bump) c.bump = 0x100000;
   uint64_t at = (c.bump + 15) & ~15ull;
   if (n > c.mem_size || at > c.mem_size - n) return 0;
@@ -460,12 +466,14 @@ void s_sys_alloc_string(GuestCtx& c) {  // OLEAUT32 ordinal:2
   ret(c, at + 4);
 }
 void s_sys_free_string(GuestCtx& c) { (void)c; }  // bump heap
-void s_ctype_id(GuestCtx& c) {
+template <int E> void s_ctype_id(GuestCtx& c) {
   // Data symbol (locale::id): binder resolves to this shim; return a
-  // stable guest address for the id object.
-  static uint64_t addr = 0;
-  if (!addr) addr = alloc_g(c, 16);
-  ret(c, addr);
+  // stable guest address for the id object. char/wchar ctype ids are
+  // distinct objects so locale::id::operator size_t assigns distinct
+  // facet indices.
+  static uint64_t addr[3] = {};
+  if (!addr[E]) addr[E] = alloc_g(c, 16);
+  ret(c, addr[E]);
 }
 }  // namespace
 void register_batch4_shims() {
@@ -573,7 +581,7 @@ void register_batch4_shims() {
   register_shim("ole32.dll", "CoSetProxyBlanket", s_s_ok);
   register_shim("oleaut32.dll", "ordinal:2", s_sys_alloc_string);
   register_shim("oleaut32.dll", "ordinal:6", s_sys_free_string);
-  register_shim("msvcp140.dll", "?id@?$ctype@D@std@@2V0locale@2@A", s_ctype_id);
-  register_shim("msvcp140.dll", "?id@?$ctype@_W@std@@2V0locale@2@A", s_ctype_id);
+  register_shim("msvcp140.dll", "?id@?$ctype@D@std@@2V0locale@2@A", s_ctype_id<1>);
+  register_shim("msvcp140.dll", "?id@?$ctype@_W@std@@2V0locale@2@A", s_ctype_id<2>);
 }
 }  // namespace dmc5rt

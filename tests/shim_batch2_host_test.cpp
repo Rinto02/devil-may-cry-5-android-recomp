@@ -283,6 +283,37 @@ int main() {
     uint64_t a1=0; std::memcpy(&a1,(void*)(uintptr_t)(table+8),8);
     CHECK(a1 && ((uint16_t*)(uintptr_t)a1)[0]=='-');
   }
+  // use_facet assembly (dispatch #53): getloc locale, [locale+8]=Locimp,
+  // cmp id,[Locimp+0x18] count, facet=_Facetvec[id] via [Locimp+0x10].
+  {
+    const uint64_t ios_at=0xf000, loc=0xf100, idobj=0xf120, idobj2=0xf140;
+    std::memset(ctx.mem+ios_at,0,0x200);
+    call(M,"??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",ios_at);
+    CHECK(call(M,"?getloc@ios_base@std@@QEBA?AVlocale@2@XZ",loc,ios_at)==loc);
+    uint64_t locimp=0; guest_read(ctx,loc+8,locimp); CHECK(locimp!=0);
+    uint64_t vec=0,count=0;
+    std::memcpy(&vec,(void*)(uintptr_t)(locimp+0x10),8);
+    std::memcpy(&count,(void*)(uintptr_t)(locimp+0x18),8);
+    CHECK(vec!=0 && count==64);
+    uint64_t id1=call(M,"??Bid@locale@std@@QEAA_KXZ",idobj);
+    CHECK(id1>=1 && id1<count);
+    CHECK(call(M,"??Bid@locale@std@@QEAA_KXZ",idobj)==id1);  // stable
+    uint64_t id2=call(M,"??Bid@locale@std@@QEAA_KXZ",idobj2);
+    CHECK(id2>=1 && id2<count && id2!=id1);                   // distinct
+    uint64_t facet=0; std::memcpy(&facet,(void*)(uintptr_t)(vec+id1*8),8);
+    CHECK(facet!=0);
+    uint64_t vtbl=0; std::memcpy(&vtbl,(void*)(uintptr_t)facet,8);
+    CHECK(vtbl!=0);
+    uint64_t gl=call(M,"?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ");
+    CHECK(gl==locimp);
+    CHECK(call(M,"?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+               0xf180,loc)!=0);
+    uint64_t out=0; guest_read(ctx,0xf180,out); CHECK(out!=0);
+    const uint64_t sb=0xf200; std::memset(ctx.mem+sb,0,0x100);
+    call(M,"??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",sb);
+    call(M,"?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z",sb,loc);
+    uint64_t pl=0; guest_read(ctx,sb+0x60,pl); CHECK(pl==loc);
+  }
   std::printf("[shim-batch2] %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }
