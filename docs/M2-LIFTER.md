@@ -150,3 +150,25 @@ geometry, quit messages, and destruction. CI is configured to build and
 run this test. Until that CI run passes, this implementation is not
 considered build-verified. Android integration and game startup remain
 unverified.
+
+## Step 4 — platform input injection boundary (2026-12-25)
+
+The native runtime now exposes a platform-neutral input seam for the future
+Android/JNI frontend:
+
+- `input_set_pad_state`, `pad_state`, and `input_clear` provide a
+  mutex-protected gamepad/touch-control snapshot.
+- `input_post_key` injects Win32 key-down/key-up messages.
+- `input_post_pointer` injects client-coordinate mouse movement.
+- `input_post_mouse_button` injects left/right/middle button transitions.
+- These APIs enqueue into the same virtual USER32 message queue consumed by
+  PeekMessageW/GetMessageW/DispatchMessageW. Nonzero HWNDs are validated;
+  HWND zero targets the thread/process message queue.
+
+This is the runtime-facing contract only. The repository still has no Android
+Activity, NativeActivity, JNI glue, touch overlay, or gamepad event source, so
+Android MotionEvent/KeyEvent/GameController events are not yet connected.
+Coordinate scaling, pointer capture, multi-touch gestures, controller
+hot-plug, and device-specific mapping remain open. The new host test exercises
+the input snapshot and key/pointer/button message encoding; it does not prove
+Android device integration or gameplay input.
