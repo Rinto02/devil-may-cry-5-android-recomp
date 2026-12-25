@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -15,8 +16,6 @@ namespace dmc5rt {
 namespace {
 constexpr uint64_t kFirstWindowHandle = 0x70000000ull;
 constexpr uint64_t kFirstClassAtom = 1;
-constexpr uint64_t kMsgSize = 48;
-constexpr uint32_t kWaitForever = 0xffffffffu;
 constexpr int32_t kGwlStyle = -16;
 constexpr int32_t kGwlExStyle = -20;
 constexpr int32_t kGwlpWndProc = -4;
@@ -234,7 +233,7 @@ void s_show_window(GuestCtx& c) {
   if (it == g_windows.end()) { c.gpr[RAX] = 0; return; }
   const bool was_visible = it->second.visible;
   const int32_t command = static_cast<int32_t>(c.gpr[RDX]);
-  it->second.visible = command != 0 && command != 1 && command != 4 && command != 5;
+  it->second.visible = command != 0;
   c.gpr[RAX] = was_visible ? 1 : 0;
 }
 void s_update_window(GuestCtx& c) {
@@ -301,6 +300,10 @@ void s_get_message(GuestCtx& c) {
   } else {
     c.gpr[RAX] = message.message == WM_QUIT ? 0 : 1;
   }
+}
+void s_post_quit_message(GuestCtx& c) {
+  enqueue(VirtualMessage{0, WM_QUIT, c.gpr[RCX], 0});
+  c.gpr[RAX] = 0;
 }
 void s_translate_message(GuestCtx& c) { c.gpr[RAX] = 1; }
 void s_dispatch_message(GuestCtx& c) {
@@ -411,6 +414,7 @@ void register_user32_window_shims() {
   register_shim("user32.dll", "PostThreadMessageW", s_post_thread_message);
   register_shim("user32.dll", "PeekMessageW", s_peek_message);
   register_shim("user32.dll", "GetMessageW", s_get_message);
+  register_shim("user32.dll", "PostQuitMessage", s_post_quit_message);
   register_shim("user32.dll", "TranslateMessage", s_translate_message);
   register_shim("user32.dll", "DispatchMessageW", s_dispatch_message);
   register_shim("user32.dll", "DefWindowProcW", s_def_window_proc);
