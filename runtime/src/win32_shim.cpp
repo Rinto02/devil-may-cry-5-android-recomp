@@ -1,5 +1,6 @@
 #include "dmc5rt/win32_shim.h"
 #include "dmc5rt/window.h"
+#include "dmc5rt/raw_input.h"
 #include "dmc5rt/log.h"
 #include <chrono>
 #include <thread>
