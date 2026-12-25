@@ -16,20 +16,41 @@ echo "link: objects=$(ls "$OBJ"/chunk-*.o | wc -l) cc=$CC entry_rva=0x$ENTRY_RVA
 # beyond counts + entry candidate + top undefined names).
 nm -g --defined-only "$OBJ"/chunk-*.o > "$LOG/defined.txt" 2>/dev/null || true
 nm -u "$OBJ"/chunk-*.o > "$LOG/undefined.txt" 2>/dev/null || true
-# Link shared lib; undefined imports allowed at this checkpoint so
-# the undefined census, not a link abort, is the signal.
-"$CC" -shared -fPIC -O0 -g0 -w "$OBJ"/chunk-*.o \
-  -o "$OUT/libdmc5gen.so" -lm > "$LOG/link.log" 2>&1
-LINK_RC=$?
+# Link shared lib with runtime support (dispatch/dispatch_jmp/
+# g_image_delta). Atomics/emutls come from libatomic/compiler-rt;
+# try each, first that links wins.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LINK_RC=1
+for EXTRA in "-latomic" "-latomic -lgcc" "-lgcc" ""; do
+  # shellcheck disable=SC2086
+  if "$CC" -shared -fPIC -O0 -g0 -w "$OBJ"/chunk-*.o \
+       "$SCRIPT_DIR/gen_runtime_support.c" \
+       -o "$OUT/libdmc5gen.so" -lm -ldl $EXTRA > "$LOG/link.log" 2>&1; then
+    LINK_RC=0; echo "link extra libs: ${EXTRA:-none}"; break
+  fi
+done
 echo "link rc=$LINK_RC $([ $LINK_RC -eq 0 ] && echo OK || echo FAIL) lib=$OUT/libdmc5gen.so"
 # Harness: dlopen, find entry candidate, optional guarded call.
 cat > "$LOG/harness.c" <<'EOF'
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ucontext.h>
+static void on_fault(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    fprintf(stderr, "checkpoint FATAL signal=%d fault_addr=%p "
+            "(guest image/imports not mapped yet)\n", sig, si->si_addr);
+    fflush(stderr);
+    _exit(4);
+}
 int main(int argc, char **argv) {
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
     void *h = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);
     printf("checkpoint dlopen=%s err=%s\n", h ? "ok" : "fail",
            h ? "-" : dlerror());
@@ -43,7 +64,11 @@ int main(int argc, char **argv) {
            found ? found : "none", fn);
     if (fn && getenv("ENTRY_CALL")) {
         static unsigned char cpu[65536];
-        printf("checkpoint entry_call=attempt zeroed-cpu-buffer\n");
+        static unsigned char stack[1 << 20];
+        /* CPU layout: rax,rcx,rdx,rbx,rsp,... rsp at offset 32.
+         * Guest stack grows down from a real host buffer. */
+        *(uint64_t *)(cpu + 32) = (uint64_t)(stack + sizeof stack - 64);
+        printf("checkpoint entry_call=attempt rsp=guest-stack\n");
         fflush(stdout);
         ((void (*)(void *))fn)(cpu);
         printf("checkpoint entry_call=returned\n");
