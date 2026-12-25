@@ -85,6 +85,16 @@ int main() {
   assert(send); send(c); assert(c.gpr[RAX] == 0x12345678);
   assert(g_seen_message == 0x000f && g_seen_wparam == 7 && g_seen_lparam == 8);
 
+  // GetMessage removes a queued WM_QUIT and returns zero.
+  auto post_quit = find_shim("user32.dll", "PostQuitMessage");
+  assert(post_quit); c.gpr[RCX] = 17; post_quit(c);
+  c.gpr[RSP] = 0x8000; put_stack_arg(c, 0x28, 0); put_stack_arg(c, 0x30, 0);
+  c.gpr[RCX] = 0x4000; c.gpr[RDX] = 0;
+  auto get = find_shim("user32.dll", "GetMessageW");
+  assert(get); get(c); assert(c.gpr[RAX] == 0);
+  uint32_t quit_code = 0;
+  assert(guest_read(c, 0x4000 + 16, quit_code) && quit_code == 17);
+
   // Window state and geometry are backed by the virtual handle table.
   auto show = find_shim("user32.dll", "ShowWindow");
   assert(show); c.gpr[RCX] = hwnd; c.gpr[RDX] = 5; show(c);
