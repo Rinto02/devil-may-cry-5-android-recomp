@@ -87,7 +87,11 @@ Phase B — M1/M2 qualification:
   raw-input scan + register + TLS gs:[0x58] static-init guard tail
   (whole function, ret 0x2802abd). No game assembly/code in repo.
   pcrecomp itself still not executed ⬜
-- ⬜ Function-scoped x87/VEX/GS/EH measurement — needs local exe scan
+- ✅ Lift automation pipeline prepared (`tools/lift_pipeline.sh`,
+  `tools/lift_summary.py`, CI mock test): owner-local pcrecomp
+  rev `8988811`, SHA fail-fast, objdump VEX/x87/GS counts, summary
+  only — generated code stays on device
+- ⬜ Function-scoped x87/VEX/GS/EH measurement — owner Termux run pending
 - ⬜ Caller-path tracing (`path_class` still unknown for all imports)
 - ⬜ Gate B — **HOLD**; Phase C must not start before Gate B evidence
 
