@@ -116,6 +116,21 @@ def build_pe():
     return data
 
 
+def test_instruction_census_excludes_bind():
+    pe = census_mod.PE(build_pe())
+    text_sec = next(s for s in pe.sections if s["name"] == ".text")
+    bind_code = b"\\x90\\x90\\xc3"
+    bind_offset = len(pe.data)
+    pe.data += bind_code
+    pe.sections.append(dict(
+        name=".bind", vaddr=0x4000, vsize=len(bind_code),
+        raw_size=len(bind_code), raw_ptr=bind_offset,
+        flags=["execute"]))
+
+    instructions = census_mod.instruction_census(pe, [])
+    assert instructions["executable_bytes"] == text_sec["raw_size"], instructions
+
+
 def main():
     with tempfile.NamedTemporaryFile(suffix=".exe", delete=False) as fh:
         fh.write(build_pe())
@@ -162,6 +177,7 @@ def main():
             sys.modules["capstone"] = saved
         else:
             del sys.modules["capstone"]
+    test_instruction_census_excludes_bind()
     print("census test OK")
 
 
