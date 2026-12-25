@@ -35,3 +35,81 @@ does not include VEX forms. The executable scan found x87 and VEX mnemonics;
 their exact function-scoped occurrence must be measured before lifting. The
 indirect-call and GS/TEB surfaces also need runtime validation. No whole-image
 lift, generated game build, Android boot, or gameplay is claimed.
+
+## Step 2 — import/runtime coverage audit (2026-12-25)
+
+Input: the pinned executable metadata report
+[`census-real-exe.json`](../census-real-exe.json), SHA-256
+`1ba17bb03b4666be03e42fe04f214bea23898765a2d37934da73b045320ac6d5`.
+
+### Static import inventory versus current shim registry
+
+The report contains 539 ordinary imports from 35 DLLs and 14 delayed
+imports from 2 DLLs (553 symbol entries across 37 DLLs). Comparing the
+case-insensitive DLL + symbol pairs against the registrations in
+`runtime/src/win32_shim.cpp` gives:
+
+| Result | Count |
+|---|---:|
+| Import entries in the pinned report | 553 |
+| Exact DLL + symbol pairs currently registered | 30 |
+| Import entries without an exact registered pair | 523 |
+| Shim registrations (including aliases not in this import list) | 41 |
+
+The 30 exact matches are 26 `KERNEL32.dll` symbols, 3
+`VCRUNTIME140.dll` symbols (`memcpy`, `memmove`, `memset`) and
+`strcmp` from `api-ms-win-crt-string-l1-1-0.dll`. This is a name
+comparison against source registrations, not a call-site count. It does
+not prove that any matching import is called, that an unmatched import
+is required, or that the current handler implements the full Windows
+semantics.
+
+### Runtime implementation evidence
+
+- `runtime/src/guest.cpp` stores handlers in a string-keyed registry and
+  exposes `find_shim(dll, name)`. The inspected runtime has no PE import
+  descriptor/IAT resolver that binds the pinned executable's import
+  address slots to these handlers.
+- `runtime/src/win32_shim.cpp` registers a limited kernel32 and CRT
+  subset. The remaining 523 imported symbol pairs have no exact
+  registration in this source file.
+- D3D11/DXGI are present in the import table (one symbol each), but
+  `runtime/src/dx11_vulkan.cpp` only records initialization/present
+  counts; it does not create a Vulkan device or implement the D3D11 API.
+- The 12 delayed Steam imports have no Steam shim registrations.
+- Input imports include DirectInput, HID, SetupAPI and XInput. The current
+  `runtime/src/input.cpp` returns an empty `PadState`; it does not
+  implement those imported interfaces.
+- Six Media Foundation imports and 38 networking imports are present.
+  No corresponding Media Foundation, WinHTTP or Winsock implementation
+  was found in the inspected runtime sources.
+- No XAudio2 DLL appears in the import tables. `runtime/src/audio.cpp`
+  reports that AAudio is not opened and `audio_init()` returns false.
+  This does not identify the executable's actual Wwise/audio call path.
+- The imports also include COM, USER32, AMD AGS, CONCRT, IMM32, IPHLPAPI
+  and DbgHelp. Their presence alone does not establish whether they are
+  reached during offline campaign startup or gameplay.
+
+### Step 2 status: partial; caller tracing remains open
+
+This audit establishes the current static import-to-registry coverage and
+the runtime implementation gaps. It does **not** trace executable
+instructions to IAT slots. The current census report contains no import
+thunk RVAs or code cross-references, and the inspected runtime has no
+import binder. Therefore no import can yet be classified as definitely
+required, optional, startup-only or safely stub-able for offline gameplay.
+
+Next evidence required:
+
+1. Extend the local metadata tooling to report import/IAT slot RVAs and
+   references from `.text`, while continuing to exclude `.bind`.
+2. Run that analysis against the player's exact pinned executable and
+   record caller RVAs/counts without sharing executable bytes.
+3. Resolve indirect calls and follow the relevant initialization paths;
+   a raw IAT reference is still not proof of a reachable runtime call.
+4. Validate candidate optional/offline paths with function-scoped tests
+   before adding or changing shims.
+
+Do not add 523 placeholder shims from the import list. Do not claim that
+the 30 name matches are operationally validated. Step 2 is not complete
+until caller-level evidence and offline-path validation exist.
