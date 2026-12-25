@@ -1,4 +1,5 @@
 #include "dmc5rt/win32_shim.h"
+#include "dmc5rt/window.h"
 #include "dmc5rt/log.h"
 #include <chrono>
 #include <thread>
@@ -171,7 +172,8 @@ void register_win32_shims() {
   register_shim("kernel32.dll", "GetProcessHeap", s_heap);
   register_shim("kernel32.dll", "HeapAlloc", s_heap_alloc);
   register_shim("kernel32.dll", "HeapFree", s_vfree);
-  DMC5RT_LOG("dmc5rt", "[win32-shim-v3] crt+sync shims bound");
+  register_user32_window_shims();
+  DMC5RT_LOG("dmc5rt", "[win32-shim-v4] crt+sync+user32 shims bound");
 
 }
 }  // namespace dmc5rt
