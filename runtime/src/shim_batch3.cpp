@@ -1166,9 +1166,9 @@ void s_write_private_profile_string_w(GuestCtx& c) {
   std::filesystem::create_directories(path.parent_path(), ec);
   std::ofstream out(path, std::ios::trunc);
   if (!out) { set_last_error(5); c.gpr[RAX] = 0; return; }
-  for (auto& [sec, kv] : ini) {
-    out << "[" << sec << "]\n";
-    for (auto& [k, v] : kv) out << k << "=" << v << "\n";
+  for (auto& sec_kv : ini) {
+    out << "[" << sec_kv.first << "]\n";
+    for (auto& kv : sec_kv.second) out << kv.first << "=" << kv.second << "\n";
   }
   c.gpr[RAX] = 1;
 }
