@@ -53,6 +53,7 @@ def build_function_map(census):
 
     functions = []
     dll_function_bindings = collections.Counter()
+    dll_functions = collections.Counter()
     import_histogram = collections.Counter()
     for function_rva in sorted(by_function, key=_rva_key):
         imports = sorted(
@@ -62,7 +63,9 @@ def build_function_map(census):
         )
         dlls = {item["dll"] for item in imports}
         for dll in dlls:
-            dll_function_bindings[dll] += 1
+            dll_functions[dll] += 1
+        for item in imports:
+            dll_function_bindings[item["dll"]] += 1
         import_histogram[len(imports)] += 1
         functions.append({
             "function_rva": function_rva,
@@ -97,7 +100,11 @@ def build_function_map(census):
             str(count): import_histogram[count]
             for count in sorted(import_histogram)
         },
-        "function_bindings_by_dll": dict(
+        "functions_by_dll": dict(
+            sorted(dll_functions.items(),
+                   key=lambda item: (-item[1], item[0].lower()))
+        ),
+        "function_import_bindings_by_dll": dict(
             sorted(dll_function_bindings.items(),
                    key=lambda item: (-item[1], item[0].lower()))
         ),
@@ -190,11 +197,12 @@ def to_markdown(report):
         "",
         "## DLL distribution",
         "",
-        "| DLL | Function bindings |",
-        "|---|---:|",
+        "| DLL | Distinct functions | Function/API bindings |",
+        "|---|---:|---:|",
     ]
-    for dll, count in summary["function_bindings_by_dll"].items():
-        lines.append(f"| {dll} | {count} |")
+    for dll, count in summary["functions_by_dll"].items():
+        bindings = summary["function_import_bindings_by_dll"][dll]
+        lines.append(f"| {dll} | {count} | {bindings} |")
 
     lines += [
         "",
