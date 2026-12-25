@@ -12,6 +12,8 @@ jobs:
         run: |
           pip install --quiet capstone
           python3 tests/test_census.py
+          python3 tests/test_iat_function_report.py
+          python3 tests/test_import_matrix.py
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1
         with:
@@ -38,6 +40,9 @@ jobs:
           g++ -std=c++17 -Iruntime/include tests/raw_input_host_test.cpp \
             -Lbuild -ldmc5rt -o build/raw_input_host_test
           ./build/raw_input_host_test
+          g++ -std=c++17 -Iruntime/include tests/lift_differential_test.cpp \
+            -Lbuild -ldmc5rt -o build/lift_differential_test
+          ./build/lift_differential_test
       # APK packaging + stable signing land at M3/M4. Signing secrets:
       # DMC5_RECOMP_SIGN_KEYSTORE_B64 / DMC5_RECOMP_SIGN_PASS
       # (Actions secrets only, never committed).

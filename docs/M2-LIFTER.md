@@ -207,3 +207,25 @@ Coordinate scaling, pointer capture, multi-touch gestures, controller
 hot-plug, and device-specific mapping remain open. The new host test exercises
 the input snapshot and key/pointer/button message encoding; it does not prove
 Android device integration or gameplay input.
+
+## Phase A/B execution (2026-12-25, PLAN.md)
+
+Gate A PASS at D0: clean checkout `ce1242e`, clean-tree OK (66 files,
+`text/` notes kept per owner instruction, nothing deleted), census +
+IAT tests OK with Capstone 5.0.7, CMake runtime build OK, host /
+window / input / Raw Input tests OK locally and CI run `51741345231`
+green. Full commands/results: `docs/ENGINEERING-LOG.md`.
+
+Phase B partial (metadata only): `tools/import_matrix.py` +
+`docs/import-matrix.json` + `tests/test_import_matrix.py` — 553
+imports, all referenced (9,054 instruction refs), 59 exact pairs
+implemented, 494 referenced-not-implemented, path class unknown
+until caller tracing. Synthetic lift differential
+(`tests/lift_differential_test.cpp`) passes; it validates the lift
+contract, not pcrecomp. pcrecomp `sp00nznet/pcrecomp` MIT rev
+`8988811` recorded, not vendored, not executed this session.
+
+**M2 remains HOLD.** Gate B still needs owner-local evidence:
+pinned-exe census re-run + SHA match, one real function
+lift/compile/differential, function-scoped x87/VEX/GS/EH counts,
+caller-path tracing. No boot/FPS claim.

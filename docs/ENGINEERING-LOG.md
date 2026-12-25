@@ -1,0 +1,64 @@
+# Engineering log
+
+## 2026-12-25 — PLAN.md Phase A (baseline freeze) + Phase B (partial)
+
+Baseline: `main` at `ce1242eede7e88929d6b42659ecadf8599ffb36e`, clean
+checkout, `git status --short` empty. No repository file deleted; the
+manually uploaded `text/` notes stay (owner instruction 2026-12-25).
+
+Toolchain (local host): Python 3.12.3, CMake 3.28.3, g++ 13.3.0,
+Capstone 5.0.7 (venv; CI installs Capstone the same way).
+
+Exact CI commands run locally, all exit 0:
+
+- `python3 tools/check_clean_tree.py` → `clean-tree check OK (66 tracked files)`
+- `python3 tests/test_census.py` (with Capstone) → `census test OK`
+  (without Capstone it degrades to a byte scan and still passes; the
+  Capstone run is the evidence-grade one)
+- `python3 tests/test_iat_function_report.py` → `IAT function report test OK`
+- `cmake -S runtime -B build -DCMAKE_BUILD_TYPE=Release` +
+  `cmake --build build` → `libdmc5rt.a` built
+- host/window/input/raw-input tests (CI compile lines) → all OK:
+  `[m2-host-test] … OK`, `[user32-host-test] … OK`,
+  `[input-host-test] … OK`, `[raw-input-host-test] … OK`
+
+CI agrees: run `51741345231` on `ce1242e` success.
+
+**Gate A: PASS. Evidence level D0** (host runtime builds + host tests).
+No Android shell, no generated game code, no boot claim.
+
+### Phase B progress (metadata-only, exe stays local to the owner)
+
+- `tools/import_matrix.py` reconciles `census-real-exe.json` +
+  `docs/iat-function-map.json` + `register_shim` literals into
+  `docs/import-matrix.json`, tested by `tests/test_import_matrix.py`:
+  553 imports, all 553 IAT slots referenced in scanned code
+  (9,054 instruction references, 149 slots without function
+  attribution), **59 exact DLL+symbol pairs implemented** in runtime
+  sources (up from 30 in the earlier audit; window + Raw Input
+  registrations landed since), 494 referenced-but-not-implemented,
+  72 registered pairs total. `path_class` stays `unknown` for every
+  import: reference ≠ reachable, registered ≠ semantics-validated.
+- `tests/lift_differential_test.cpp`: synthetic hand-lifted-style
+  functions (clamp-add with OF/branch/stack-arg/memory store, memory
+  sum with flags) differentially checked against reference semantics,
+  including INT64 overflow edges. Passes locally; wired into CI.
+  This validates the lift contract, **not** pcrecomp output.
+- pcrecomp candidate recorded: `sp00nznet/pcrecomp`, MIT, revision
+  `89888118925aaf919d39023e52a468648fd66921` (scratch checkout only,
+  not vendored). Its code was **not executed** in this session
+  (execution-risk check on the fetched tree); the real-function
+  lift/compile/differential still needs the owner's local exe plus
+  approval to run the lifter.
+
+**Gate B: HOLD** (unchanged). Missing evidence, in order:
+1. Owner-local Capstone census re-run on the pinned exe + SHA-256
+   match confirmation (metadata JSON only leaves the device).
+2. One real .text function lift → compile → differential on the
+   owner's machine; unsupported-instruction list from that function.
+3. Function-scoped x87/VEX/GS/EH measurement (not linear sweep).
+4. Caller-path tracing to move imports out of `path_class=unknown`.
+
+Next exact task: item 1+2 above (owner-local), then M2 GO/HOLD
+re-decision in `docs/M2-LIFTER.md`. Do not start the Android shell
+(Phase C) before Gate B evidence exists.
