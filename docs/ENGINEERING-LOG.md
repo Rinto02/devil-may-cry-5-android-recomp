@@ -371,3 +371,24 @@ guest vbptrs (istream off=24, ostream off=8, shared ios) preserved.
 Host test: device shape + iostream shape, 96 checks PASS.
 Device rerun pending (link only, no recompile); D4 not complete,
 title/boot not claimed.
+
+## 2026-12-25 MSVCP batch + command line (ahead of device trace)
+Assembly 0x1424a4c80: istream ctor then ios_at=this+[vbptr+4],
+unsetf(1) IAT 0x4515508, precision(6) 0x4515510, operator bool
+0x4515500, get 0x45155b0, istream _D dtor 0x45155b8, streambuf dtor
+0x4515548; caller repeats to_wstring helpers, then GetCommandLineW
+0x4515260 + CommandLineToArgvW 0x4515848 + file-stream helpers.
+Batch: streambuf guest-field sync both ways (setg/setp/gbump/_Pninc/
+sgetc/sputc/xsgetn/xsputn, elem char/wchar, put-area grow), ios guest
+sync (_Mystate/_Fmtfl/_Prec/_Wide/_Mystrbuf/_Tiestr; fail/good/bool/
+setstate/precision/width/flags/unsetf/rdbuf/tie), sentry _Ipfx tie
+flush + _Osfx/flush sync, facet vtable generic virtual (num_put::put
+format+width/fill, num_get::get parse, ctype do_is, decimal_point;
+no facet imports exist), distinct locale::id objects + stable ids,
+_Getgloballocale/getloc return live _Locimp, _Getcat writes facet,
+imbue stores _Plocale. Identity-mem alloc_guest was returning 0 in
+all four shim files (c.mem null) so GetCommandLineW/argv/locale were
+null on device: identity now host-callocs (guest VA == host VA).
+CommandLineToArgvW Windows backslash/quote rules + empty-cmdline
+argv[0]. Host: shim_batch2 115 checks + full host suite PASS.
+Device rerun pending (link only); D4/title not claimed.

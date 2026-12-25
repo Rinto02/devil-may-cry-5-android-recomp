@@ -2,6 +2,7 @@
 #include "dmc5rt/guest.h"
 #include "dmc5rt/log.h"
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -35,7 +36,12 @@ constexpr uint64_t kComBase = 0x7FF100000000ull;
 constexpr int kSlots = 160;
 
 uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
-  if (!c.mem || !size) return 0;
+  if (!size) return 0;
+  if (c.identity_mem) {  // guest VA == host VA: host heap is guest heap
+    void* p = std::calloc(1, (size_t)size);
+    return (uint64_t)(uintptr_t)p;
+  }
+  if (!c.mem) return 0;
   if (!c.bump) c.bump = 0x100000;
   uint64_t at = (c.bump + 15) & ~15ull;
   if (size > c.mem_size || at > c.mem_size - size) return 0;

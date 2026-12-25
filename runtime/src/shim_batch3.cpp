@@ -46,7 +46,12 @@ uint64_t stack_arg(GuestCtx& c, int idx) {
   return v;
 }
 uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
-  if (!c.mem || !size) return 0;
+  if (!size) return 0;
+  if (c.identity_mem) {  // guest VA == host VA: host heap is guest heap
+    void* p = std::calloc(1, (size_t)size);
+    return (uint64_t)(uintptr_t)p;
+  }
+  if (!c.mem) return 0;
   if (!c.bump) c.bump = 0x100000;
   uint64_t at = (c.bump + 15) & ~15ull;
   if (size > c.mem_size || at > c.mem_size - size) return 0;
@@ -1674,20 +1679,31 @@ void s_sh_get_folder_path_w(GuestCtx& c) {  // (hwnd, csidl, token, flags, path)
   c.gpr[RAX] = 0;
 }
 void s_command_line_to_argv_w(GuestCtx& c) {  // (cmdline, argcOut)
+  // Windows rules: backslashes literal unless before a quote (2n -> n
+  // literal + quote toggles, 2n+1 -> n literal + literal quote).
   std::string cmd = wide_to_utf8(read_wide(c, c.gpr[RCX]));
   std::vector<std::string> argv;
   for (size_t i = 0; i < cmd.size();) {
-    while (i < cmd.size() && std::isspace((uint8_t)cmd[i])) i++;
+    while (i < cmd.size() && (cmd[i] == ' ' || cmd[i] == '\t')) i++;
     if (i >= cmd.size()) break;
     std::string arg;
     bool quoted = false;
-    while (i < cmd.size() && (quoted || !std::isspace((uint8_t)cmd[i]))) {
-      if (cmd[i] == '"') quoted = !quoted;
-      else arg.push_back(cmd[i]);
-      i++;
+    while (i < cmd.size() && (quoted || (cmd[i] != ' ' && cmd[i] != '\t'))) {
+      if (cmd[i] == '\\') {
+        size_t n = 0;
+        while (i < cmd.size() && cmd[i] == '\\') { n++; i++; }
+        if (i < cmd.size() && cmd[i] == '"') {
+          arg.append(n / 2, '\\');
+          if (n % 2) arg.push_back('"');
+          else quoted = !quoted;
+          i++;
+        } else arg.append(n, '\\');
+      } else if (cmd[i] == '"') { quoted = !quoted; i++; }
+      else arg.push_back(cmd[i++]);
     }
     argv.push_back(arg);
   }
+  if (argv.empty()) argv.push_back("C:\\Games\\DevilMayCry5\\DevilMayCry5.exe");
   uint64_t table = alloc_guest(c, (argv.size() + 1) * 8);
   if (!table) { c.gpr[RAX] = 0; return; }
   for (size_t i = 0; i < argv.size(); i++) {

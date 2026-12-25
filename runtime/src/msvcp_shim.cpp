@@ -20,6 +20,7 @@ namespace {
 struct Buf {
   uint64_t eback = 0, gptr = 0, egptr = 0;
   uint64_t pbase = 0, pptr = 0, epptr = 0;
+  int elem = 2;  // char=1, wchar=2 (set by ctor/setg/setp)
   std::recursive_mutex lock;
 };
 struct Ios {
@@ -43,7 +44,12 @@ Ios& ios(uint64_t self) {
   return g_ios[self];
 }
 uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
-  if ((!c.mem && !c.identity_mem) || !size) return 0;
+  if (!size) return 0;
+  if (c.identity_mem) {  // guest VA == host VA: host heap is guest heap
+    void* p = std::calloc(1, (size_t)size);
+    return (uint64_t)(uintptr_t)p;
+  }
+  if (!c.mem) return 0;
   if (!c.bump) c.bump = 0x100000;
   uint64_t at = (c.bump + 15) & ~15ull;
   if (size > c.mem_size || at > c.mem_size - size) return 0;
@@ -73,6 +79,9 @@ uint64_t g_locale_obj[8] = {};
 uint64_t g_locimp[16] = {};
 uint64_t g_facetvec[64] = {};
 uint64_t g_facet_obj[16] = {};
+uint64_t g_facet_objs[64][4] = {};
+uint64_t g_facet_vtbl[16] = {};
+void s_facet_generic(GuestCtx& c);
 int32_t g_vb_pool[64][2] = {};
 int g_vb_pool_next = 0;
 uint64_t g_last_ios_ctor = 0;  // virtual-base basic_ios constructed first
@@ -103,8 +112,18 @@ void init_tables() {
   g_buf_vtbl[14] = synth("?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z");
   // locale::_Ptr must be non-null: guest use_facet/getloc inline code
   // dereferences _Ploc->_Facetvec[id]; a zeroed locale faults at 0.
-  for (auto& f : g_facetvec) f = (uint64_t)(uintptr_t)g_facet_obj;
-  g_facet_obj[0] = (uint64_t)(uintptr_t)g_ios_vtbl;
+  // Facets: guest use_facet<T> reads _Facetvec[id] and calls a virtual
+  // (num_put::put / num_get::get / ctype::do_is / numpunct::do_decimal_point)
+  // through its vtable. No facet imports exist, so every facet slot
+  // dispatches to s_facet_generic, which identifies the call by args.
+  uint64_t fg = synth("?put@?$num_put@_WU?$char_traits@_W@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAV?$basic_ios@_WU?$char_traits@_W@std@@@2@_W_J@Z");
+  for (auto& v : g_facet_vtbl) v = fg;
+  g_facet_vtbl[0] = d;
+  for (int i = 0; i < 64; i++) {
+    g_facet_objs[i][0] = (uint64_t)(uintptr_t)g_facet_vtbl;
+    g_facetvec[i] = (uint64_t)(uintptr_t)g_facet_objs[i];
+  }
+  g_facet_obj[0] = (uint64_t)(uintptr_t)g_facet_vtbl;
   g_locimp[0] = 0x7fffffff;  // refcount-ish
   g_locimp[1] = (uint64_t)(uintptr_t)g_facetvec;
   g_locimp[2] = 64;          // _Facetcount
@@ -160,6 +179,50 @@ void buf_init_guest(GuestCtx& c, uint64_t self) {
   wr32g(c, self + 0x48, 0); wr32g(c, self + 0x4c, 0);
   wr64g(c, self + 0x50, self + 0x48); wr64g(c, self + 0x58, self + 0x4c);
   wr64g(c, self + 0x60, (uint64_t)(uintptr_t)g_locale_obj);
+}
+// Guest inline streambuf code (stringbuf _Init/str, sentry, operator<<)
+// reads/writes _Gfirst/_Gnext/_Gcount/_Pfirst/_Pnext/_Pcount directly,
+// bypassing imports. Guest memory is truth: adopt it before shim ops,
+// write it back after mutations, or inline reads see stale nulls.
+void buf_sync_to_guest(GuestCtx& c, uint64_t self) {
+  if (!self) return;
+  Buf& b = buf(self);
+  wr64g(c, self + 0x08, b.eback); wr64g(c, self + 0x10, b.pbase);
+  wr64g(c, self + 0x18, self + 0x08); wr64g(c, self + 0x20, self + 0x10);
+  wr64g(c, self + 0x28, b.gptr); wr64g(c, self + 0x30, b.pptr);
+  wr64g(c, self + 0x38, self + 0x28); wr64g(c, self + 0x40, self + 0x30);
+  int64_t gc = b.egptr > b.gptr ? (int64_t)((b.egptr - b.gptr) / b.elem) : 0;
+  int64_t pc = b.epptr > b.pptr ? (int64_t)((b.epptr - b.pptr) / b.elem) : 0;
+  wr32g(c, self + 0x48, (uint32_t)gc); wr32g(c, self + 0x4c, (uint32_t)pc);
+  wr64g(c, self + 0x50, self + 0x48); wr64g(c, self + 0x58, self + 0x4c);
+  if (!rd64g(c, self + 0x60)) wr64g(c, self + 0x60, (uint64_t)(uintptr_t)g_locale_obj);
+}
+void buf_sync_from_guest(GuestCtx& c, uint64_t self) {
+  if (!self) return;
+  if (rd64g(c, self + 0x38) != self + 0x28 ||
+      rd64g(c, self + 0x40) != self + 0x30) return;  // not initialized
+  Buf& b = buf(self);
+  b.eback = rd64g(c, self + 0x08); b.pbase = rd64g(c, self + 0x10);
+  b.gptr = rd64g(c, self + 0x28); b.pptr = rd64g(c, self + 0x30);
+  uint32_t gc = 0, pc = 0;
+  guest_read(c, self + 0x48, gc); guest_read(c, self + 0x4c, pc);
+  b.egptr = b.gptr ? b.gptr + (uint64_t)gc * b.elem : 0;
+  b.epptr = b.pptr ? b.pptr + (uint64_t)pc * b.elem : 0;
+}
+// Grow put area (wostringstream with no setp yet / full): allocate a
+// fresh guest buffer, copy pending output, setp it. Guest str() syncs
+// from pbase..pptr, which buf_sync_to_guest keeps current.
+bool buf_grow_put(GuestCtx& c, uint64_t self, uint64_t need_elems) {
+  Buf& b = buf(self);
+  uint64_t used = b.pptr > b.pbase ? (b.pptr - b.pbase) / b.elem : 0;
+  uint64_t cap = used + need_elems + 64;
+  uint64_t at = alloc_guest(c, cap * b.elem);
+  if (!at) return false;
+  if (used && guest_range(c, b.pbase, (size_t)used * b.elem))
+    std::memcpy(guest_ptr(c, at), guest_ptr(c, b.pbase), (size_t)used * b.elem);
+  b.pbase = at; b.pptr = at + used * b.elem; b.epptr = at + cap * b.elem;
+  buf_sync_to_guest(c, self);
+  return true;
 }
 // Resolve virtual-base basic_ios via guest vbptr (preserve it). When
 // vbptr is null we must install a fallback vbtable regardless of
@@ -224,6 +287,8 @@ uint64_t stream_ios_guest(GuestCtx& c, uint64_t self, bool most_derived,
 }
 // --- streambuf core (elem = 1 or 2 bytes) ---
 int64_t sgetc_impl(GuestCtx& c, uint64_t self, int elem) {
+  buf(self).elem = elem;
+  buf_sync_from_guest(c, self);
   Buf& b = buf(self);
   if (b.gptr && b.gptr < b.egptr) {
     if (elem == 1) { uint8_t v = 0; return guest_read(c, b.gptr, v) ? v : -1; }
@@ -233,45 +298,54 @@ int64_t sgetc_impl(GuestCtx& c, uint64_t self, int elem) {
 }
 int64_t sbumpc_impl(GuestCtx& c, uint64_t self, int elem) {
   int64_t v = sgetc_impl(c, self, elem);
-  if (v >= 0) buf(self).gptr += elem;
+  if (v >= 0) { buf(self).gptr += elem; buf_sync_to_guest(c, self); }
   return v;
 }
-void s_buf_ctor(GuestCtx& c) { Buf& b = buf(c.gpr[RCX]); b.eback=b.gptr=b.egptr=b.pbase=b.pptr=b.epptr=0; buf_init_guest(c, c.gpr[RCX]); if (c.identity_mem) dump_obj("streambuf", c.gpr[RCX], 20); c.gpr[RAX] = c.gpr[RCX]; }
+template <int E> void s_buf_ctor(GuestCtx& c) { Buf& b = buf(c.gpr[RCX]); b.eback=b.gptr=b.egptr=b.pbase=b.pptr=b.epptr=0; b.elem=E; buf_init_guest(c, c.gpr[RCX]); if (c.identity_mem) dump_obj("streambuf", c.gpr[RCX], 20); c.gpr[RAX] = c.gpr[RCX]; }
 void s_buf_dtor(GuestCtx& c) {
+  buf_sync_to_guest(c, c.gpr[RCX]);  // guest stringbuf dtor reads fields after
   std::lock_guard<std::mutex> g(g_m);
   auto it = g_bufs.find(c.gpr[RCX]);
   if (it != g_bufs.end()) { delete it->second; g_bufs.erase(it); }
   c.gpr[RAX] = c.gpr[RCX];
 }
-void s_setg(GuestCtx& c) {
-  Buf& b = buf(c.gpr[RCX]);
+template <int E> void s_setg(GuestCtx& c) {
+  Buf& b = buf(c.gpr[RCX]); b.elem = E;
   b.eback = c.gpr[RDX]; b.gptr = c.gpr[8]; b.egptr = c.gpr[9];
+  buf_sync_to_guest(c, c.gpr[RCX]);
   c.gpr[RAX] = 0;
 }
-void s_setp(GuestCtx& c) {  // (first,last)
-  Buf& b = buf(c.gpr[RCX]);
+template <int E> void s_setp(GuestCtx& c) {  // (first,last)
+  Buf& b = buf(c.gpr[RCX]); b.elem = E;
   b.pbase = b.pptr = c.gpr[RDX]; b.epptr = c.gpr[8];
+  buf_sync_to_guest(c, c.gpr[RCX]);
   c.gpr[RAX] = 0;
 }
-void s_setp3(GuestCtx& c) {  // (first,next,last) wchar overload
-  Buf& b = buf(c.gpr[RCX]);
+template <int E> void s_setp3(GuestCtx& c) {  // (first,next,last)
+  Buf& b = buf(c.gpr[RCX]); b.elem = E;
   b.pbase = c.gpr[RDX]; b.pptr = c.gpr[8]; b.epptr = c.gpr[9];
+  buf_sync_to_guest(c, c.gpr[RCX]);
   c.gpr[RAX] = 0;
 }
-void s_eback(GuestCtx& c) { c.gpr[RAX] = buf(c.gpr[RCX]).eback; }
-void s_gptr(GuestCtx& c) { c.gpr[RAX] = buf(c.gpr[RCX]).gptr; }
-void s_egptr(GuestCtx& c) { c.gpr[RAX] = buf(c.gpr[RCX]).egptr; }
-void s_pptr(GuestCtx& c) { c.gpr[RAX] = buf(c.gpr[RCX]).pptr; }
-void s_epptr(GuestCtx& c) { c.gpr[RAX] = buf(c.gpr[RCX]).epptr; }
+void s_eback(GuestCtx& c) { buf_sync_from_guest(c, c.gpr[RCX]); c.gpr[RAX] = buf(c.gpr[RCX]).eback; }
+void s_gptr(GuestCtx& c) { buf_sync_from_guest(c, c.gpr[RCX]); c.gpr[RAX] = buf(c.gpr[RCX]).gptr; }
+void s_egptr(GuestCtx& c) { buf_sync_from_guest(c, c.gpr[RCX]); c.gpr[RAX] = buf(c.gpr[RCX]).egptr; }
+void s_pptr(GuestCtx& c) { buf_sync_from_guest(c, c.gpr[RCX]); c.gpr[RAX] = buf(c.gpr[RCX]).pptr; }
+void s_epptr(GuestCtx& c) { buf_sync_from_guest(c, c.gpr[RCX]); c.gpr[RAX] = buf(c.gpr[RCX]).epptr; }
 template <int E> void s_gbump_t(GuestCtx& c) {
+  buf(c.gpr[RCX]).elem = E; buf_sync_from_guest(c, c.gpr[RCX]);
   Buf& b = buf(c.gpr[RCX]);
-  b.gptr += (uint64_t)(int64_t)(int32_t)c.gpr[RDX] * E;
+  if (b.gptr) b.gptr += (uint64_t)(int64_t)(int32_t)c.gpr[RDX] * E;
+  buf_sync_to_guest(c, c.gpr[RCX]);
   c.gpr[RAX] = 0;
 }
 template <int E> void s_pninc(GuestCtx& c) {  // _Pninc: return pptr++
+  buf(c.gpr[RCX]).elem = E; buf_sync_from_guest(c, c.gpr[RCX]);
   Buf& b = buf(c.gpr[RCX]);
+  if (!b.pptr || b.pptr >= b.epptr) buf_grow_put(c, c.gpr[RCX], 1);
   c.gpr[RAX] = b.pptr;
   if (b.pptr) b.pptr += E;
+  buf_sync_to_guest(c, c.gpr[RCX]);
 }
 template <int E> void s_sgetc(GuestCtx& c) {
   c.gpr[RAX] = (uint64_t)sgetc_impl(c, c.gpr[RCX], E);
@@ -281,15 +355,18 @@ template <int E> void s_snextc(GuestCtx& c) {
   c.gpr[RAX] = (uint64_t)sgetc_impl(c, c.gpr[RCX], E);
 }
 template <int E> void s_sputc(GuestCtx& c) {
+  buf(c.gpr[RCX]).elem = E; buf_sync_from_guest(c, c.gpr[RCX]);
   Buf& b = buf(c.gpr[RCX]);
+  if (!b.pptr || b.pptr >= b.epptr) buf_grow_put(c, c.gpr[RCX], 1);
   if (b.pptr && b.pptr < b.epptr) {
     bool ok = E == 1 ? guest_write(c, b.pptr, (uint8_t)c.gpr[RDX])
                      : guest_write(c, b.pptr, (uint16_t)c.gpr[RDX]);
-    if (ok) { b.pptr += E; c.gpr[RAX] = c.gpr[RDX]; return; }
+    if (ok) { b.pptr += E; buf_sync_to_guest(c, c.gpr[RCX]); c.gpr[RAX] = c.gpr[RDX]; return; }
   }
   c.gpr[RAX] = (uint64_t)-1;  // overflow() base: EOF
 }
 template <int E> void s_xsgetn(GuestCtx& c) {  // (dst,count) -> copied
+  buf(c.gpr[RCX]).elem = E; buf_sync_from_guest(c, c.gpr[RCX]);
   Buf& b = buf(c.gpr[RCX]);
   int64_t want = (int64_t)c.gpr[8];
   int64_t avail = b.gptr && b.egptr > b.gptr ? (int64_t)((b.egptr - b.gptr) / E) : 0;
@@ -300,11 +377,15 @@ template <int E> void s_xsgetn(GuestCtx& c) {  // (dst,count) -> copied
     std::memcpy(guest_ptr(c, c.gpr[RDX]), guest_ptr(c, b.gptr), (size_t)n * E);
     b.gptr += (uint64_t)n * E;
   } else n = 0;
+  buf_sync_to_guest(c, c.gpr[RCX]);
   c.gpr[RAX] = (uint64_t)n;
 }
 template <int E> void s_xsputn(GuestCtx& c) {  // (src,count) -> copied
+  buf(c.gpr[RCX]).elem = E; buf_sync_from_guest(c, c.gpr[RCX]);
   Buf& b = buf(c.gpr[RCX]);
   int64_t want = (int64_t)c.gpr[8];
+  if (want > 0 && (!b.pptr || b.epptr - b.pptr < (uint64_t)want * E))
+    buf_grow_put(c, c.gpr[RCX], (uint64_t)want);
   int64_t avail = b.pptr && b.epptr > b.pptr ? (int64_t)((b.epptr - b.pptr) / E) : 0;
   int64_t n = want < avail ? want : avail;
   if (n < 0) n = 0;
@@ -313,22 +394,73 @@ template <int E> void s_xsputn(GuestCtx& c) {  // (src,count) -> copied
     std::memcpy(guest_ptr(c, b.pptr), guest_ptr(c, c.gpr[RDX]), (size_t)n * E);
     b.pptr += (uint64_t)n * E;
   } else n = 0;
+  buf_sync_to_guest(c, c.gpr[RCX]);
   c.gpr[RAX] = (uint64_t)n;
 }
 void s_eof(GuestCtx& c) { c.gpr[RAX] = (uint64_t)-1; }  // overflow/underflow/uflow/pbackfail base
 void s_sync(GuestCtx& c) { c.gpr[RAX] = 0; }
 void s_showmanyc(GuestCtx& c) {
+  buf_sync_from_guest(c, c.gpr[RCX]);
   Buf& b = buf(c.gpr[RCX]);
-  c.gpr[RAX] = b.gptr && b.egptr > b.gptr ? b.egptr - b.gptr : 0;
+  c.gpr[RAX] = b.gptr && b.egptr > b.gptr ? (b.egptr - b.gptr) / b.elem : 0;
 }
 void s_setbuf(GuestCtx& c) { c.gpr[RAX] = c.gpr[RCX]; }  // returns this
-void s_imbue(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_imbue(GuestCtx& c) {  // (locale&): store _Plocale from locale._Ptr
+  uint64_t loc = c.gpr[RDX] ? rd64g(c, c.gpr[RDX]) : 0;
+  if (loc) wr64g(c, c.gpr[RCX] + 0x60, loc);
+  c.gpr[RAX] = 0;
+}
 void s_buf_lock(GuestCtx& c) { buf(c.gpr[RCX]).lock.lock(); c.gpr[RAX] = 0; }
 void s_buf_unlock(GuestCtx& c) { buf(c.gpr[RCX]).lock.unlock(); c.gpr[RAX] = 0; }
 // --- ios_base / basic_ios ---
+// Guest inline ios code reads _Mystate/_Fmtfl/_Prec/_Wide/_Mystrbuf/
+// _Tiestr at ios_at offsets directly; host Ios must mirror guest fields
+// both ways (assembly after istream ctor: unsetf(1), precision(6) on
+// ios_at=stream+[vbptr+4], then operator bool / get / dtors).
+uint64_t ios_at_of(GuestCtx& c, uint64_t self) {
+  if (!self) return 0;
+  uint64_t vbptr = rd64g(c, self);
+  if (vbptr && vbptr != (uint64_t)(uintptr_t)g_ios_vtbl) {
+    int32_t off = 0;
+    if (c.identity_mem || vbptr >= c.mem_size)
+      std::memcpy(&off, (void*)(uintptr_t)(vbptr + 4), 4);
+    else if (!guest_read(c, vbptr + 4, off)) off = 0;
+    if (off > 0 && off <= 0x100 && rd64g(c, self + off + 0x40))
+      return self + (uint64_t)off;
+  }
+  return self;
+}
+bool ios_guest_init(GuestCtx& c, uint64_t ios_at) {
+  return ios_at && (rd64g(c, ios_at + 0x40) || rd64g(c, ios_at + 0x48));
+}
+int32_t ios_state(GuestCtx& c, uint64_t self) {
+  uint64_t at = ios_at_of(c, self);
+  if (ios_guest_init(c, at)) {
+    uint32_t st = 0; guest_read(c, at + 0x10, st);
+    ios(at).state = (int32_t)st;
+    return (int32_t)st;
+  }
+  return ios(self).state;
+}
+void ios_write_state(GuestCtx& c, uint64_t self, int32_t st) {
+  uint64_t at = ios_at_of(c, self);
+  ios(at).state = st; ios(self).state = st;
+  if (at) wr32g(c, at + 0x10, (uint32_t)st);
+}
+uint64_t ios_rdbuf_of(GuestCtx& c, uint64_t self) {
+  uint64_t at = ios_at_of(c, self);
+  uint64_t sb = at ? rd64g(c, at + 0x48) : 0;
+  if (!sb) sb = ios(at).rdbuf;
+  if (!sb) sb = ios(self).rdbuf;
+  return sb;
+}
 void s_ios_ctor(GuestCtx& c) { g_last_ios_ctor = c.gpr[RCX]; ios_init_guest(c, c.gpr[RCX], 0); if (c.identity_mem) dump_obj("basic_ios", c.gpr[RCX], 12); c.gpr[RAX] = c.gpr[RCX]; }
 void s_ios_dtor(GuestCtx& c) {
-  std::lock_guard<std::mutex> g(g_m); g_ios.erase(c.gpr[RCX]);
+  uint64_t at = ios_at_of(c, c.gpr[RCX]);
+  std::lock_guard<std::mutex> g(g_m);
+  g_ios.erase(c.gpr[RCX]); g_ios.erase(at);
+  if (g_last_ios_ctor == c.gpr[RCX] || g_last_ios_ctor == at)
+    g_last_ios_ctor = 0;
   c.gpr[RAX] = c.gpr[RCX];
 }
 template <bool ISTREAM>
@@ -353,63 +485,113 @@ void s_stream_ctor(GuestCtx& c) {  // (streambuf*, bool _MostDerived)
   }
   if (ios_at && ios_at == g_last_ios_ctor) g_last_ios_ctor = 0;  // consumed
   Ios& i = ios(self); i = Ios(); i.rdbuf = sb;  // host alias by stream this
+  if (ios_at) { Ios& j = ios(ios_at); j = Ios(); j.rdbuf = sb; }
   if (ISTREAM) wr64g(c, self + 8, 0);           // _Chcount
   c.gpr[RAX] = self;
 }
-void s_fail(GuestCtx& c) { c.gpr[RAX] = (ios(c.gpr[RCX]).state & 6) ? 1 : 0; }
-void s_good(GuestCtx& c) { c.gpr[RAX] = ios(c.gpr[RCX]).state == 0 ? 1 : 0; }
-void s_bool(GuestCtx& c) { c.gpr[RAX] = (ios(c.gpr[RCX]).state & 6) ? 0 : 1; }
+void s_fail(GuestCtx& c) { c.gpr[RAX] = (ios_state(c, c.gpr[RCX]) & 6) ? 1 : 0; }
+void s_good(GuestCtx& c) { c.gpr[RAX] = ios_state(c, c.gpr[RCX]) == 0 ? 1 : 0; }
+void s_bool(GuestCtx& c) { c.gpr[RAX] = (ios_state(c, c.gpr[RCX]) & 6) ? 0 : 1; }
 void s_precision(GuestCtx& c) {
-  Ios& i = ios(c.gpr[RCX]);
-  c.gpr[RAX] = (uint64_t)i.precision; i.precision = (int64_t)c.gpr[RDX];
+  uint64_t at = ios_at_of(c, c.gpr[RCX]);
+  int64_t old = ios(at).precision;
+  if (ios_guest_init(c, at)) guest_read(c, at + 0x20, old);
+  c.gpr[RAX] = (uint64_t)old;
+  ios(at).precision = ios(c.gpr[RCX]).precision = (int64_t)c.gpr[RDX];
+  if (at) wr64g(c, at + 0x20, c.gpr[RDX]);
 }
-void s_width_get(GuestCtx& c) { c.gpr[RAX] = (uint64_t)ios(c.gpr[RCX]).width; }
+void s_width_get(GuestCtx& c) {
+  uint64_t at = ios_at_of(c, c.gpr[RCX]);
+  int64_t w = ios(at).width;
+  if (ios_guest_init(c, at)) guest_read(c, at + 0x28, w);
+  c.gpr[RAX] = (uint64_t)w;
+}
 void s_width_set(GuestCtx& c) {
-  Ios& i = ios(c.gpr[RCX]);
-  c.gpr[RAX] = (uint64_t)i.width; i.width = (int64_t)c.gpr[RDX];
+  uint64_t at = ios_at_of(c, c.gpr[RCX]);
+  int64_t old = ios(at).width;
+  if (ios_guest_init(c, at)) guest_read(c, at + 0x28, old);
+  c.gpr[RAX] = (uint64_t)old;
+  ios(at).width = ios(c.gpr[RCX]).width = (int64_t)c.gpr[RDX];
+  if (at) wr64g(c, at + 0x28, c.gpr[RDX]);
 }
-void s_flags(GuestCtx& c) { c.gpr[RAX] = (uint32_t)ios(c.gpr[RCX]).flags; }
+int32_t ios_flags(GuestCtx& c, uint64_t self) {
+  uint64_t at = ios_at_of(c, self);
+  if (ios_guest_init(c, at)) {
+    uint32_t f = 0; guest_read(c, at + 0x18, f);
+    ios(at).flags = (int32_t)f; return (int32_t)f;
+  }
+  return ios(self).flags;
+}
+void s_flags(GuestCtx& c) { c.gpr[RAX] = (uint32_t)ios_flags(c, c.gpr[RCX]); }
 void s_unsetf(GuestCtx& c) {
-  Ios& i = ios(c.gpr[RCX]);
-  c.gpr[RAX] = (uint32_t)i.flags; i.flags &= ~(int32_t)c.gpr[RDX];
+  uint64_t at = ios_at_of(c, c.gpr[RCX]);
+  int32_t old = ios_flags(c, c.gpr[RCX]);
+  c.gpr[RAX] = (uint32_t)old;
+  int32_t nw = old & ~(int32_t)c.gpr[RDX];
+  ios(at).flags = ios(c.gpr[RCX]).flags = nw;
+  if (at) wr32g(c, at + 0x18, (uint32_t)nw);
 }
 void s_setstate(GuestCtx& c) {  // (bits, reraise)
-  ios(c.gpr[RCX]).state |= (int32_t)c.gpr[RDX];
+  ios_write_state(c, c.gpr[RCX],
+                  ios_state(c, c.gpr[RCX]) | (int32_t)c.gpr[RDX]);
   c.gpr[RAX] = 0;
 }
-void s_rdbuf(GuestCtx& c) { c.gpr[RAX] = ios(c.gpr[RCX]).rdbuf; }
-void s_tie(GuestCtx& c) { c.gpr[RAX] = ios(c.gpr[RCX]).tie; }
+void s_rdbuf(GuestCtx& c) { c.gpr[RAX] = ios_rdbuf_of(c, c.gpr[RCX]); }
+void s_tie(GuestCtx& c) {
+  uint64_t at = ios_at_of(c, c.gpr[RCX]);
+  uint64_t t = at ? rd64g(c, at + 0x50) : 0;
+  c.gpr[RAX] = t ? t : ios(at).tie;
+}
 void s_getloc(GuestCtx& c) {  // locale by value: rcx=hidden ret, rdx=this
-  uint64_t loc = alloc_guest(c, 16);
-  guest_write(c, c.gpr[RCX], loc);
+  init_tables();
+  uint64_t at = ios_at_of(c, c.gpr[RDX]);
+  uint64_t ploc = at ? rd64g(c, at + 0x40) : 0;
+  if (!ploc) ploc = (uint64_t)(uintptr_t)g_locale_obj;
+  guest_write(c, c.gpr[RCX], ploc);  // locale._Ptr -> _Locimp (facetvec live)
   c.gpr[RAX] = c.gpr[RCX];
 }
-void s_ipfx(GuestCtx& c) {  // _Ipfx(bool): true if stream good
-  c.gpr[RAX] = ios(c.gpr[RCX]).state == 0 ? 1 : 0;
+void s_ipfx(GuestCtx& c) {  // sentry _Ipfx(bool): flush tie, true if good
+  uint64_t at = ios_at_of(c, c.gpr[RCX]);
+  uint64_t tie = at ? rd64g(c, at + 0x50) : 0;
+  if (tie) { uint64_t sb = ios_rdbuf_of(c, tie); if (sb) buf_sync_to_guest(c, sb); }
+  c.gpr[RAX] = ios_state(c, c.gpr[RCX]) == 0 ? 1 : 0;
 }
-void s_osfx(GuestCtx& c) { c.gpr[RAX] = 0; }
-void s_flush(GuestCtx& c) { c.gpr[RAX] = c.gpr[RCX]; }
+void s_osfx(GuestCtx& c) {
+  uint64_t sb = ios_rdbuf_of(c, c.gpr[RCX]);
+  if (sb) buf_sync_to_guest(c, sb);
+  c.gpr[RAX] = 0;
+}
+void s_flush(GuestCtx& c) {
+  uint64_t sb = ios_rdbuf_of(c, c.gpr[RCX]);
+  if (sb) buf_sync_to_guest(c, sb);
+  c.gpr[RAX] = c.gpr[RCX];
+}
 template <int E> void s_istream_get(GuestCtx& c) {
-  Ios& i = ios(c.gpr[RCX]);
-  int64_t v = i.rdbuf ? sbumpc_impl(c, i.rdbuf, E) : -1;
-  if (v < 0) i.state |= 3;  // eofbit|failbit
+  uint64_t sb = ios_rdbuf_of(c, c.gpr[RCX]);
+  int64_t v = sb ? sbumpc_impl(c, sb, E) : -1;
+  if (v < 0) ios_write_state(c, c.gpr[RCX], ios_state(c, c.gpr[RCX]) | 3);
+  else wr64g(c, c.gpr[RCX] + 8, rd64g(c, c.gpr[RCX] + 8) + 1);  // _Chcount
   c.gpr[RAX] = (uint64_t)v;
 }
 template <int E> void s_extract_real(GuestCtx& c) {  // operator>>(float/double&)
-  Ios& i = ios(c.gpr[RCX]);
+  uint64_t sb = ios_rdbuf_of(c, c.gpr[RCX]);
   std::string text;
-  if (i.rdbuf) {
-    Buf& b = buf(i.rdbuf);
+  if (sb) {
+    buf(sb).elem = E; buf_sync_from_guest(c, sb);
+    Buf& b = buf(sb);
     while (b.gptr && b.gptr < b.egptr) {
-      int64_t ch = sgetc_impl(c, i.rdbuf, E);
+      int64_t ch = -1;
+      if (E == 1) { uint8_t v=0; if (guest_read(c, b.gptr, v)) ch = v; }
+      else { uint16_t v=0; if (guest_read(c, b.gptr, v)) ch = v; }
       if (ch < 0) break;
-      if (text.empty() && std::isspace((int)ch)) { b.gptr += E; continue; }
+      if (text.empty() && ch < 128 && std::isspace((int)ch)) { b.gptr += E; continue; }
       if (!(std::isdigit((int)ch) || ch == '.' || ch == '-' || ch == '+' ||
             ch == 'e' || ch == 'E')) break;
       text.push_back((char)ch); b.gptr += E;
     }
   }
-  if (text.empty()) { i.state |= 2; }
+  if (sb) buf_sync_to_guest(c, sb);
+  if (text.empty()) { ios_write_state(c, c.gpr[RCX], ios_state(c, c.gpr[RCX]) | 2); }
   else {
     double v = std::strtod(text.c_str(), nullptr);
     // float overload is distinguished by registration thunk wrapper below.
@@ -442,18 +624,122 @@ void s_lockit_dtor(GuestCtx& c) {
   if (held) g_lockit_mutex.unlock();
   c.gpr[RAX] = c.gpr[RCX];
 }
-void s_locale_bid(GuestCtx& c) {  // locale::id::operator size_t-ish: stable nonzero
-  c.gpr[RAX] = 1 + (c.gpr[RCX] >> 4) % 64;
+void s_locale_bid(GuestCtx& c) {  // locale::id::operator size_t
+  static std::mutex m; static uint64_t next = 1;
+  uint64_t id = rd64g(c, c.gpr[RCX]);
+  if (!id) {
+    std::lock_guard<std::mutex> g(m);
+    id = next++; if (next > 63) next = 63;
+    wr64g(c, c.gpr[RCX], id);
+  }
+  c.gpr[RAX] = id % 64;
 }
-void s_getgloballocale(GuestCtx& c) { c.gpr[RAX] = alloc_guest(c, 64); }
-void s_getcat(GuestCtx& c) {  // _Getcat(facet**, locale*): category bits
-  guest_write(c, c.gpr[RCX], (uint64_t)0);
+void s_getgloballocale(GuestCtx& c) {
+  init_tables();
+  c.gpr[RAX] = (uint64_t)(uintptr_t)g_locimp;  // _Facetvec/_Facetcount live
+}
+template <int E> void s_getcat(GuestCtx& c) {  // ctype::_Getcat(facet**, locale*)
+  init_tables();
+  guest_write(c, c.gpr[RCX], (uint64_t)(uintptr_t)g_facet_obj);
   c.gpr[RAX] = 0x10;  // _M_ctype category bit (MSVC _CATMASK)
+}
+// Generic facet virtual: num_put::put / num_get::get / ctype::do_* /
+// numpunct::do_decimal_point share one vtable (no facet imports; guest
+// reaches here only via _Facetvec[id]->vtable[slot] synthetic dispatch).
+// Identify by args: num_put rdx=iter(sb) r8=ios r9=fill stack=value;
+// num_get rdx=iter(sb) r8=iter-end(sb) r9=ios stack=state& stack2=value&.
+bool sb_shaped(GuestCtx& c, uint64_t sb) {
+  if (!sb) return false;
+  { std::lock_guard<std::mutex> g(g_m); if (g_bufs.count(sb)) return true; }
+  return rd64g(c, sb + 0x38) == sb + 0x28 && rd64g(c, sb + 0x40) == sb + 0x30;
+}
+bool ios_shaped(GuestCtx& c, uint64_t at) {
+  return at && (rd64g(c, at + 0x40) || rd64g(c, at + 0x48));
+}
+void facet_write_text(GuestCtx& c, uint64_t sb, const std::string& text,
+                      uint64_t ios_at, uint64_t fill) {
+  Buf& b = buf(sb);
+  int elem = b.elem;
+  int64_t width = 0;
+  if (ios_at) guest_read(c, ios_at + 0x28, width);
+  std::string out = text;
+  if (width > (int64_t)out.size()) {
+    int32_t flags = ios_at ? ios_flags(c, ios_at) : 0;
+    char fc = fill && fill < 128 ? (char)fill : ' ';
+    std::string pad((size_t)(width - (int64_t)out.size()), fc);
+    out = (flags & 0x40) ? out + pad : pad + out;  // left adjust 0x40
+    if (ios_at) wr64g(c, ios_at + 0x28, 0);
+  }
+  buf_sync_from_guest(c, sb);
+  if (!b.pptr || b.epptr - b.pptr < out.size() * (size_t)elem)
+    buf_grow_put(c, sb, out.size());
+  for (char ch : out) {
+    if (!b.pptr || b.pptr >= b.epptr) break;
+    if (elem == 1) guest_write(c, b.pptr, (uint8_t)ch);
+    else guest_write(c, b.pptr, (uint16_t)ch);
+    b.pptr += elem;
+  }
+  buf_sync_to_guest(c, sb);
+}
+void s_facet_generic(GuestCtx& c) {
+  uint64_t rdx = c.gpr[RDX], r8 = c.gpr[8], r9 = c.gpr[9];
+  uint64_t stack1 = rd64g(c, c.gpr[RSP] + 0x28);
+  uint64_t stack2 = rd64g(c, c.gpr[RSP] + 0x30);
+  if (sb_shaped(c, rdx) && ios_shaped(c, r8)) {  // num_put::put
+    int32_t flags = ios_flags(c, r8);
+    char tmp[64];
+    if (flags & 0x1000)  // floatfield fixed-ish: value bits are double
+      std::snprintf(tmp, sizeof tmp, "%f", [&]{ double d; std::memcpy(&d,&stack1,8); return d; }());
+    else if (flags & 0x0800) std::snprintf(tmp, sizeof tmp, "%llx", (unsigned long long)stack1);
+    else if (flags & 0x0400) std::snprintf(tmp, sizeof tmp, "%llo", (unsigned long long)stack1);
+    else std::snprintf(tmp, sizeof tmp, "%lld", (long long)stack1);
+    facet_write_text(c, rdx, tmp, r8, r9);
+    c.gpr[RAX] = rdx;  // return iterator
+    return;
+  }
+  if (sb_shaped(c, rdx) && ios_shaped(c, r9)) {  // num_get::get
+    Buf& b = buf(rdx);
+    buf_sync_from_guest(c, rdx);
+    std::string text;
+    while (b.gptr && b.gptr < b.egptr) {
+      int64_t ch = -1;
+      if (b.elem == 1) { uint8_t v=0; if (guest_read(c, b.gptr, v)) ch = v; }
+      else { uint16_t v=0; if (guest_read(c, b.gptr, v)) ch = v; }
+      if (ch < 0) break;
+      if (text.empty() && ch < 128 && std::isspace((int)ch)) { b.gptr += b.elem; continue; }
+      if (!(std::isdigit((int)ch) || ch == '.' || ch == '-' || ch == '+' ||
+            ch == 'e' || ch == 'E')) break;
+      text.push_back((char)ch); b.gptr += b.elem;
+    }
+    buf_sync_to_guest(c, rdx);
+    if (text.empty()) { if (stack1) guest_write(c, stack1, (uint32_t)2); }
+    else if (stack2) guest_write(c, stack2, (int64_t)std::strtoll(text.c_str(), nullptr, 10));
+    c.gpr[RAX] = rdx;
+    return;
+  }
+  if (rdx <= 0x1ff && r8 < 0x10000) {  // ctype::do_is(mask, ch)
+    uint32_t mask = (uint32_t)rdx; int ch = (int)r8; uint32_t got = 0;
+    if (ch < 128) {
+      if (std::isspace(ch)) got |= 0x01;
+      if (std::isprint(ch)) got |= 0x02;
+      if (std::iscntrl(ch)) got |= 0x04;
+      if (std::isupper(ch)) got |= 0x08;
+      if (std::islower(ch)) got |= 0x10;
+      if (std::isalpha(ch)) got |= 0x18;
+      if (std::isdigit(ch)) got |= 0x20;
+      if (std::ispunct(ch)) got |= 0x40;
+      if (std::isxdigit(ch)) got |= 0x80;
+    }
+    c.gpr[RAX] = (got & mask) ? 1 : 0;
+    return;
+  }
+  c.gpr[RAX] = '.';  // numpunct decimal_point / harmless default
 }
 template <int E> void s_ctype_is(GuestCtx& c) {  // is(mask, ch)
   uint32_t mask = (uint32_t)c.gpr[RDX];
   int ch = (int)c.gpr[8];
   uint32_t got = 0;
+  if (ch >= 128) { c.gpr[RAX] = 0; return; }
   if (std::isspace(ch)) got |= 0x01;
   if (std::isprint(ch)) got |= 0x02;
   if (std::iscntrl(ch)) got |= 0x04;
@@ -473,13 +759,13 @@ void s_xthrow(GuestCtx& c) {
 
 void register_msvcp_shims() {
   // streambuf wchar + char
-  register_shim("msvcp140.dll", "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ", s_buf_ctor);
-  register_shim("msvcp140.dll", "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ", s_buf_ctor);
+  register_shim("msvcp140.dll", "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ", s_buf_ctor<2>);
+  register_shim("msvcp140.dll", "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ", s_buf_ctor<1>);
   register_shim("msvcp140.dll", "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", s_buf_dtor);
   register_shim("msvcp140.dll", "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ", s_buf_dtor);
-  register_shim("msvcp140.dll", "?setg@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", s_setg);
-  register_shim("msvcp140.dll", "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", s_setp3);
-  register_shim("msvcp140.dll", "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W0@Z", s_setp);
+  register_shim("msvcp140.dll", "?setg@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", s_setg<2>);
+  register_shim("msvcp140.dll", "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", s_setp3<2>);
+  register_shim("msvcp140.dll", "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W0@Z", s_setp<2>);
   register_shim("msvcp140.dll", "?eback@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", s_eback);
   register_shim("msvcp140.dll", "?gptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", s_gptr);
   register_shim("msvcp140.dll", "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", s_gptr);
@@ -560,10 +846,11 @@ void register_msvcp_shims() {
   register_shim("msvcp140.dll", "??1_Lockit@std@@QEAA@XZ", s_lockit_dtor);
   register_shim("msvcp140.dll", "??Bid@locale@std@@QEAA_KXZ", s_locale_bid);
   register_shim("msvcp140.dll", "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ", s_getgloballocale);
-  register_shim("msvcp140.dll", "?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", s_getcat);
-  register_shim("msvcp140.dll", "?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", s_getcat);
+  register_shim("msvcp140.dll", "?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", s_getcat<2>);
+  register_shim("msvcp140.dll", "?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", s_getcat<1>);
   register_shim("msvcp140.dll", "?is@?$ctype@_W@std@@QEBA_NF_W@Z", s_ctype_is<2>);
   register_shim("msvcp140.dll", "?is@?$ctype@D@std@@QEBA_NFD@Z", s_ctype_is<1>);
+  register_shim("msvcp140.dll", "?put@?$num_put@_WU?$char_traits@_W@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAV?$basic_ios@_WU?$char_traits@_W@std@@@2@_W_J@Z", s_facet_generic);
   register_shim("msvcp140.dll", "?_Xbad_function_call@std@@YAXXZ", s_xthrow);
   register_shim("msvcp140.dll", "?_Xlength_error@std@@YAXPEBD@Z", s_xthrow);
   register_shim("msvcp140.dll", "?_Xout_of_range@std@@YAXPEBD@Z", s_xthrow);
@@ -579,7 +866,8 @@ extern "C" uint64_t recomp_data_import(const char* dll, const char* name) {
   init_tables();
   std::string n = name;
   static uint64_t streams[8][32] = {};
-  static uint64_t ids[8] = {};
+  static uint64_t ids[64] = {};
+  static std::unordered_map<std::string, int> id_slots;
   auto stream_obj = [&](int idx, bool istream) -> uint64_t {
     uint64_t self = (uint64_t)(uintptr_t)streams[idx];
     if (!streams[idx][0]) {
@@ -606,7 +894,12 @@ extern "C" uint64_t recomp_data_import(const char* dll, const char* name) {
   if (n.rfind("?wcerr@std@@", 0) == 0) return stream_obj(5, false);
   if (n.rfind("?wclog@std@@", 0) == 0) return stream_obj(6, false);
   if (n.rfind("?wcin@std@@", 0) == 0) return stream_obj(7, true);
-  if (n.find("?id@") != std::string::npos) return (uint64_t)(uintptr_t)ids;
+  if (n.find("?id@") != std::string::npos) {
+    auto it = id_slots.find(n);
+    int slot = it != id_slots.end() ? it->second
+                                    : (int)id_slots.emplace(n, (int)id_slots.size() % 64).first->second;
+    return (uint64_t)(uintptr_t)&ids[slot];
+  }
   return 0;
 }
 }  // namespace dmc5rt

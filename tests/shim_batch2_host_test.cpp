@@ -224,6 +224,65 @@ int main() {
     guest_read(ctx,io+24+0x48,v); CHECK(v==sb2);
     uint32_t st2=9; guest_read(ctx,io+24+0x10,st2); CHECK(st2==0);
   }
+
+  // Assembly 0x1424a4c80 sequence: istream ctor (vbptr null, most=0),
+  // ios_at = this+[vbptr+4], unsetf(1), precision(6), operator bool,
+  // get(), istream _D dtor, streambuf dtor. Guest fields must sync.
+  {
+    const uint64_t sb=0xd000, is=sb+0x70, data=0xd400;
+    std::memset(ctx.mem+sb,0,0x200); put16(data,"42");
+    call(M,"??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",sb);
+    call(M,"?setg@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z",sb,data,data,data+4);
+    uint64_t v=0; guest_read(ctx,sb+0x28,v); CHECK(v==data);      // _Gnext
+    uint32_t gc=0; guest_read(ctx,sb+0x48,gc); CHECK(gc==2);      // _Gcount
+    call(M,"??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z",is,sb,0);
+    guest_read(ctx,is,v); CHECK(v!=0);
+    int32_t off=0; std::memcpy(&off,(void*)(uintptr_t)(v+4),4);
+    const uint64_t ios_at=is+(uint64_t)off; CHECK(off==16);
+    call(M,"?unsetf@ios_base@std@@QEAAXH@Z",ios_at,1);
+    uint32_t fl=0; guest_read(ctx,ios_at+0x18,fl); CHECK((fl&1)==0);
+    call(M,"?precision@ios_base@std@@QEAA_J_J@Z",ios_at,6);
+    int64_t pr=0; guest_read(ctx,ios_at+0x20,pr); CHECK(pr==6);
+    CHECK(call(M,"??Bios_base@std@@QEBA_NXZ",ios_at)==1);
+    CHECK(call(M,"?get@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAGXZ",is)=='4');
+    guest_read(ctx,sb+0x28,v); CHECK(v==data+2);                  // _Gnext advanced
+    guest_read(ctx,sb+0x48,gc); CHECK(gc==1);
+    call(M,"??_D?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ",is);
+    call(M,"??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ",sb);
+  }
+  // num_put facet virtual: wostringstream << -123 with no setp yet.
+  {
+    const uint64_t os=0xe000, sb=os+8, ios_at=os+0x88;
+    std::memset(ctx.mem+os,0,0x200);
+    call(M,"??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",ios_at);
+    call(M,"??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z",os,sb,1);
+    call(M,"??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",sb);
+    guest_write(ctx,ctx.gpr[RSP]+0x28,(uint64_t)(int64_t)-123);
+    uint64_t r=call(M,"?put@?$num_put@_WU?$char_traits@_W@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAV?$basic_ios@_WU?$char_traits@_W@std@@@2@_W_J@Z",0x1234,sb,ios_at,' ');
+    CHECK(r==sb);
+    uint64_t pb=0,pp=0; guest_read(ctx,sb+0x10,pb); guest_read(ctx,sb+0x30,pp);
+    CHECK(pb!=0 && pp-pb==8);
+    uint16_t w0=0; guest_read(ctx,pb,w0); CHECK(w0=='-');
+  }
+  // Identity memory (device): GetCommandLineW non-null wide,
+  // CommandLineToArgvW parses quotes/backslashes, argv table readable.
+  {
+    GuestCtx id; id.identity_mem=true; id.mem=nullptr;
+    id.mem_size=(size_t)(1ULL<<48);
+    static uint64_t stackbuf[64]; id.gpr[RSP]=(uint64_t)(uintptr_t)stackbuf;
+    ShimFn fn=find_shim("kernel32.dll","GetCommandLineW"); CHECK(fn!=nullptr);
+    fn(id); uint64_t cmd=id.gpr[RAX]; CHECK(cmd!=0);
+    CHECK(((uint16_t*)(uintptr_t)cmd)[0]=='"');
+    static uint16_t in[64]; const char* src="\"C:\\\\Games\\\\DevilMayCry5.exe\" -dx11 \"a b\"";
+    for(int i=0;;i++){ in[i]=(uint16_t)src[i]; if(!src[i]) break; }
+    int32_t argc=0;
+    ShimFn av=find_shim("shell32.dll","CommandLineToArgvW"); CHECK(av!=nullptr);
+    id.gpr[RCX]=(uint64_t)(uintptr_t)in; id.gpr[RDX]=(uint64_t)(uintptr_t)&argc;
+    av(id); uint64_t table=id.gpr[RAX];
+    CHECK(table!=0 && argc==3);
+    uint64_t a1=0; std::memcpy(&a1,(void*)(uintptr_t)(table+8),8);
+    CHECK(a1 && ((uint16_t*)(uintptr_t)a1)[0]=='-');
+  }
   std::printf("[shim-batch2] %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }

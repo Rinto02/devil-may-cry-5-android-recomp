@@ -36,7 +36,12 @@ constexpr uint32_t kErrTooManyPosts = 298;
 constexpr uint32_t kErrTimeout = 1460;
 // Bump-allocate zeroed guest memory (shared heap with VirtualAlloc).
 uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
-  if (!c.mem || !size) return 0;
+  if (!size) return 0;
+  if (c.identity_mem) {  // guest VA == host VA: host heap is guest heap
+    void* p = std::calloc(1, (size_t)size);
+    return (uint64_t)(uintptr_t)p;
+  }
+  if (!c.mem) return 0;
   if (!c.bump) c.bump = 0x100000;  // keep low guest addrs null-ish
   uint64_t at = (c.bump + 15) & ~15ull;
   if (at < c.bump || size > c.mem_size || at > c.mem_size - size) return 0;
