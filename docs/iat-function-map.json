@@ -40,7 +40,7 @@
       "13": 1,
       "14": 1
     },
-    "function_bindings_by_dll": {
+    "functions_by_dll": {
       "KERNEL32.dll": 3089,
       "api-ms-win-crt-string-l1-1-0.dll": 351,
       "steam_api64.dll": 133,
@@ -66,6 +66,33 @@
       "OLEAUT32.dll": 2,
       "api-ms-win-crt-filesystem-l1-1-0.dll": 1,
       "WINMM.dll": 1
+    },
+    "function_import_bindings_by_dll": {
+      "KERNEL32.dll": 4917,
+      "MSVCP140.dll": 622,
+      "api-ms-win-crt-string-l1-1-0.dll": 399,
+      "steam_api64.dll": 161,
+      "USER32.dll": 119,
+      "api-ms-win-crt-convert-l1-1-0.dll": 106,
+      "api-ms-win-crt-heap-l1-1-0.dll": 67,
+      "api-ms-win-crt-math-l1-1-0.dll": 65,
+      "api-ms-win-crt-runtime-l1-1-0.dll": 54,
+      "api-ms-win-crt-utility-l1-1-0.dll": 54,
+      "CONCRT140.dll": 53,
+      "api-ms-win-crt-stdio-l1-1-0.dll": 40,
+      "WS2_32.dll": 34,
+      "ole32.dll": 32,
+      "VCRUNTIME140.dll": 26,
+      "WINHTTP.dll": 14,
+      "SETUPAPI.dll": 9,
+      "dbghelp.dll": 5,
+      "ADVAPI32.dll": 4,
+      "api-ms-win-crt-time-l1-1-0.dll": 4,
+      "OLEAUT32.dll": 4,
+      "SHELL32.dll": 3,
+      "GDI32.dll": 2,
+      "WINMM.dll": 2,
+      "api-ms-win-crt-filesystem-l1-1-0.dll": 1
     }
   },
   "unattributed_slots": [
