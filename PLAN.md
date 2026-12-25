@@ -117,14 +117,33 @@ Phase B — M1/M2 qualification:
   link objects to shared lib, defined/undefined census, entry-RVA
   `0x4492134` symbol discovery, dlopen checkpoint, optional
   `ENTRY_CALL=1` guarded call, TODO macro/kind probe,
-  `link-summary.json` only. Real link run ⬜
+  `link-summary.json` only.
+- ✅ **Entry EXECUTED (owner phone, 2026-12-25):** link rc=0,
+  dlopen ok, entry `L_000144492134` called, dispatch #0 target
+  `0x144494c50` unresolved. Identified: RVA `0x4494c50` is a `.text`
+  CRT helper (IAT refs: GetCurrentProcessId/GetSystemTimeAsFileTime/
+  GetCurrentThreadId/QueryPerformanceCounter) — not `.bind`, not an
+  import thunk; disasm64 catalog excluded it as a .pdata chained
+  chunk. D4 checkpoint reached (init begins, first dispatch logged);
+  D4 not complete — init path not yet through.
+- ✅ Supplement lift (`tools/supplement_lift.sh`): scans generated C
+  literal dispatch targets, diffs defined `L_<va>`, lifts+compiles
+  missing (pdata sizes), iterates 3 rounds. Mock CI.
+- ✅ Image mapping + import binding (`tools/gen_image_map.c`,
+  `tools/gen_import_adapter.cpp`): PE sections mapped at preferred
+  base (delta=0) or relocated, IAT/delay-IAT slots overwritten with
+  synthetic dispatch VAs routed to the shim registry
+  (`find_shim`), entry sentinel return. Synthetic-PE mock CI:
+  image_map ok, bound_shims=1, import call, entry returned.
+  Real-device deeper trace ⬜
 - ⬜ Caller-path tracing (`path_class` still unknown for all imports)
 - ✅ **Gate B PASS (2026-12-25):** representative+whole-image lift
   compiles ARM64 (179/179, 0 failed), differential 46/46, required
   semantics known (VEX 19/x87 269/GS 136; TODO 478 = div/idiv/pmulld
   helper gaps, explicit not silent), unresolved 0/explicit, no
   protection bypass used or needed. PASS = lifter qualification
-  only; link/entry/title (D4/D5) still ⬜, TODO helpers still ⬜.
+  only; D4 checkpoint reached (entry executed, first dispatch),
+  D4 complete/title (D5) still ⬜, TODO helpers still ⬜.
 
 Phases C–I prep (owner order 2026-12-25: all steps except lift testing,
 parallel; prep only, gates unchanged):

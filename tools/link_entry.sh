@@ -9,29 +9,46 @@ OUT="${LIFT_OUT:-$HOME/dmc5-lift-local}"
 OBJ="$OUT/obj"; GEN="$OUT/generated"; LOG="$OUT/link-logs"
 mkdir -p "$LOG"
 ls "$OBJ"/chunk-*.o >/dev/null 2>&1 || { echo "FAIL: no objects in $OBJ (compile first)"; exit 1; }
+shopt -s nullglob
+OBJ_ARR=("$OBJ"/chunk-*.o "$OBJ"/supp-*.o)
+OBJS="${OBJ_ARR[*]}"
 CC="${CC:-clang}"; command -v "$CC" >/dev/null || CC=cc
 ENTRY_RVA="${ENTRY_RVA:-4492134}"
-echo "link: objects=$(ls "$OBJ"/chunk-*.o | wc -l) cc=$CC entry_rva=0x$ENTRY_RVA"
+echo "link: objects=$(ls $OBJS 2>/dev/null | wc -l) cc=$CC entry_rva=0x$ENTRY_RVA"
 # Pre-PIC objects (no -fPIC flags stamp from compile_generated.sh)
 # fail ld.lld on emutls TEB relocations; name that before linking.
 STALE=0
-for o in "$OBJ"/chunk-*.o; do
+for o in $OBJS; do
+  [ -f "$o" ] || continue
   grep -q -- '-fPIC' "$o.flags" 2>/dev/null || STALE=$((STALE+1))
 done
 [ "$STALE" -gt 0 ] && echo "WARNING: $STALE objects lack -fPIC stamp; run tools/compile_generated.sh first (stale objects recompile in place)"
 # Symbol census (names only, no game code leaves device in summary
 # beyond counts + entry candidate + top undefined names).
-nm -g --defined-only "$OBJ"/chunk-*.o > "$LOG/defined.txt" 2>/dev/null || true
-nm -u "$OBJ"/chunk-*.o > "$LOG/undefined.txt" 2>/dev/null || true
+nm -g --defined-only $OBJS > "$LOG/defined.txt" 2>/dev/null || true
+nm -u $OBJS > "$LOG/undefined.txt" 2>/dev/null || true
 # Link shared lib with runtime support (dispatch/dispatch_jmp/
 # g_image_delta). Atomics/emutls come from libatomic/compiler-rt;
 # try each, first that links wins.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+CXX="${CXX:-c++}"
+# Shim registry sources (host/Termux-safe subset; vulkan/android-log
+# excluded). Adapter binds synthetic IAT VAs to find_shim().
+RT_SRC="$ROOT/runtime/src/log.cpp $ROOT/runtime/src/guest.cpp $ROOT/runtime/src/win32_shim.cpp
+$ROOT/runtime/src/msvcp_shim.cpp $ROOT/runtime/src/win32_window.cpp
+$ROOT/runtime/src/shim_batch3.cpp $ROOT/runtime/src/shim_batch4.cpp
+$ROOT/runtime/src/win32_raw_input.cpp $ROOT/runtime/src/input.cpp
+$ROOT/runtime/src/audio.cpp $ROOT/runtime/src/save.cpp
+$ROOT/runtime/src/gen_loader.cpp $ROOT/runtime/src/dx11_vulkan.cpp"
 LINK_RC=1
 for EXTRA in "-latomic" "-latomic -lgcc" "-lgcc" ""; do
   # shellcheck disable=SC2086
-  if "$CC" -shared -fPIC -O0 -g0 -w "$OBJ"/chunk-*.o \
+  if "$CXX" -shared -fPIC -O0 -g0 -w -std=c++17 \
+       -I"$ROOT/runtime/include" $OBJS \
        "$SCRIPT_DIR/gen_runtime_support.c" \
+       "$SCRIPT_DIR/gen_image_map.c" \
+       "$SCRIPT_DIR/gen_import_adapter.cpp" $RT_SRC \
        -o "$OUT/libdmc5gen.so" -lm -ldl $EXTRA > "$LOG/link.log" 2>&1; then
     LINK_RC=0; echo "link extra libs: ${EXTRA:-none}"; break
   fi
@@ -70,6 +87,14 @@ int main(int argc, char **argv) {
     }
     printf("checkpoint entry_symbol=%s addr=%p\n",
            found ? found : "none", fn);
+    const char *exe = getenv("EXE");
+    if (exe && *exe) {
+        uint64_t (*map_image)(const char *) =
+            (uint64_t (*)(const char *))dlsym(h, "recomp_map_image");
+        if (map_image) map_image(exe);
+        else printf("checkpoint image_map=unavailable\n");
+        fflush(stdout);
+    }
     if (fn && getenv("ENTRY_CALL")) {
         static unsigned char cpu[65536];
         static unsigned char stack[1 << 20];
@@ -78,8 +103,12 @@ int main(int argc, char **argv) {
         *(uint64_t *)(cpu + 32) = (uint64_t)(stack + sizeof stack - 64);
         printf("checkpoint entry_call=attempt rsp=guest-stack\n");
         fflush(stdout);
-        ((void (*)(void *))fn)(cpu);
-        printf("checkpoint entry_call=returned\n");
+        int (*run_entry)(void *, void *) =
+            (int (*)(void *, void *))dlsym(h, "recomp_run_entry");
+        int returned = run_entry ? run_entry(fn, cpu)
+                                 : (((void (*)(void *))fn)(cpu), 0);
+        printf("checkpoint entry_call=%s\n",
+               returned ? "returned" : "fell_through");
     } else {
         printf("checkpoint entry_call=skipped (ENTRY_CALL=1 to attempt)\n");
     }
@@ -96,7 +125,7 @@ fi
 if [ $LINK_RC -eq 0 ] && [ -x "$LOG/harness" ]; then
   CANDS=$(grep -oiE "[A-Za-z_][A-Za-z0-9_]*$ENTRY_RVA[A-Za-z0-9_]*" "$LOG/defined.txt" | sort -u | head -5)
   echo "entry candidates: ${CANDS:-none}"
-  timeout 15 "$LOG/harness" "$OUT/libdmc5gen.so" $CANDS > "$LOG/entry.log" 2>&1
+  timeout "${ENTRY_TIMEOUT:-15}" "$LOG/harness" "$OUT/libdmc5gen.so" $CANDS > "$LOG/entry.log" 2>&1
   HARNESS_RC=$?
   cat "$LOG/entry.log"
 fi
@@ -125,7 +154,7 @@ for hdr in glob.glob(os.path.join(out,'pcrecomp','**','*.h'), recursive=True):
             macro_def = line.strip()[:200]; break
     if macro_def: break
 s = {
- 'objects': len(glob.glob(os.path.join(out,'obj','chunk-*.o'))),
+ 'objects': len(glob.glob(os.path.join(out,'obj','chunk-*.o')))+len(glob.glob(os.path.join(out,'obj','supp-*.o'))),
  'defined_symbols': len(set(defined)),
  'undefined_unique': len(undef_top),
  'undefined_top': dict(undef_top.most_common(30)),
@@ -133,7 +162,7 @@ s = {
  'entry_candidates': entry_cands,
  'link_rc': link_rc,
  'harness_rc': harness_rc,
- 'entry_log': read(os.path.join(log,'entry.log')).splitlines()[:10],
+ 'entry_log': read(os.path.join(log,'entry.log')).splitlines()[:200],
  'todo_kinds': dict(todo),
  'todo_macro_def': macro_def,
  'stop_reason': 'link_ok' if link_rc == 0 else 'link_fail',

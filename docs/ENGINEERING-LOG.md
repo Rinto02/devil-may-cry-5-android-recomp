@@ -153,3 +153,19 @@ link_entry.sh: shared-lib link of all objects, defined/undefined
 census (top undefined = import-binding work list), entry RVA
 0x4492134 symbol discovery, dlopen checkpoint, ENTRY_CALL=1
 optional timeout-guarded call with zeroed cpu buffer. Mock CI.
+
+## 2026-12-25 entry executed + supplement/image/import binding
+Owner phone: compile 179/179 -fPIC, link rc=0, dlopen ok, entry
+L_000144492134 called, dispatch #0 -> 0x144494c50 unresolved.
+RVA 0x4494c50 = .text CRT helper (function_rva in IAT refs, calls
+GetCurrentProcessId/GetSystemTimeAsFileTime/GetCurrentThreadId/
+QueryPerformanceCounter), excluded from catalog as .pdata chained
+chunk; not .bind/import thunk. D4 checkpoint reached, not complete.
+Fixes: supplement_lift.sh (dispatch-target scan -> lift+compile
+missing, 3 rounds), gen_image_map.c (section map at preferred base
+or relocated, IAT synthetic VAs), gen_import_adapter.cpp (shim
+registry dispatch, GuestCtx conversion), entry sentinel return,
+runtime shim sources linked into libdmc5gen.so. Mocks: synthetic PE
+image+import+entry-return, supplement scan/lift/compile. Next owner
+run: supplement, then ENTRY_CALL=1 EXE=... link_entry; deeper trace
+is the next evidence.
