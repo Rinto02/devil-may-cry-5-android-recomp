@@ -1,0 +1,32 @@
+
+DevilMayCry5.exe:	file format coff-x86-64
+
+Disassembly of section .text:
+
+00000001425d0b00 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ>:
+1428024a0: 40 53                       	push	rbx
+1428024a2: 48 83 ec 30                 	sub	rsp, 0x30
+1428024a6: 48 8b d9                    	mov	rbx, rcx
+1428024a9: 48 83 c1 70                 	add	rcx, 0x70
+1428024ad: e8 3e fd ff ff              	call	0x1428021f0 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x2316f0>
+1428024b2: 48 8b 8b 98 00 00 00        	mov	rcx, qword ptr [rbx + 0x98]
+1428024b9: ba 01 00 00 00              	mov	edx, 0x1
+1428024be: c7 44 24 20 01 00 02 00     	mov	dword ptr [rsp + 0x20], 0x20001
+1428024c6: 44 8d 42 0f                 	lea	r8d, [rdx + 0xf]
+1428024ca: 48 85 c9                    	test	rcx, rcx
+1428024cd: 75 1a                       	jne	0x1428024e9 <?Bytes@WriteBytesMem@AK@@UEBAPEAEXZ+0x2319e9>
+1428024cf: 48 89 4c 24 28              	mov	qword ptr [rsp + 0x28], rcx
+1428024d4: 48 8d 4c 24 20              	lea	rcx, [rsp + 0x20]
+1428024d9: 89 54 24 24                 	mov	dword ptr [rsp + 0x24], edx
+1428024dd: ff 15 e5 34 d1 01           	call	qword ptr [rip + 0x1d134e5] # 0x1445159c8
+1428024e3: 48 83 c4 30                 	add	rsp, 0x30
+1428024e7: 5b                          	pop	rbx
+1428024e8: c3                          	ret
+1428024e9: 8b 83 a0 00 00 00           	mov	eax, dword ptr [rbx + 0xa0]
+1428024ef: 48 89 4c 24 28              	mov	qword ptr [rsp + 0x28], rcx
+1428024f4: 48 8d 4c 24 20              	lea	rcx, [rsp + 0x20]
+1428024f9: 89 44 24 24                 	mov	dword ptr [rsp + 0x24], eax
+1428024fd: ff 15 c5 34 d1 01           	call	qword ptr [rip + 0x1d134c5] # 0x1445159c8
+142802503: 48 83 c4 30                 	add	rsp, 0x30
+142802507: 5b                          	pop	rbx
+142802508: c3                          	ret
