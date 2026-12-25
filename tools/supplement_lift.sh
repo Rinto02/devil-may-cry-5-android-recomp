@@ -174,6 +174,47 @@ print('supp scan: targets=%d defined=%d missing=%d mid_function=%d exact_144494c
        'defined' if 0x144494c50 in defined else 'MISSING'))
 PY
 }
+export OUT EXE LIFT INCLUDES FLAGS_SIG CC
+compile_supp() {
+# Same RECOMP_TODO postprocess as compile_generated.sh (bnd jcc,
+# div/idiv128, pmulld); only changed supp chunks lose their stamp.
+python3 "$ROOT/tools/postprocess_generated.py" "$GEN" "$OBJ" 'supp-*.c' || exit 1
+# Compile supp chunks -O0 -fPIC (cpu64.h already TEB-patched),
+# same flags/includes/stamp as compile_generated.sh. Skip only
+# stamp-matching objects; compile via .tmp so a failed compile
+# never leaves a partial .o that a rerun would skip.
+if ! ls "$GEN"/supp-*.c | xargs -P "$WORKERS" -I{} bash -c '
+  cf="$1"; base=$(basename "$cf" .c)
+  if [ -s "$OUT/obj/$base.o" ] && \
+     [ "$(cat "$OUT/obj/$base.o.flags" 2>/dev/null)" = "$FLAGS_SIG" ]; then
+    exit 0
+  fi
+  # shellcheck disable=SC2086
+  "$CC" -c -O0 -fPIC -g0 -w -ferror-limit=20 $INCLUDES \
+    "$cf" -o "$OUT/obj/$base.o.tmp" > "$OUT/logs/$base-compile.log" 2>&1
+  rc=$?
+  if [ $rc -ne 0 ] || [ ! -s "$OUT/obj/$base.o.tmp" ]; then
+    rm -f "$OUT/obj/$base.o.tmp"
+    echo "FAIL compile $base rc=$rc (see logs/$base-compile.log)"
+    exit 1
+  fi
+  mv "$OUT/obj/$base.o.tmp" "$OUT/obj/$base.o"
+  printf "%s\n" "$FLAGS_SIG" > "$OUT/obj/$base.o.flags"
+  echo "compiled $base"
+' _ {}; then
+  echo "FAIL: supplement compile round $round"
+  for lf in "$LOG"/supp-*-compile.log; do
+    grep -q 'error:' "$lf" 2>/dev/null || continue
+    echo "--- tail $lf"; tail -15 "$lf"
+  done
+  write_fail_summary compile_fail 'supp-*-compile.log'
+  exit 1
+fi
+}
+# Existing supp chunks may carry postprocessable TODOs even when
+# missing=0 already (closure done): postprocess+compile them too,
+# only stamp-invalidated (changed) ones actually rebuild.
+if ls "$GEN"/supp-*.c >/dev/null 2>&1; then compile_supp; fi
 PREV_MISSING=-1; PREV_DEFINED=-1; ROUNDS_RUN=0; NO_PROGRESS=0
 for round in $(seq 1 "$MAX_ROUNDS"); do
   run_scan
@@ -233,37 +274,7 @@ for round in $(seq 1 "$MAX_ROUNDS"); do
     write_fail_summary lift_fail 'supp-*.log'
     exit 1
   fi
-  # Compile supp chunks -O0 -fPIC (cpu64.h already TEB-patched),
-  # same flags/includes/stamp as compile_generated.sh. Skip only
-  # stamp-matching objects; compile via .tmp so a failed compile
-  # never leaves a partial .o that a rerun would skip.
-  if ! ls "$GEN"/supp-*.c | xargs -P "$WORKERS" -I{} bash -c '
-    cf="$1"; base=$(basename "$cf" .c)
-    if [ -s "$OUT/obj/$base.o" ] && \
-       [ "$(cat "$OUT/obj/$base.o.flags" 2>/dev/null)" = "$FLAGS_SIG" ]; then
-      exit 0
-    fi
-    # shellcheck disable=SC2086
-    "$CC" -c -O0 -fPIC -g0 -w -ferror-limit=20 $INCLUDES \
-      "$cf" -o "$OUT/obj/$base.o.tmp" > "$OUT/logs/$base-compile.log" 2>&1
-    rc=$?
-    if [ $rc -ne 0 ] || [ ! -s "$OUT/obj/$base.o.tmp" ]; then
-      rm -f "$OUT/obj/$base.o.tmp"
-      echo "FAIL compile $base rc=$rc (see logs/$base-compile.log)"
-      exit 1
-    fi
-    mv "$OUT/obj/$base.o.tmp" "$OUT/obj/$base.o"
-    printf "%s\n" "$FLAGS_SIG" > "$OUT/obj/$base.o.flags"
-    echo "compiled $base"
-  ' _ {}; then
-    echo "FAIL: supplement compile round $round"
-    for lf in "$LOG"/supp-*-compile.log; do
-      grep -q 'error:' "$lf" 2>/dev/null || continue
-      echo "--- tail $lf"; tail -15 "$lf"
-    done
-    write_fail_summary compile_fail 'supp-*-compile.log'
-    exit 1
-  fi
+  compile_supp
 done
 # Final rescan: summary must reflect post-lift state, not the
 # pre-lift scan of the last round.

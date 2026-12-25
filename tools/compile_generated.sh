@@ -164,6 +164,11 @@ for hdr in glob.glob(os.path.join(root, '**', '*.h'), recursive=True):
 PY2
 fi
 ls "$GEN"/chunk-*.c >/dev/null 2>&1 || { echo "FAIL: no chunk-*.c in $GEN"; exit 1; }
+# Postprocess exactly-translatable RECOMP_TODOs in place (bnd jcc ==
+# plain jcc, div/idiv true 128-bit numerator via __int128, pmulld
+# xmm,xmm). Entry aborted at bnd jae 0x144491d68. Only changed
+# chunks lose their flags stamp, so only they recompile.
+python3 "$ROOT/tools/postprocess_generated.py" "$GEN" "$OBJ" 'chunk-*.c' || exit 1
 TOTAL=$(ls "$GEN"/chunk-*.c | wc -l)
 PENDING="$LOG/pending.txt"; : > "$PENDING"; initial=0; queued=0; stale=0
 for cf in "$GEN"/chunk-*.c; do

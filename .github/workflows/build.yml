@@ -19,6 +19,7 @@ jobs:
           bash tests/test_compile_generated_mock.sh
           bash tests/test_link_entry_mock.sh
           bash tests/test_supplement_mock.sh
+          python3 tests/test_postprocess_generated.py
           mkdir -p /tmp/liftmock && printf "func_1 RECOMP_TODO unresolved\n" > /tmp/liftmock/a.c && python3 tools/lift_summary.py /tmp/liftmock /tmp/liftmock/s.json
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1

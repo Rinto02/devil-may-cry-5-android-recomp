@@ -208,3 +208,22 @@ gains exact_144494c50_defined. Mocks: 7-round supplement chain
 with stale-C, link mock dispatch to L_000144494c50 resolved
 via=self_handle. Device rerun pending; D4 still not complete,
 title/boot not claimed.
+
+## 2026-12-25 bnd jcc + div/idiv128 + pmulld postprocess
+Owner phone: compile 179/179 (378s), supplement complete_with_mid
+missing=0 defined=181583, link rc=0 bound_shims=525, entry trace
+through CRT init/_initterm/WinMain dispatch #18, then
+`FATAL RECOMP_TODO va=0x144491d68 text=bnd jae 0x144491d82`.
+MPX bnd prefix on jcc is control-flow no-op without MPX enabled:
+bnd jcc == plain jcc. New tools/postprocess_generated.py rewrites
+owner-local generated C in place (idempotent): bnd/plain jcc TODOs
+to goto (label in TU) or dispatch+return; 64-bit div/idiv true
+128-bit numerator (rdx:rax) via __int128 with divide-by-zero and
+quotient-overflow still aborting honestly; pmulld xmm,xmm lane
+multiply (memory form stays TODO). Only changed files lose their
+object flags stamp, so only affected chunks recompile. Wired into
+compile_generated.sh (chunk-*.c) and supplement_lift.sh (supp-*.c,
+including pre-loop when missing=0). Synthetic test compiles+runs
+transformed C (jae taken/not, dispatch form, div/idiv 128-bit,
+pmulld lanes, idempotence, stamp scope). Device rerun pending;
+D4 not complete, title/boot not claimed.
