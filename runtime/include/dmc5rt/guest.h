@@ -10,6 +10,7 @@ struct GuestCtx {
   uint64_t gpr[16]{};
   alignas(32) uint8_t ymm[16][32]{};  // XMM = low 16 bytes (AVX gate open, helpers ready)
   uint64_t rip = 0;
+  uint64_t image_base = 0;  // guest PE image base; used to resolve WndProc VAs
   uint32_t eflags = 0x202;
   uint8_t* mem = nullptr;
   size_t mem_size = 0;
