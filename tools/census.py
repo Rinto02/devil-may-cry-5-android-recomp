@@ -26,7 +26,7 @@ Usage:
   python3 tools/census.py DevilMayCry5.exe --md report.md  # + Markdown
   python3 tools/census.py DevilMayCry5.exe --no-insns      # PE/API only
 """
-import argparse, collections, hashlib, json, math, struct, sys
+import argparse, bisect, collections, hashlib, json, math, re, struct, subprocess, sys
 
 DIR_NAMES = ["export", "import", "resource", "exception", "certificate",
              "reloc", "debug", "architecture", "globalptr", "tls",
@@ -208,6 +208,77 @@ def parse_imports(pe):
             off += 32
     return imports, delay
 
+
+
+def parse_import_slots(pe):
+    """Return ordered import names and their IAT slot RVAs."""
+    rows = []
+    step = 8 if pe.is64 else 4
+    fmt = "<Q" if pe.is64 else "<I"
+    ordinal_bit = 1 << (step * 8 - 1)
+
+    def as_rva(value, is_rva):
+        if not is_rva and value >= pe.image_base:
+            return value - pe.image_base
+        return value
+
+    def read_thunks(lookup_rva, iat_rva, source, is_rva=True):
+        lookup_rva = as_rva(lookup_rva, is_rva)
+        iat_rva = as_rva(iat_rva, is_rva)
+        off = pe.rva2off(lookup_rva)
+        if off is None or iat_rva is None:
+            return
+        for index in range(200000):
+            pos = off + index * step
+            if pos + step > len(pe.data):
+                break
+            value = struct.unpack_from(fmt, pe.data, pos)[0]
+            if value == 0:
+                break
+            if value & ordinal_bit:
+                name = "ordinal:%d" % (value & 0xFFFF)
+            else:
+                name_rva = as_rva(value & (ordinal_bit - 1), is_rva)
+                name_off = pe.rva2off(name_rva)
+                name = pe.cstr(name_off + 2) if name_off is not None else "?"
+            rows.append(dict(
+                source=source,
+                name=name,
+                iat_rva=iat_rva + index * step,
+            ))
+
+    if "import" in pe.dirs:
+        off = pe.rva2off(pe.dirs["import"][0])
+        while off is not None and off + 20 <= len(pe.data):
+            oft, _, _, name_rva, ft = struct.unpack_from("<IIIII", pe.data, off)
+            if not (oft or name_rva or ft):
+                break
+            dll_off = pe.rva2off(name_rva)
+            dll = pe.cstr(dll_off) if dll_off is not None else "?"
+            before = len(rows)
+            read_thunks(oft or ft, ft, "import", True)
+            for row in rows[before:]:
+                row["dll"] = dll
+            off += 20
+
+    if "delay_import" in pe.dirs:
+        off = pe.rva2off(pe.dirs["delay_import"][0])
+        while off is not None and off + 32 <= len(pe.data):
+            attrs, name_value, _, iat_value, int_value = struct.unpack_from(
+                "<IIIII", pe.data, off)
+            if not (name_value or iat_value):
+                break
+            is_rva = bool(attrs & 1)
+            name_rva = as_rva(name_value, is_rva)
+            dll_off = pe.rva2off(name_rva)
+            dll = pe.cstr(dll_off) if dll_off is not None else "?"
+            before = len(rows)
+            read_thunks(int_value or iat_value, iat_value, "delay_import", is_rva)
+            for row in rows[before:]:
+                row["dll"] = dll
+            off += 32
+
+    return rows
 
 def categorise(imports, delay):
     cats = collections.Counter()
@@ -550,7 +621,91 @@ def degraded_byte_scan(pe, exec_secs):
                      "upper bounds only.")
 
 
-def census(path, do_insns=True, max_insns=None):
+
+def parse_objdump_iat_refs(lines, slots, image_base, funcs=()):
+    """Match IAT references and attribute them to .pdata functions."""
+    slot_map = {row["iat_rva"]: row for row in slots}
+    found = collections.defaultdict(list)
+    function_starts = [func[0] for func in funcs]
+
+    def containing_function(instruction_rva):
+        index = bisect.bisect_right(function_starts, instruction_rva) - 1
+        while index >= 0:
+            begin, end, _unwind = funcs[index]
+            if begin <= instruction_rva < end:
+                return begin
+            index -= 1
+        return None
+
+    found_functions = collections.defaultdict(set)
+    line_re = re.compile(r"^\s*([0-9a-fA-F]+):")
+    target_re = re.compile(
+        r"\[\s*rip\s*[+-]\s*0x[0-9a-fA-F]+\s*\].*?#\s*0x([0-9a-fA-F]+)",
+        re.IGNORECASE)
+
+    for line in lines:
+        address_match = line_re.search(line)
+        target_match = target_re.search(line)
+        if not address_match or not target_match:
+            continue
+        instruction_va = int(address_match.group(1), 16)
+        target_va = int(target_match.group(1), 16)
+        target_rva = target_va - image_base
+        row = slot_map.get(target_rva)
+        if row is not None:
+            instruction_rva = instruction_va - image_base
+            found[target_rva].append(instruction_rva)
+            function_rva = containing_function(instruction_rva)
+            if function_rva is not None:
+                found_functions[target_rva].add(function_rva)
+
+    results = []
+    for rva in sorted(found):
+        row = slot_map[rva]
+        instructions = sorted(set(found[rva]))
+        functions = sorted(found_functions[rva])
+        results.append(dict(
+            dll=row.get("dll", "?"),
+            name=row["name"],
+            source=row["source"],
+            iat_rva=hex(rva),
+            reference_count=len(found[rva]),
+            unique_instruction_count=len(instructions),
+            instruction_rvas=[hex(value) for value in instructions],
+            unique_function_count=len(functions),
+            function_rvas=[hex(value) for value in functions],
+        ))
+
+    return dict(
+        slots_scanned=len(slots),
+        referenced_slots=len(results),
+        total_references=sum(row["reference_count"] for row in results),
+        references=results,
+    )
+
+
+def scan_iat_references(path, pe, slots, funcs):
+    """Disassemble only .text with LLVM/GNU objdump and match IAT references."""
+    command = [
+        "objdump", "-d", "--section=.text",
+        "--x86-asm-syntax=intel", path,
+    ]
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, errors="replace")
+    result = parse_objdump_iat_refs(
+        process.stdout, slots, pe.image_base, funcs)
+    stderr = process.stderr.read()
+    returncode = process.wait()
+    if returncode:
+        raise RuntimeError(
+            "objdump failed with exit status %d: %s"
+            % (returncode, stderr.strip()))
+    result["engine"] = "objdump"
+    result["section"] = ".text"
+    return result
+
+def census(path, do_insns=True, max_insns=None, do_iat_refs=False):
     data = open(path, "rb").read()
     pe = PE(data)
     imports, delay = parse_imports(pe)
@@ -587,6 +742,9 @@ def census(path, do_insns=True, max_insns=None):
     )
     if do_insns:
         report["instructions"] = instruction_census(pe, funcs, max_insns)
+    if do_iat_refs:
+        report["iat_references"] = scan_iat_references(
+            path, pe, parse_import_slots(pe), funcs)
     report["gates"] = gate_notes(report)
     return report
 
@@ -691,9 +849,12 @@ def main(argv=None):
                     help="PE/API census only, skip instruction scan")
     ap.add_argument("--max-insns", type=int, default=None,
                     help="stop instruction census after N instructions")
+    ap.add_argument("--iat-refs", action="store_true",
+                    help="scan .text RIP-relative references to import IAT slots (requires objdump)")
     args = ap.parse_args(argv)
     report = census(args.exe, do_insns=not args.no_insns,
-                    max_insns=args.max_insns)
+                    max_insns=args.max_insns,
+                    do_iat_refs=args.iat_refs)
     print(json.dumps(report, indent=2))
     if args.md:
         with open(args.md, "w") as fh:
