@@ -11,8 +11,21 @@ constexpr uint32_t WM_CLOSE = 0x0010;
 constexpr uint32_t WM_QUIT = 0x0012;
 constexpr uint32_t WM_NCCREATE = 0x0081;
 constexpr uint32_t WM_NCDESTROY = 0x0082;
+constexpr uint32_t WM_KEYDOWN = 0x0100;
+constexpr uint32_t WM_KEYUP = 0x0101;
+constexpr uint32_t WM_MOUSEMOVE = 0x0200;
+constexpr uint32_t WM_LBUTTONDOWN = 0x0201;
+constexpr uint32_t WM_LBUTTONUP = 0x0202;
+constexpr uint32_t WM_RBUTTONDOWN = 0x0204;
+constexpr uint32_t WM_RBUTTONUP = 0x0205;
+constexpr uint32_t WM_MBUTTONDOWN = 0x0207;
+constexpr uint32_t WM_MBUTTONUP = 0x0208;
 constexpr uint32_t PM_NOREMOVE = 0x0000;
 constexpr uint32_t PM_REMOVE = 0x0001;
+
+// Host/platform input adapters enqueue events through this boundary.
+bool post_virtual_message(uint64_t hwnd, uint32_t message,
+                          uint64_t wparam, uint64_t lparam);
 
 void register_user32_window_shims();
 void reset_virtual_windows_for_test();
