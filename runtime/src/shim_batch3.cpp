@@ -1252,6 +1252,7 @@ void s_create_file_w(GuestCtx& c) {
   auto fail = [&](uint32_t err) {
     set_last_error(err); c.gpr[RAX] = ~0ull;  // INVALID_HANDLE_VALUE
     diag_fail("open", name.c_str());
+    open_trace("CreateFileW", name.c_str(), ~0ull, 0);
     if (file_log_on())
       std::fprintf(stderr,
                    "checkpoint file op=CreateFileW path=%s access=0x%x "
@@ -1283,6 +1284,8 @@ void s_create_file_w(GuestCtx& c) {
     std::fseek(f, 0, SEEK_END);  // FILE_APPEND_DATA
   if (exists && (disposition == 4)) set_last_error(kErrAlreadyExists);
   c.gpr[RAX] = next_file_handle(o);
+  open_trace("CreateFileW", name.c_str(), c.gpr[RAX],
+             file_size_of(f));
   if (file_log_on())
     std::fprintf(stderr,
                  "checkpoint file op=CreateFileW path=%s access=0x%x "
@@ -1940,6 +1943,7 @@ void s_fopen(GuestCtx& c) {  // (path, mode) narrow, guest-root relative
   if (m.find('b') == std::string::npos) m += 'b';
   std::FILE* f = std::fopen(host.string().c_str(), m.c_str());
   if (!f) {
+    open_trace("fopen", path.c_str(), 0, 0);
     if (file_log_on())
       std::fprintf(stderr,
                    "checkpoint file op=fopen path=%s mode=%s result=NULL "
@@ -1950,6 +1954,7 @@ void s_fopen(GuestCtx& c) {  // (path, mode) narrow, guest-root relative
   o->f = f;
   o->path = path;
   c.gpr[RAX] = next_file_handle(o);
+  open_trace("fopen", path.c_str(), c.gpr[RAX], file_size_of(f));
   if (file_log_on())
     std::fprintf(stderr,
                  "checkpoint file op=fopen path=%s mode=%s result=0x%llx "

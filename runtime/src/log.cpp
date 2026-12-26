@@ -127,7 +127,51 @@ void audio_attempt(const char* what, const char* detail, uint64_t result) {
     std::fflush(stderr);
   }
 }
+struct OpenTrace { uint64_t seq, dispatch, result, size;
+                   char op[24]; char path[192]; };
+OpenTrace g_opens[256];
+std::atomic<uint64_t> g_open_n{0};
+bool open_relevant(const char* path, uint64_t result) {
+  if (result == 0 || result == ~0ull) return true;
+  std::string d = path ? path : "";
+  for (char& ch : d) ch = (char)std::tolower((uint8_t)ch);
+  static const char* keys[] = {".bnk",".wem",".pck","sound","audio",
+    "wwise","bank","music","voice",".ini",".pak",".mp3",".ogg",".wav"};
+  for (const char* k : keys) if (d.find(k) != std::string::npos) return true;
+  return false;
+}
+void open_trace(const char* op, const char* path, uint64_t result,
+                uint64_t size) {
+  uint64_t n = g_open_n++;
+  OpenTrace& e = g_opens[n % 256];
+  e.seq = n; e.result = result; e.size = size;
+  e.dispatch = recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0;
+  std::snprintf(e.op, sizeof e.op, "%s", op ? op : "?");
+  std::snprintf(e.path, sizeof e.path, "%s", path ? path : "");
+  if (open_relevant(path, result)) {
+    std::fprintf(stderr,
+        "checkpoint open_trace seq=%llu dispatch=%llu op=%s path=%s "
+        "result=0x%llx size=%llu\n",
+        (unsigned long long)n, (unsigned long long)e.dispatch, e.op,
+        e.path, (unsigned long long)result, (unsigned long long)size);
+    std::fflush(stderr);
+  }
+}
 }  // namespace dmc5rt
+extern "C" void recomp_dump_opens() {
+  uint64_t n = dmc5rt::g_open_n.load(); if (!n) return;
+  uint64_t from = n > 128 ? n - 128 : 0;
+  for (uint64_t i = from; i < n; i++) {
+    const auto& e = dmc5rt::g_opens[i % 256];
+    std::fprintf(stderr,
+        "checkpoint open_dump seq=%llu dispatch=%llu op=%s path=%s "
+        "result=0x%llx size=%llu\n",
+        (unsigned long long)e.seq, (unsigned long long)e.dispatch, e.op,
+        e.path, (unsigned long long)e.result,
+        (unsigned long long)e.size);
+  }
+  std::fflush(stderr);
+}
 extern "C" void recomp_dump_audio_attempts() {
   uint64_t n = dmc5rt::g_audio_attempt_n.load(); if (!n) return;
   uint64_t from = n > 128 ? n - 128 : 0;
@@ -154,7 +198,7 @@ extern "C" void recomp_dump_waits() {
         (unsigned long long)kv.second.tid, (long long)age);
   }
   uint64_t n = g_wait_ring_n;
-  uint64_t from = n > 256 ? n - 256 : 0;
+  uint64_t from = n > 64 ? n - 64 : 0;  // tail-readable
   for (uint64_t i = from; i < n; i++) {
     const auto& e = g_wait_ring[i % 256];
     std::fprintf(stderr,

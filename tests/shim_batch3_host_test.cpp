@@ -2,12 +2,14 @@
 // + CONCRT queue + DXGI/D3D11 COM prep. Guest FS in a temp root.
 #include "dmc5rt/guest.h"
 #include "dmc5rt/win32_shim.h"
+#include "dmc5rt/log.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 using namespace dmc5rt;
+extern "C" void recomp_dump_opens();
 static GuestCtx ctx;
 static int checks = 0, fails = 0;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; \
@@ -943,6 +945,12 @@ int main() {
     uint32_t ivendor = 0;
     std::memcpy(&ivendor, idesc + 256, 4);
     CHECK(ivendor == 0x5143);
+  }
+  {  // open trace ring records + dumps without faulting
+    dmc5rt::open_trace("CreateFileW", "sound\\init.bnk", 0x30010, 1234);
+    dmc5rt::open_trace("fopen", "missing.wem", 0, 0);
+    recomp_dump_opens();
+    CHECK(true);
   }
   std::printf("[shim-batch3] %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;

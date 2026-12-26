@@ -80,7 +80,7 @@ static void ensure_tls_slot(void) {
  * (normalize underflow #5372: only last_import memmove named, the
  * normalize entry/caller that fed it an empty string invisible).
  * Harness fault handler dumps this via recomp_dump_dispatch_ring. */
-#define RING_SIZE 32
+#define RING_SIZE 128
 static struct {
     unsigned long seq, no;
     long tid;
@@ -89,7 +89,7 @@ static struct {
 static unsigned long g_ring_seq;
 void recomp_dump_dispatch_ring(void) {
     unsigned long seq = g_ring_seq;
-    unsigned long start = seq > RING_SIZE ? seq - RING_SIZE : 0;
+    unsigned long start = seq > 64 ? seq - 64 : 0; /* tail-readable */
     for (unsigned long i = start; i < seq; i++) {
         __typeof__(g_ring[0]) *e = &g_ring[i % RING_SIZE];
         if (e->seq != i) continue;
@@ -102,6 +102,40 @@ void recomp_dump_dispatch_ring(void) {
                 (unsigned long long)e->rdx, (unsigned long long)e->r8,
                 (unsigned long long)e->r9, (unsigned long long)e->rsp,
                 (unsigned long long)e->rbx, (unsigned long long)e->rdi);
+    }
+    fflush(stderr);
+}
+/* Wwise-range dispatch ring: device proof flag=1, zero audio OS
+ * attempts, sync waiters parked normally, then Term task faults on
+ * null [rdi+0x68]. Which guest functions in the Wwise region ran
+ * between init and Term (device-create path taken or skipped) was
+ * invisible: main ring holds only last boundaries of all threads.
+ * Record every dispatch with target or ret in 0x142700000..
+ * 0x142900000, dump last 128 at fault. */
+#define WW_RING_SIZE 512
+static struct {
+    unsigned long seq, no; long tid;
+    uint64_t target, ret, rcx, rdx, r8, r9;
+} g_ww_ring[WW_RING_SIZE];
+static unsigned long g_ww_seq;
+static int ww_range(uint64_t v) {
+    return v >= 0x142700000ULL && v < 0x142900000ULL;
+}
+void recomp_dump_wwise_dispatch(void) {
+    unsigned long seq = g_ww_seq;
+    unsigned long start = seq > 128 ? seq - 128 : 0;
+    fprintf(stderr, "checkpoint wwise_dispatch_total=%lu\n", seq);
+    for (unsigned long i = start; i < seq; i++) {
+        __typeof__(g_ww_ring[0]) *e = &g_ww_ring[i % WW_RING_SIZE];
+        if (e->seq != i) continue;
+        fprintf(stderr,
+                "checkpoint wwise_dispatch_dump #%lu tid=%ld "
+                "target=0x%llx ret=0x%llx rcx=0x%llx rdx=0x%llx "
+                "r8=0x%llx r9=0x%llx\n",
+                e->no, e->tid, (unsigned long long)e->target,
+                (unsigned long long)e->ret, (unsigned long long)e->rcx,
+                (unsigned long long)e->rdx, (unsigned long long)e->r8,
+                (unsigned long long)e->r9);
     }
     fflush(stderr);
 }
@@ -508,6 +542,13 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
         e->ret = ret_addr; e->rcx = g[1]; e->rdx = g[2];
         e->r8 = g[8]; e->r9 = g[9]; e->rsp = entry_rsp;
         e->rbx = g[3]; e->rdi = g[7];
+        if (ww_range(target) || ww_range(ret_addr)) {
+            unsigned long ws = __sync_fetch_and_add(&g_ww_seq, 1);
+            __typeof__(g_ww_ring[0]) *w = &g_ww_ring[ws % WW_RING_SIZE];
+            w->seq = ws; w->no = dispatch_no; w->tid = host_tid();
+            w->target = target; w->ret = ret_addr;
+            w->rcx = g[1]; w->rdx = g[2]; w->r8 = g[8]; w->r9 = g[9];
+        }
     }
     /* Normalize entry candidate: faulting path-normalize body is
      * 0x142533400..0x142533570 (supplied objdump), entry just below

@@ -32,5 +32,14 @@ void diag_fail(const char* kind, const char* name);
 // print live as checkpoint audio_attempt, full ring dumps at fault
 // via recomp_dump_audio_attempts (harness dlsym).
 void audio_attempt(const char* what, const char* detail, uint64_t result);
+// Open trace ring: device proof sync is not the gate (waiters parked
+// normally, flag=1, zero audio OS attempts, Term faults). Next gate
+// is bank/flow guest-side, but file log cap 96 hid every open after
+// early boot. Every CreateFileW/fopen success+fail recorded with
+// dispatch/path/result/size; bank/audio/config-relevant or failed
+// opens print live as checkpoint open_trace, full ring dumps at
+// fault via recomp_dump_opens (harness dlsym).
+void open_trace(const char* op, const char* path, uint64_t result,
+                uint64_t size);
 }  // namespace dmc5rt
 #define DMC5RT_LOG(tag, msg) ::dmc5rt::log_line(tag, msg)
