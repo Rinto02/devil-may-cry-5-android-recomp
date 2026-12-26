@@ -106,23 +106,81 @@ int main() {
   int32_t fam=0; guest_read(ctx,ai+4,fam); CHECK(fam==2);
   call(W,"freeaddrinfo",ai);
   CHECK(call(W,"ordinal:116")==0);                   // WSACleanup
-  // WinHTTP offline honest failure
-  uint64_t h = call("winhttp.dll","WinHttpOpen",0,0,0,0);
+  // WinHTTP offline real state machine (dispatch 5485 category)
+  const char* WH = "winhttp.dll";
+  CHECK(call(WH,"WinHttpCheckPlatform")==1);
+  stack(0,0);
+  CHECK(call(WH,"WinHttpOpen",0,99,0,0)==0 && last_error()==87);
+  uint64_t h = call(WH,"WinHttpOpen",0,1,0,0);  // NO_PROXY
   CHECK(h!=0);
-  uint64_t hc = call("winhttp.dll","WinHttpConnect",h,0,443,0);
-  CHECK(hc!=0);
-  uint64_t hr = call("winhttp.dll","WinHttpOpenRequest",hc,0,0,0);
-  CHECK(hr!=0);
+  put16(A,"example.com");
+  stack(0,1);  // reserved must be 0
+  CHECK(call(WH,"WinHttpConnect",h,A,443,0)==0 && last_error()==87);
+  stack(0,0);
+  CHECK(call(WH,"WinHttpConnect",0xdead,A,443,0)==0 && last_error()==12018);
+  uint64_t hc = call(WH,"WinHttpConnect",h,A,443,0);
+  CHECK(hc!=0 && hc!=h);
+  put16(C,"POST"); put16(D,"/api?x=1");
+  stack(0,0); stack(1,0); stack(2,0x800000);  // SECURE flag
+  uint64_t hr = call(WH,"WinHttpOpenRequest",hc,C,D,0);
+  CHECK(hr!=0 && hr!=hc);
+  // Wrong-kind handles are rejected, never silently accepted.
+  CHECK(call(WH,"WinHttpSendRequest",hc,0,0,0)==0 && last_error()==12018);
+  put16(E,"Content-Type: text/plain\r\n");
+  CHECK(call(WH,"WinHttpAddRequestHeaders",hr,E,~0ull,0)==1);
+  stack(0,5000);
+  CHECK(call(WH,"WinHttpSetTimeouts",hr,1000,2000,3000)==1);
+  guest_write(ctx,F,(uint32_t)4);
+  CHECK(call(WH,"WinHttpQueryOption",hr,3,E,F)==1);  // CONNECT_TIMEOUT
+  uint32_t tmo=0; guest_read(ctx,E,tmo); CHECK(tmo==2000);
+  guest_write(ctx,E,(uint32_t)0x1234);
+  CHECK(call(WH,"WinHttpSetOption",hr,31,E,4)==1);
+  guest_write(ctx,F,(uint32_t)4); guest_write(ctx,E,(uint32_t)0);
+  CHECK(call(WH,"WinHttpQueryOption",hr,31,E,F)==1);
+  guest_read(ctx,E,tmo); CHECK(tmo==0x1234);
+  CHECK(call(WH,"WinHttpSetStatusCallback",hr,0x1111,0xffffffff,0)==0);
+  CHECK(call(WH,"WinHttpSetStatusCallback",hr,0,0,0)==0x1111);
+  CHECK(call(WH,"WinHttpSetStatusCallback",0xdead,0,0,0)==~0ull);
+  // Offline transfer: honest CANNOT_CONNECT, no fabricated response.
   stack(0,0); stack(1,0); stack(2,0); stack(3,0);
-  CHECK(call("winhttp.dll","WinHttpSendRequest",hr,0,0,0)==0);
+  CHECK(call(WH,"WinHttpSendRequest",hr,0,0,0)==0);
   CHECK(last_error()==12029);
-  CHECK(call("winhttp.dll","WinHttpCheckPlatform")==1);
-  put16(A,"https://example.com/path");
-  std::memset(ctx.mem+B,0,96);
-  CHECK(call("winhttp.dll","WinHttpCrackUrl",A,0,0,B)==1);
-  uint16_t p443=0; guest_read(ctx,B+36,p443); CHECK(p443==443);
-  CHECK(call("winhttp.dll","WinHttpCloseHandle",hr)==1);
-  CHECK(call("winhttp.dll","WinHttpCloseHandle",hr)==0);
+  CHECK(call(WH,"WinHttpReceiveResponse",hr,0)==0 && last_error()==12019);
+  guest_write(ctx,F,(uint32_t)99);
+  stack(0,F);
+  CHECK(call(WH,"WinHttpReadData",hr,E,16,0)==0);
+  guest_read(ctx,F,tmo); CHECK(tmo==0);
+  CHECK(call(WH,"WinHttpQueryHeaders",hr,19,0,E)==0 && last_error()==12150);
+  // CrackUrl: full components, explicit port, userinfo, extra info.
+  put16(A,"https://user:pass@example.com:8443/a/b?x=1");
+  std::memset(ctx.mem+B,0,104);
+  guest_write(ctx,B,(uint32_t)104);
+  CHECK(call(WH,"WinHttpCrackUrl",A,0,0,B)==1);
+  uint16_t wport=0; guest_read(ctx,B+36,wport); CHECK(wport==8443);
+  uint32_t len=0; guest_read(ctx,B+32,len); CHECK(len==11);  // host
+  guest_read(ctx,B+48,len); CHECK(len==4);                   // user
+  guest_read(ctx,B+64,len); CHECK(len==4);                   // pass
+  guest_read(ctx,B+80,len); CHECK(len==4);                   // path /a/b
+  guest_read(ctx,B+96,len); CHECK(len==4);                   // extra ?x=1
+  int32_t scheme=0; guest_read(ctx,B+20,scheme); CHECK(scheme==2);
+  uint64_t hostp=0; guest_read(ctx,B+24,hostp);
+  CHECK(hostp==A+18*2);  // points into URL when no caller buffer
+  // Caller-buffer mode copies + NUL-terminates; small buffer fails 122.
+  std::memset(ctx.mem+B,0,104); guest_write(ctx,B,(uint32_t)104);
+  guest_write(ctx,B+24,(uint64_t)E); guest_write(ctx,B+32,(uint32_t)32);
+  CHECK(call(WH,"WinHttpCrackUrl",A,0,0,B)==1);
+  uint16_t wch=0; guest_read(ctx,E,wch); CHECK(wch=='e');
+  guest_read(ctx,E+22,wch); CHECK(wch==0);
+  std::memset(ctx.mem+B,0,104); guest_write(ctx,B,(uint32_t)104);
+  guest_write(ctx,B+24,(uint64_t)E); guest_write(ctx,B+32,(uint32_t)4);
+  CHECK(call(WH,"WinHttpCrackUrl",A,0,0,B)==0 && last_error()==122);
+  put16(A,"ftp://example.com/");
+  std::memset(ctx.mem+B,0,104); guest_write(ctx,B,(uint32_t)104);
+  CHECK(call(WH,"WinHttpCrackUrl",A,0,0,B)==0 && last_error()==12006);
+  CHECK(call(WH,"WinHttpCloseHandle",hr)==1);
+  CHECK(call(WH,"WinHttpCloseHandle",hr)==0 && last_error()==6);
+  CHECK(call(WH,"WinHttpCloseHandle",hc)==1);
+  CHECK(call(WH,"WinHttpCloseHandle",h)==1);
   // Steam offline
   CHECK(call("steam_api64.dll","SteamAPI_Init")==0);
   CHECK(call("steam_api64.dll","SteamAPI_IsSteamRunning")==0);

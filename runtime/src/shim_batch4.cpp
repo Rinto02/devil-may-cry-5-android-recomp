@@ -369,42 +369,294 @@ void s_getaddrinfo(GuestCtx& c) {
 }
 void s_freeaddrinfo(GuestCtx& c) { (void)c; }
 #endif
-// ---- WinHTTP: offline, honest failure on send/receive ----
-void s_winhttp_open(GuestCtx& c) { ret(c, new_handle()); }
-void s_winhttp_connect(GuestCtx& c) { ret(c, c.gpr[RCX] ? new_handle() : 0); }
-void s_winhttp_open_request(GuestCtx& c) { ret(c, c.gpr[RCX] ? new_handle() : 0); }
-void s_winhttp_close(GuestCtx& c) { ret(c, drop_handle(c.gpr[RCX]) ? 1 : 0); }
-void s_winhttp_send(GuestCtx& c) { set_last_error(12029); ret(c, 0); }
-void s_winhttp_receive(GuestCtx& c) { set_last_error(12029); ret(c, 0); }
-void s_winhttp_read(GuestCtx& c) {
-  if (sarg(c, 0)) guest_write(c, sarg(c, 0), (uint32_t)0);
-  set_last_error(12029); ret(c, 0);
+// ---- WinHTTP: real offline state machine ----
+// No TLS/HTTP backend exists in this runtime, so the category is
+// modeled exactly as Windows behaves with no route to the server:
+// platform/session/connect/request handles are real typed objects with
+// parent/state validation, URL cracking and option storage are real,
+// and the transfer itself fails at SendRequest with
+// ERROR_WINHTTP_CANNOT_CONNECT (12029). Nothing reports a fake success:
+// no response, headers, or body data are ever fabricated.
+struct WinHttpObj {
+  int kind = 0;  // 1 session, 2 connect, 3 request
+  uint64_t parent = 0;
+  std::string server, verb, object;
+  uint32_t port = 0, flags = 0;
+  uint64_t callback = 0;
+  uint32_t cb_flags = 0;
+  int32_t timeouts[4] = {0, 60000, 30000, 30000};  // resolve/connect/send/recv
+  std::string headers;
+  bool send_attempted = false;
+  std::map<uint32_t, std::vector<uint8_t>> options;
+};
+std::map<uint64_t, WinHttpObj> g_winhttp;
+uint64_t winhttp_new(WinHttpObj o) {
+  std::lock_guard<std::mutex> l(g_mu);
+  uint64_t h = g_next_handle += 0x10;
+  g_winhttp[h] = std::move(o);
+  return h;
 }
-void s_winhttp_query_headers(GuestCtx& c) { set_last_error(12150); ret(c, 0); }
-void s_winhttp_true(GuestCtx& c) { ret(c, 1); }
-void s_winhttp_callback(GuestCtx& c) { ret(c, 0); }  // previous callback
+WinHttpObj* winhttp_get(uint64_t h, int kind) {
+  auto it = g_winhttp.find(h);
+  return it == g_winhttp.end() || (kind && it->second.kind != kind)
+             ? nullptr : &it->second;
+}
+void winhttp_log(const char* op, uint64_t h, uint64_t r) {
+  std::fprintf(stderr, "checkpoint winhttp op=%s handle=0x%llx ret=0x%llx err=%u\n",
+               op, (unsigned long long)h, (unsigned long long)r, last_error());
+}
+uint64_t winhttp_fail(GuestCtx& c, const char* op, uint64_t h, uint32_t err) {
+  set_last_error(err); ret(c, 0); winhttp_log(op, h, 0); return 0;
+}
+void s_winhttp_check_platform(GuestCtx& c) {
+  // WinHTTP itself is supported; connectivity is not implied.
+  set_last_error(0); ret(c, 1); winhttp_log("CheckPlatform", 0, 1);
+}
+void s_winhttp_open(GuestCtx& c) {
+  // (agent, accessType, proxyName, proxyBypass, flags)
+  uint32_t access = (uint32_t)c.gpr[RDX];
+  uint32_t flags = (uint32_t)sarg(c, 0);
+  // WINHTTP_ACCESS_TYPE: DEFAULT_PROXY=0, NO_PROXY=1, NAMED_PROXY=3,
+  // AUTOMATIC_PROXY=4. Async flag is the only documented open flag.
+  if (!(access == 0 || access == 1 || access == 3 || access == 4) ||
+      (flags & ~0x10000000u) || (access == 3 && !c.gpr[8]))
+    { winhttp_fail(c, "Open", 0, 87); return; }
+  WinHttpObj o; o.kind = 1; o.flags = flags;
+  uint64_t h = winhttp_new(std::move(o));
+  set_last_error(0); ret(c, h); winhttp_log("Open", h, h);
+}
+void s_winhttp_connect(GuestCtx& c) {
+  // (session, serverName, port, reserved=0)
+  if (!winhttp_get(c.gpr[RCX], 1)) { winhttp_fail(c, "Connect", c.gpr[RCX], 12018); return; }
+  std::string server = rw(c, c.gpr[RDX]);
+  if (server.empty() || sarg(c, 0) != 0)
+    { winhttp_fail(c, "Connect", c.gpr[RCX], 87); return; }
+  WinHttpObj o; o.kind = 2; o.parent = c.gpr[RCX];
+  o.server = server; o.port = (uint32_t)c.gpr[8];
+  uint64_t h = winhttp_new(std::move(o));
+  set_last_error(0); ret(c, h); winhttp_log("Connect", h, h);
+}
+void s_winhttp_open_request(GuestCtx& c) {
+  // (connect, verb, objectName, version, referrer, acceptTypes, flags)
+  if (!winhttp_get(c.gpr[RCX], 2)) { winhttp_fail(c, "OpenRequest", c.gpr[RCX], 12018); return; }
+  WinHttpObj o; o.kind = 3; o.parent = c.gpr[RCX];
+  o.verb = c.gpr[RDX] ? rw(c, c.gpr[RDX]) : "GET";
+  o.object = c.gpr[8] ? rw(c, c.gpr[8]) : "/";
+  if (o.object.empty()) o.object = "/";
+  o.flags = (uint32_t)sarg(c, 2);
+  uint64_t h = winhttp_new(std::move(o));
+  set_last_error(0); ret(c, h); winhttp_log("OpenRequest", h, h);
+}
+void s_winhttp_close(GuestCtx& c) {
+  uint64_t h = c.gpr[RCX];
+  bool ok;
+  { std::lock_guard<std::mutex> l(g_mu); ok = g_winhttp.erase(h) > 0; }
+  if (!ok) ok = drop_handle(h);  // toolhelp/process handles share the API
+  if (!ok) { winhttp_fail(c, "CloseHandle", h, 6); return; }
+  set_last_error(0); ret(c, 1); winhttp_log("CloseHandle", h, 1);
+}
+void s_winhttp_add_headers(GuestCtx& c) {
+  // (request, headers, headersLength, modifiers)
+  WinHttpObj* o = winhttp_get(c.gpr[RCX], 3);
+  if (!o) { winhttp_fail(c, "AddRequestHeaders", c.gpr[RCX], 12018); return; }
+  if (!c.gpr[RDX]) { winhttp_fail(c, "AddRequestHeaders", c.gpr[RCX], 87); return; }
+  std::string hdrs = rw(c, c.gpr[RDX],
+                          (int32_t)c.gpr[8] < 0 ? 65536 : (size_t)c.gpr[8]);
+  o->headers += hdrs;
+  set_last_error(0); ret(c, 1); winhttp_log("AddRequestHeaders", c.gpr[RCX], 1);
+}
+void s_winhttp_send(GuestCtx& c) {
+  // (request, headers, headersLength, optional, optionalLength,
+  //  totalLength, context) -- offline: the connect step cannot succeed.
+  WinHttpObj* o = winhttp_get(c.gpr[RCX], 3);
+  if (!o) { winhttp_fail(c, "SendRequest", c.gpr[RCX], 12018); return; }
+  if (!winhttp_get(o->parent, 2))
+    { winhttp_fail(c, "SendRequest", c.gpr[RCX], 12019); return; }
+  o->send_attempted = true;
+  winhttp_fail(c, "SendRequest", c.gpr[RCX], 12029);  // CANNOT_CONNECT
+}
+void s_winhttp_receive(GuestCtx& c) {
+  WinHttpObj* o = winhttp_get(c.gpr[RCX], 3);
+  if (!o) { winhttp_fail(c, "ReceiveResponse", c.gpr[RCX], 12018); return; }
+  // No response can exist: send never connected.
+  winhttp_fail(c, "ReceiveResponse", c.gpr[RCX], 12019);
+}
+void s_winhttp_read(GuestCtx& c) {
+  // (request, buffer, bytesToRead, bytesRead*)
+  if (sarg(c, 0)) guest_write(c, sarg(c, 0), (uint32_t)0);
+  if (!winhttp_get(c.gpr[RCX], 3)) { winhttp_fail(c, "ReadData", c.gpr[RCX], 12018); return; }
+  winhttp_fail(c, "ReadData", c.gpr[RCX], 12019);
+}
+void s_winhttp_query_data_available(GuestCtx& c) {
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)0);
+  if (!winhttp_get(c.gpr[RCX], 3))
+    { winhttp_fail(c, "QueryDataAvailable", c.gpr[RCX], 12018); return; }
+  winhttp_fail(c, "QueryDataAvailable", c.gpr[RCX], 12019);
+}
+void s_winhttp_write_data(GuestCtx& c) {
+  if (sarg(c, 0)) guest_write(c, sarg(c, 0), (uint32_t)0);
+  if (!winhttp_get(c.gpr[RCX], 3)) { winhttp_fail(c, "WriteData", c.gpr[RCX], 12018); return; }
+  winhttp_fail(c, "WriteData", c.gpr[RCX], 12019);
+}
+void s_winhttp_query_headers(GuestCtx& c) {
+  // (request, infoLevel, name, buffer, bufferLength*, index*)
+  if (!winhttp_get(c.gpr[RCX], 3))
+    { winhttp_fail(c, "QueryHeaders", c.gpr[RCX], 12018); return; }
+  winhttp_fail(c, "QueryHeaders", c.gpr[RCX], 12150);  // HEADER_NOT_FOUND
+}
+void s_winhttp_set_option(GuestCtx& c) {
+  // (handle, option, buffer, bufferLength)
+  WinHttpObj* o = winhttp_get(c.gpr[RCX], 0);
+  if (!o) { winhttp_fail(c, "SetOption", c.gpr[RCX], 12018); return; }
+  uint32_t opt = (uint32_t)c.gpr[RDX], len = (uint32_t)c.gpr[9];
+  if (!opt || (len && !c.gpr[8])) { winhttp_fail(c, "SetOption", c.gpr[RCX], 87); return; }
+  std::vector<uint8_t> v(len);
+  if (len) {
+    if (!guest_range(c, c.gpr[8], len))
+      { winhttp_fail(c, "SetOption", c.gpr[RCX], 87); return; }
+    std::memcpy(v.data(), guest_ptr(c, c.gpr[8]), len);
+  }
+  o->options[opt] = std::move(v);
+  set_last_error(0); ret(c, 1); winhttp_log("SetOption", c.gpr[RCX], 1);
+}
+void s_winhttp_query_option(GuestCtx& c) {
+  // (handle, option, buffer, bufferLength*)
+  WinHttpObj* o = winhttp_get(c.gpr[RCX], 0);
+  if (!o) { winhttp_fail(c, "QueryOption", c.gpr[RCX], 12018); return; }
+  uint32_t opt = (uint32_t)c.gpr[RDX];
+  uint32_t cap = 0; if (c.gpr[9]) guest_read(c, c.gpr[9], cap);
+  auto it = o->options.find(opt);
+  if (it == o->options.end()) {
+    // Documented defaults for the timeout options.
+    int32_t dflt = 0; bool known = true;
+    if (opt == 2) dflt = o->timeouts[2];        // SEND_TIMEOUT
+    else if (opt == 3) dflt = o->timeouts[1];   // CONNECT_TIMEOUT
+    else if (opt == 5) dflt = o->timeouts[3];   // RECEIVE_TIMEOUT
+    else if (opt == 110) dflt = o->timeouts[0]; // RESOLVE_TIMEOUT
+    else known = false;
+    if (!known) { winhttp_fail(c, "QueryOption", c.gpr[RCX], 12009); return; }
+    if (cap < 4 || !c.gpr[8]) {
+      if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)4);
+      winhttp_fail(c, "QueryOption", c.gpr[RCX], 122); return;
+    }
+    guest_write(c, c.gpr[8], (uint32_t)dflt);
+    if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)4);
+    set_last_error(0); ret(c, 1); winhttp_log("QueryOption", c.gpr[RCX], 1); return;
+  }
+  uint32_t need = (uint32_t)it->second.size();
+  if (cap < need || (need && !c.gpr[8])) {
+    if (c.gpr[9]) guest_write(c, c.gpr[9], need);
+    winhttp_fail(c, "QueryOption", c.gpr[RCX], 122); return;
+  }
+  if (need) std::memcpy(guest_ptr(c, c.gpr[8]), it->second.data(), need);
+  if (c.gpr[9]) guest_write(c, c.gpr[9], need);
+  set_last_error(0); ret(c, 1); winhttp_log("QueryOption", c.gpr[RCX], 1);
+}
+void s_winhttp_set_timeouts(GuestCtx& c) {
+  // (handle, resolve, connect, send, receive) -- receive is stack arg 0.
+  WinHttpObj* o = winhttp_get(c.gpr[RCX], 0);
+  if (!o) { winhttp_fail(c, "SetTimeouts", c.gpr[RCX], 12018); return; }
+  o->timeouts[0] = (int32_t)c.gpr[RDX];
+  o->timeouts[1] = (int32_t)c.gpr[8];
+  o->timeouts[2] = (int32_t)c.gpr[9];
+  o->timeouts[3] = (int32_t)sarg(c, 0);
+  set_last_error(0); ret(c, 1); winhttp_log("SetTimeouts", c.gpr[RCX], 1);
+}
+void s_winhttp_callback(GuestCtx& c) {
+  // (handle, callback, notificationFlags, reserved) -> previous callback,
+  // or WINHTTP_INVALID_STATUS_CALLBACK ((WINHTTP_STATUS_CALLBACK)-1).
+  WinHttpObj* o = winhttp_get(c.gpr[RCX], 0);
+  if (!o) {
+    set_last_error(12018); ret(c, ~0ull);
+    winhttp_log("SetStatusCallback", c.gpr[RCX], ~0ull); return;
+  }
+  uint64_t prev = o->callback;
+  o->callback = c.gpr[RDX]; o->cb_flags = (uint32_t)c.gpr[8];
+  set_last_error(0); ret(c, prev);
+  winhttp_log("SetStatusCallback", c.gpr[RCX], prev);
+}
 void s_winhttp_crack_url(GuestCtx& c) {
-  // URL_COMPONENTS (Win64): dwStructSize, scheme*,len, schemeEnum,
-  // host*,len, port, user*,len, pass*,len, path*,len, extra*,len.
-  // Fill port + lengths for http/https URLs; buffers untouched when
-  // caller passed null pointers (length-query mode).
-  std::string url = rw(c, c.gpr[RCX]);
-  uint64_t comp = c.gpr[9];
-  if (!comp) { set_last_error(87); return ret(c, 0); }
+  // URL_COMPONENTS (Win64, 104 bytes): size@0, scheme*@8 len@16 enum@20,
+  // host*@24 len@32 port@36, user*@40 len@48, pass*@56 len@64,
+  // path*@72 len@80, extra*@88 len@96.
+  uint64_t url_at = c.gpr[RCX], comp = c.gpr[9];
+  std::string url = rw(c, url_at);
+  if (!comp || url.empty()) { winhttp_fail(c, "CrackUrl", 0, 87); return; }
+  uint32_t struct_size = 0; guest_read(c, comp, struct_size);
+  if (struct_size && struct_size < 104)
+    { winhttp_fail(c, "CrackUrl", 0, 87); return; }
   bool https = url.rfind("https://", 0) == 0;
   bool http = url.rfind("http://", 0) == 0;
-  if (!http && !https) { set_last_error(12006); return ret(c, 0); }
-  size_t host_b = https ? 8 : 7;
-  size_t host_e = url.find_first_of(":/", host_b);
-  if (host_e == std::string::npos) host_e = url.size();
-  guest_write(c, comp + 16, (uint32_t)(https ? 4 : 3));       // scheme len
-  guest_write(c, comp + 20, (int32_t)(https ? 2 : 1));        // INTERNET_SCHEME
-  guest_write(c, comp + 32, (uint32_t)(host_e - host_b));     // host len
-  guest_write(c, comp + 36, (uint16_t)(https ? 443 : 80));    // port
-  size_t path_b = url.find('/', host_b);
-  guest_write(c, comp + 72,
-              (uint32_t)(path_b == std::string::npos ? 0 : url.size() - path_b));
-  ret(c, 1);
+  if (!http && !https) { winhttp_fail(c, "CrackUrl", 0, 12006); return; }
+  size_t scheme_len = https ? 5 : 4;
+  size_t auth_b = scheme_len + 3;
+  size_t auth_e = url.find_first_of("/?#", auth_b);
+  if (auth_e == std::string::npos) auth_e = url.size();
+  size_t at = url.rfind('@', auth_e - 1);
+  size_t host_b = auth_b, user_b = auth_b, user_e = auth_b,
+         pass_b = auth_b, pass_e = auth_b;
+  if (at != std::string::npos && at >= auth_b) {
+    size_t colon = url.find(':', auth_b);
+    user_e = (colon != std::string::npos && colon < at) ? colon : at;
+    if (user_e < at) { pass_b = user_e + 1; pass_e = at; }
+    host_b = at + 1;
+  }
+  size_t colon = url.find(':', host_b);
+  size_t host_e = auth_e;
+  uint32_t port = https ? 443 : 80;
+  if (colon != std::string::npos && colon < auth_e) {
+    host_e = colon;
+    port = (uint32_t)std::strtoul(url.substr(colon + 1, auth_e - colon - 1).c_str(),
+                                  nullptr, 10);
+    if (!port || port > 65535) { winhttp_fail(c, "CrackUrl", 0, 12005); return; }
+  }
+  if (host_e == host_b) { winhttp_fail(c, "CrackUrl", 0, 12005); return; }
+  size_t path_b = auth_e, path_e = auth_e, extra_b = url.size();
+  if (auth_e < url.size() && url[auth_e] == '/') {
+    path_e = url.find_first_of("?#", auth_e);
+    if (path_e == std::string::npos) path_e = url.size();
+    extra_b = path_e;
+  } else if (auth_e < url.size()) {
+    extra_b = auth_e;
+  }
+  struct Part { uint32_t ptr_off, len_off; size_t b, e; };
+  const Part parts[] = {
+      {8, 16, 0, scheme_len}, {24, 32, host_b, host_e},
+      {40, 48, user_b, user_e}, {56, 64, pass_b, pass_e},
+      {72, 80, path_b, path_e}, {88, 96, extra_b, url.size()}};
+  for (const Part& p : parts) {
+    uint64_t buf = 0; uint32_t cap = 0;
+    guest_read(c, comp + p.ptr_off, buf);
+    guest_read(c, comp + p.len_off, cap);
+    uint32_t len = (uint32_t)(p.e - p.b);
+    if (buf && cap) {  // caller buffer: copy, NUL-terminate
+      if (cap <= len) {
+        guest_write(c, comp + p.len_off, len + 1);
+        winhttp_fail(c, "CrackUrl", 0, 122); return;
+      }
+      for (uint32_t i = 0; i < len; i++)
+        guest_write(c, buf + i * 2, (uint16_t)url[p.b + i]);
+      guest_write(c, buf + len * 2, (uint16_t)0);
+      guest_write(c, comp + p.len_off, len);
+    } else {  // point into the URL string itself
+      guest_write(c, comp + p.ptr_off, url_at + p.b * 2);
+      guest_write(c, comp + p.len_off, len);
+    }
+  }
+  guest_write(c, comp + 20, (int32_t)(https ? 2 : 1));  // INTERNET_SCHEME
+  guest_write(c, comp + 36, (uint16_t)port);
+  set_last_error(0); ret(c, 1); winhttp_log("CrackUrl", 0, 1);
+}
+void s_winhttp_no_proxy(GuestCtx& c) {
+  // GetDefaultProxyConfiguration / DetectAutoProxyConfigUrl /
+  // GetProxyForUrl: no proxy is configured in this runtime.
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint64_t)0);
+  winhttp_fail(c, "ProxyConfig", c.gpr[RCX], 12180);  // AUTODETECTION_FAILED
+}
+void s_winhttp_set_credentials(GuestCtx& c) {
+  if (!winhttp_get(c.gpr[RCX], 3))
+    { winhttp_fail(c, "SetCredentials", c.gpr[RCX], 12018); return; }
+  winhttp_fail(c, "SetCredentials", c.gpr[RCX], 12019);
 }
 // ---- Steam: offline ----
 void s_steam_init(GuestCtx& c) { ret(c, 0); }
@@ -751,11 +1003,19 @@ void register_batch4_shims() {
   register_shim("winhttp.dll", "WinHttpReceiveResponse", s_winhttp_receive);
   register_shim("winhttp.dll", "WinHttpReadData", s_winhttp_read);
   register_shim("winhttp.dll", "WinHttpQueryHeaders", s_winhttp_query_headers);
-  register_shim("winhttp.dll", "WinHttpSetOption", s_winhttp_true);
-  register_shim("winhttp.dll", "WinHttpSetTimeouts", s_winhttp_true);
-  register_shim("winhttp.dll", "WinHttpCheckPlatform", s_winhttp_true);
+  register_shim("winhttp.dll", "WinHttpSetOption", s_winhttp_set_option);
+  register_shim("winhttp.dll", "WinHttpSetTimeouts", s_winhttp_set_timeouts);
+  register_shim("winhttp.dll", "WinHttpCheckPlatform", s_winhttp_check_platform);
   register_shim("winhttp.dll", "WinHttpSetStatusCallback", s_winhttp_callback);
   register_shim("winhttp.dll", "WinHttpCrackUrl", s_winhttp_crack_url);
+  register_shim("winhttp.dll", "WinHttpAddRequestHeaders", s_winhttp_add_headers);
+  register_shim("winhttp.dll", "WinHttpQueryDataAvailable", s_winhttp_query_data_available);
+  register_shim("winhttp.dll", "WinHttpWriteData", s_winhttp_write_data);
+  register_shim("winhttp.dll", "WinHttpQueryOption", s_winhttp_query_option);
+  register_shim("winhttp.dll", "WinHttpGetDefaultProxyConfiguration", s_winhttp_no_proxy);
+  register_shim("winhttp.dll", "WinHttpDetectAutoProxyConfigUrl", s_winhttp_no_proxy);
+  register_shim("winhttp.dll", "WinHttpGetProxyForUrl", s_winhttp_no_proxy);
+  register_shim("winhttp.dll", "WinHttpSetCredentials", s_winhttp_set_credentials);
   register_shim("steam_api64.dll", "SteamAPI_Init", s_steam_init);
   register_shim("steam_api64.dll", "SteamAPI_IsSteamRunning", s_steam_false);
   register_shim("steam_api64.dll", "SteamAPI_RestartAppIfNecessary", s_steam_false);

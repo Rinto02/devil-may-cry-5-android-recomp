@@ -356,6 +356,33 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
         }
         fflush(stderr);
     }
+    /* Device #5485: after WinHttpCheckPlatform, guest fn 0x142533720
+     * faulted at +0xe dereferencing [rax+8] with rax=0, rcx having
+     * become 0x147de7010. Dump the entry object and the two globals
+     * involved so one run names which pointer was never initialized
+     * (diagnostic only; no masking of the null). */
+    if (target == 0x142533720ULL) {
+        fprintf(stderr,
+                "checkpoint winhttp_next #%lu ret=0x%llx rcx=0x%llx "
+                "rdx=0x%llx r8=0x%llx r9=0x%llx rsp=0x%llx\n",
+                dispatch_no, (unsigned long long)ret_addr,
+                (unsigned long long)g[1], (unsigned long long)g[2],
+                (unsigned long long)g[8], (unsigned long long)g[9],
+                (unsigned long long)entry_rsp);
+        const uint64_t bases[3] = {g[1], 0x147dbf6d0ULL, 0x147de7010ULL};
+        for (int b = 0; b < 3; b++) {
+            fprintf(stderr, "checkpoint winhttp_next_obj[%d] base=0x%llx:",
+                    b, (unsigned long long)bases[b]);
+            for (int i = 0; i < 8; i++) {
+                uint64_t v = 0;
+                if (bases[b] > 0x10000 && bases[b] < 0x800000000000ULL)
+                    memcpy(&v, (void *)(uintptr_t)(bases[b] + i * 8), 8);
+                fprintf(stderr, " [%d]=0x%llx", i, (unsigned long long)v);
+            }
+            fprintf(stderr, "\n");
+        }
+        fflush(stderr);
+    }
     uint64_t entry_rcx = g[1], entry_rdx = g[2], entry_r8 = g[8],
              entry_r9 = g[9];
     /* cpu rip (offset 128) is only updated by generated code at call
