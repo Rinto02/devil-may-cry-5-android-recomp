@@ -41,5 +41,14 @@ void audio_attempt(const char* what, const char* detail, uint64_t result);
 // fault via recomp_dump_opens (harness dlsym).
 void open_trace(const char* op, const char* path, uint64_t result,
                 uint64_t size);
+// Shutdown trace ring: objdump 0x1427f8500/0x1427f8590 are AK Term
+// destructors gated on flag bytes -- game shutting audio down,
+// init never ran. Every exit-path event (ExitProcess/exit/_exit/
+// abort/FatalAppExit/PostQuit/DestroyWindow/TerminateProcess/
+// ExitThread/thread-exit/atexit-run) records seq+dispatch+tid and
+// prints live as checkpoint shutdown; ring dumps at fault via
+// recomp_dump_shutdown (harness dlsym). No shutdown event before
+// Term = main flow stopped/parked, not exiting.
+void shutdown_trace(const char* what, const char* detail, int64_t code);
 }  // namespace dmc5rt
 #define DMC5RT_LOG(tag, msg) ::dmc5rt::log_line(tag, msg)

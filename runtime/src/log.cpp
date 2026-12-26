@@ -157,7 +157,41 @@ void open_trace(const char* op, const char* path, uint64_t result,
     std::fflush(stderr);
   }
 }
+struct ShutdownTrace { uint64_t seq, dispatch, tid; int64_t code;
+                       char what[32]; char detail[128]; };
+ShutdownTrace g_shutdown[64];
+std::atomic<uint64_t> g_shutdown_n{0};
+void shutdown_trace(const char* what, const char* detail, int64_t code) {
+  uint64_t n = g_shutdown_n++;
+  ShutdownTrace& e = g_shutdown[n % 64];
+  e.seq = n; e.code = code; e.tid = host_tid();
+  e.dispatch = recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0;
+  std::snprintf(e.what, sizeof e.what, "%s", what ? what : "?");
+  std::snprintf(e.detail, sizeof e.detail, "%s", detail ? detail : "");
+  std::fprintf(stderr,
+      "checkpoint shutdown seq=%llu dispatch=%llu tid=%llu what=%s "
+      "detail=%s code=%lld\n",
+      (unsigned long long)n, (unsigned long long)e.dispatch,
+      (unsigned long long)e.tid, e.what, e.detail, (long long)code);
+  std::fflush(stderr);
+}
 }  // namespace dmc5rt
+extern "C" void recomp_dump_shutdown() {
+  uint64_t n = dmc5rt::g_shutdown_n.load();
+  std::fprintf(stderr, "checkpoint shutdown_total=%llu\n",
+               (unsigned long long)n);
+  uint64_t from = n > 64 ? n - 64 : 0;
+  for (uint64_t i = from; i < n; i++) {
+    const auto& e = dmc5rt::g_shutdown[i % 64];
+    std::fprintf(stderr,
+        "checkpoint shutdown_dump seq=%llu dispatch=%llu tid=%llu "
+        "what=%s detail=%s code=%lld\n",
+        (unsigned long long)e.seq, (unsigned long long)e.dispatch,
+        (unsigned long long)e.tid, e.what, e.detail,
+        (long long)e.code);
+  }
+  std::fflush(stderr);
+}
 extern "C" void recomp_dump_opens() {
   uint64_t n = dmc5rt::g_open_n.load(); if (!n) return;
   uint64_t from = n > 128 ? n - 128 : 0;

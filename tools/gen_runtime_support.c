@@ -39,7 +39,7 @@ typedef void (*gen_fn)(void *cpu);
 #define EXIT_SENTINEL 0x7f2000000000ULL
 extern void recomp_call_import(void *cpu, int index);
 extern int recomp_call_registered_guest_fn(void *cpu, uint64_t target);
-extern const char *recomp_import_label(int index);
+extern __attribute__((weak)) const char *recomp_import_label(int index);
 static jmp_buf g_entry_jmp; static int g_entry_armed;
 static unsigned long g_dispatch_count;
 static uint64_t g_last_dispatch; static unsigned long g_last_dispatch_no;
@@ -323,12 +323,24 @@ static int target_plausible(uint64_t t) {
  * cpu at dispatch, track last dispatch per thread, and dump all
  * of them (guarded object qwords) from the fault handler. */
 #define MAX_THREAD_CPUS 32
+/* Per-thread dispatch ring: objdump 0x1427f8500/0x1427f8590 are AK
+ * Term destructors gated on flag bytes -- the game is shutting
+ * audio down and init never ran, so the gate is why main flow
+ * stops before audio init. Main ring (all threads) + wwise ring
+ * cannot show the main thread's own last steps. Keep last 64
+ * dispatches per thread; dump main_trace (entry thread, 64) +
+ * thread_trace (12/thread) at fault. */
+#define THREAD_TRACE_SIZE 64
 static struct {
     volatile long tid;
     void *cpu;
     unsigned long last_no;
     uint64_t last_target, last_ret;
+    unsigned long trace_n;
+    struct { unsigned long no; uint64_t target, ret, rcx, rdx; }
+        trace[THREAD_TRACE_SIZE];
 } g_thread_cpus[MAX_THREAD_CPUS];
+static volatile long g_main_tid;
 static __thread int g_thread_slot = -1;
 static __thread void *g_thread_cpu;
 static long host_tid(void) { return (long)syscall(SYS_gettid); }
@@ -349,9 +361,12 @@ static void register_thread_cpu(void *cpu, unsigned long no,
         if (slot >= 0) g_thread_cpus[slot].cpu = cpu;
     }
     if (g_thread_slot >= 0) {
-        g_thread_cpus[g_thread_slot].last_no = no;
-        g_thread_cpus[g_thread_slot].last_target = target;
-        g_thread_cpus[g_thread_slot].last_ret = ret;
+        __typeof__(g_thread_cpus[0]) *tc = &g_thread_cpus[g_thread_slot];
+        tc->last_no = no; tc->last_target = target; tc->last_ret = ret;
+        __typeof__(tc->trace[0]) *e =
+            &tc->trace[tc->trace_n++ % THREAD_TRACE_SIZE];
+        e->no = no; e->target = target; e->ret = ret;
+        uint64_t *g = (uint64_t *)cpu; e->rcx = g[1]; e->rdx = g[2];
     }
 }
 static int page_mapped(uint64_t addr) {
@@ -380,6 +395,38 @@ static void dump_obj_qwords(const char *name, uint64_t base) {
         fprintf(stderr, " [%d]=0x%llx", i, (unsigned long long)v);
     }
     fprintf(stderr, "\n");
+}
+static void dump_thread_trace(int slot, unsigned long keep,
+                              const char *tag) {
+    __typeof__(g_thread_cpus[0]) *tc = &g_thread_cpus[slot];
+    unsigned long n = tc->trace_n;
+    unsigned long from = n > keep ? n - keep : 0;
+    for (unsigned long i = from; i < n; i++) {
+        __typeof__(tc->trace[0]) *e = &tc->trace[i % THREAD_TRACE_SIZE];
+        const char *lbl = "";
+        if (e->target >= IMPORT_BASE && e->target < IMPORT_END &&
+            recomp_import_label)
+            lbl = recomp_import_label(
+                (int)((e->target - IMPORT_BASE) / 16));
+        fprintf(stderr,
+                "checkpoint %s tid=%ld #%lu target=0x%llx%s%s ret=0x%llx "
+                "rcx=0x%llx rdx=0x%llx\n",
+                tag, tc->tid, e->no, (unsigned long long)e->target,
+                lbl && *lbl ? " " : "", lbl ? lbl : "",
+                (unsigned long long)e->ret,
+                (unsigned long long)e->rcx,
+                (unsigned long long)e->rdx);
+    }
+}
+void recomp_dump_main_trace(void) {
+    fprintf(stderr, "checkpoint main_trace main_tid=%ld\n", g_main_tid);
+    for (int i = 0; i < MAX_THREAD_CPUS; i++)
+        if (g_thread_cpus[i].tid && g_thread_cpus[i].tid == g_main_tid)
+            dump_thread_trace(i, THREAD_TRACE_SIZE, "main_trace");
+    for (int i = 0; i < MAX_THREAD_CPUS; i++)
+        if (g_thread_cpus[i].tid && g_thread_cpus[i].tid != g_main_tid)
+            dump_thread_trace(i, 12, "thread_trace");
+    fflush(stderr);
 }
 void recomp_dump_fault_forensics(long fault_tid, uint64_t fault_addr) {
     fprintf(stderr,
@@ -803,6 +850,11 @@ void dispatch(void *cpu, uint64_t target) {
  * (rsp at cpu+32); returns 1 if guest returned, 0 if it fell through. */
 int recomp_run_entry(void *fn, void *cpu) {
     ensure_tls_slot();
+    if (!g_main_tid) {
+        g_main_tid = host_tid();
+        fprintf(stderr, "checkpoint main_trace entry main_tid=%ld\n",
+                g_main_tid);
+    }
     uint64_t *rsp = (uint64_t *)((char *)cpu + 32);
     *rsp -= 8;
     *(uint64_t *)(uintptr_t)*rsp = EXIT_SENTINEL;

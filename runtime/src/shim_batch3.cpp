@@ -980,11 +980,13 @@ void s_fatal_app_exit_w(GuestCtx& c) {
   std::fprintf(stderr, "checkpoint FatalAppExitW action=%u msg=\"%s\"\n",
                (uint32_t)c.gpr[RCX],
                wide_to_utf8(read_wide(c, c.gpr[RDX], 1024)).c_str());
+  shutdown_trace("FatalAppExitW", wide_to_utf8(read_wide(c, c.gpr[RDX], 256)).c_str(), 1);
   milestone_note("fatal_app_exit"); throw GuestExit{1};
 }
 void s_fatal_app_exit_a(GuestCtx& c) {
   std::fprintf(stderr, "checkpoint FatalAppExitA action=%u msg=\"%s\"\n",
                (uint32_t)c.gpr[RCX], read_narrow(c, c.gpr[RDX], 1024).c_str());
+  shutdown_trace("FatalAppExitA", read_narrow(c, c.gpr[RDX], 256).c_str(), 1);
   milestone_note("fatal_app_exit"); throw GuestExit{1};
 }
 static uint64_t g_unhandled_filter = 0;
@@ -2282,6 +2284,8 @@ std::mutex g_atexit_m;
 std::vector<uint64_t> g_atexit_fns;
 void run_atexit_list(GuestCtx& c, std::vector<uint64_t> fns,
                      const char* what) {
+  { char d[64]; std::snprintf(d, sizeof d, "count=%zu", fns.size());
+    shutdown_trace(what, d, 0); }
   for (auto it = fns.rbegin(); it != fns.rend(); ++it) {
     uint64_t result = 0;
     if (!call_guest_initializer(c, *it, result))
@@ -2319,15 +2323,16 @@ void s_register_thread_local_atexit(GuestCtx& c) {
   c.gpr[RAX] = 0;
 }
 void s_exit(GuestCtx& c) {
+  shutdown_trace("exit", "", (int64_t)c.gpr[RCX]);
   run_atexit(c);
   throw GuestExit{(int)c.gpr[RCX]};
 }
-void s__exit(GuestCtx& c) { throw GuestExit{(int)c.gpr[RCX]}; }
-void s_abort(GuestCtx& c) { throw GuestExit{3}; }
-void s_terminate(GuestCtx& c) { throw GuestExit{3}; }
-void s_cexit(GuestCtx& c) { run_atexit(c); c.gpr[RAX] = 0; }
+void s__exit(GuestCtx& c) { shutdown_trace("_exit","",(int64_t)c.gpr[RCX]); throw GuestExit{(int)c.gpr[RCX]}; }
+void s_abort(GuestCtx& c) { shutdown_trace("abort","",3); throw GuestExit{3}; }
+void s_terminate(GuestCtx& c) { shutdown_trace("terminate","",3); throw GuestExit{3}; }
+void s_cexit(GuestCtx& c) { shutdown_trace("_cexit","",0); run_atexit(c); c.gpr[RAX] = 0; }
 void s_c_exit(GuestCtx& c) { c.gpr[RAX] = 0; }
-void s_invalid_parameter(GuestCtx& c) { throw GuestExit{3}; }
+void s_invalid_parameter(GuestCtx& c) { shutdown_trace("invalid_parameter","",3); throw GuestExit{3}; }
 void s_raise(GuestCtx& c) {  // signal: SIGABRT(22)/SIGTERM(15) terminate
   int sig = (int)c.gpr[RCX];
   if (sig == 22 || sig == 15 || sig == 11) throw GuestExit{3};

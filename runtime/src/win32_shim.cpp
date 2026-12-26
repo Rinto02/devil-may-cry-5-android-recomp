@@ -1541,9 +1541,9 @@ static void launch_thread(uint64_t h) {
     diag_wait_event("ThreadExitSignal", h, "signaled");
     obj->cv.notify_all();
     diag_thread_delta(-1);
-    std::fprintf(stderr,
-                 "checkpoint thread exit handle=0x%llx start=0x%llx code=%u\n",
-                 (unsigned long long)h, (unsigned long long)info.start, code);
+    { char d[64]; std::snprintf(d, sizeof d, "handle=0x%llx start=0x%llx",
+        (unsigned long long)h, (unsigned long long)info.start);
+      shutdown_trace("thread_exit", d, (int32_t)code); }
   }).detach();
 }
 static void s_create_thread(GuestCtx& c) {
@@ -1615,6 +1615,7 @@ static void s_suspend_thread(GuestCtx& c) {
   c.gpr[RAX] = prev;
 }
 static void s_exit_thread(GuestCtx& c) {
+  shutdown_trace("ExitThread", "", (int32_t)c.gpr[RCX]);
   throw GuestExit{(int)(uint32_t)c.gpr[RCX]};
 }
 static void s_exit_code_thread(GuestCtx& c) {
@@ -1863,7 +1864,7 @@ static void s_set_process_affinity(GuestCtx& c) {
     (unsigned long long)m, rc, rc ? errno : 0);
   c.gpr[RAX] = 1;
 }
-static void s_exit_process(GuestCtx& c) { std::fprintf(stderr,"checkpoint shutdown ExitProcess code=%u\n",(uint32_t)c.gpr[RCX]); milestone_note("exit_process"); throw GuestExit{(int)(uint32_t)c.gpr[RCX]}; }
+static void s_exit_process(GuestCtx& c) { shutdown_trace("ExitProcess","",(int32_t)c.gpr[RCX]); milestone_note("exit_process"); throw GuestExit{(int)(uint32_t)c.gpr[RCX]}; }
 
 
 bool signal_event_handle(uint64_t handle) { return signal_event_impl(handle); }

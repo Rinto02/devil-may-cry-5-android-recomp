@@ -184,6 +184,12 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
         void (*dump_ww)(void) =
             (void (*)(void))dlsym(g_lib, "recomp_dump_wwise_dispatch");
         if (dump_ww) dump_ww();
+        void (*dump_main)(void) =
+            (void (*)(void))dlsym(g_lib, "recomp_dump_main_trace");
+        if (dump_main) dump_main();
+        void (*dump_shutdown)(void) =
+            (void (*)(void))dlsym(g_lib, "recomp_dump_shutdown");
+        if (dump_shutdown) dump_shutdown();
         void (*dump_waits)(void) =
             (void (*)(void))dlsym(g_lib, "recomp_dump_waits");
         if (dump_waits) dump_waits();

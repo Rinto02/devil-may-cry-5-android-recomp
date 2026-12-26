@@ -684,6 +684,7 @@ void s_open_process(GuestCtx& c) {
   set_last_error(5); ret(c, 0);
 }
 void s_terminate_process(GuestCtx& c) {
+  shutdown_trace("TerminateProcess", "", (int64_t)c.gpr[RDX]);
   if (drop_handle(c.gpr[RCX])) throw GuestExit{(int)c.gpr[RDX]};
   set_last_error(6); ret(c, 0);
 }
