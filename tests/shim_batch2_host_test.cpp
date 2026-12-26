@@ -393,6 +393,47 @@ int main() {
     call(M,"?put@?$num_put@_WU?$char_traits@_W@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAV?$basic_ios@_WU?$char_traits@_W@std@@@2@_W_J@Z",0,ret,0,0);
     uint64_t cap=0; guest_read(ctx,ret+24,cap); CHECK(cap==15);
   }
+  // Exact dispatch #55 regression sequence: getloc temp locale,
+  // guest dtor call [[_Ptr]+0x10] (_Locimp::_Decref) must return
+  // nullptr (was '.' 0x2e from generic facet fallthrough, guest
+  // dereferenced it at 0x1400357b3 fault_addr=0x2e), facet
+  // _Incref/_Decref slots, then num_put hidden-return iterator and
+  // slot-aware string/char facet returns.
+  {
+    const uint64_t ios_at=0x13000, loc=0x13100, ret=0x13200;
+    std::memset(ctx.mem+ios_at,0,0x300);
+    call(M,"??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",ios_at);
+    CHECK(call(M,"?getloc@ios_base@std@@QEBA?AVlocale@2@XZ",ios_at,loc)==loc);
+    uint64_t locimp=0; guest_read(ctx,loc+8,locimp); CHECK(locimp!=0);
+    uint64_t lvtbl=0; std::memcpy(&lvtbl,(void*)(uintptr_t)locimp,8);
+    uint64_t lslot1=0,lslot2=0,lslot3=0;
+    std::memcpy(&lslot1,(void*)(uintptr_t)(lvtbl+8),8);
+    std::memcpy(&lslot2,(void*)(uintptr_t)(lvtbl+16),8);
+    std::memcpy(&lslot3,(void*)(uintptr_t)(lvtbl+24),8);
+    CHECK(lslot2!=lslot3 || lslot2==0);  // host: synth weak absent (0); device: distinct VAs
+    CHECK(call(M,"?_Decref@facet@locale@std@@UEAAPEAV123@XZ",locimp)==0);
+    CHECK(call(M,"?_Incref@facet@locale@std@@UEAAXXZ",locimp)==locimp);
+    uint64_t vec=0; std::memcpy(&vec,(void*)(uintptr_t)(locimp+0x10),8);
+    uint64_t facet=0; std::memcpy(&facet,(void*)(uintptr_t)(vec+8),8);
+    uint64_t fvtbl=0; std::memcpy(&fvtbl,(void*)(uintptr_t)facet,8);
+    uint64_t fslot1=0,fslot2=0;
+    std::memcpy(&fslot1,(void*)(uintptr_t)(fvtbl+8),8);
+    std::memcpy(&fslot2,(void*)(uintptr_t)(fvtbl+16),8);
+    CHECK(fslot1==lslot1 && fslot2==lslot2);
+    CHECK(call(M,"?_Decref@facet@locale@std@@UEAAPEAV123@XZ",facet)==0);
+    // Slot returns: decimal '.', thousands ',', grouping/truename
+    // empty SSO string with rax=retptr, toupper char.
+    CHECK(call(M,"?facet_slot3@std@@YAXXZ",facet,ret)=='.');
+    CHECK(call(M,"?facet_slot4@std@@YAXXZ",facet,ret)==',');
+    std::memset(ctx.mem+ret,0xAB,32);
+    CHECK(call(M,"?facet_slot5@std@@YAXXZ",facet,ret)==ret);
+    uint64_t cap=0; guest_read(ctx,ret+24,cap); CHECK(cap==15);
+    std::memset(ctx.mem+ret,0xAB,32);
+    CHECK(call(M,"?facet_slot6@std@@YAXXZ",facet,ret)==ret);
+    guest_read(ctx,ret+24,cap); CHECK(cap==15);
+    CHECK(call(M,"?facet_slot6@std@@YAXXZ",facet,'a')=='A');
+    CHECK(call(M,"?facet_slot7@std@@YAXXZ",facet,'A')=='a');
+  }
   std::printf("[shim-batch2] %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }

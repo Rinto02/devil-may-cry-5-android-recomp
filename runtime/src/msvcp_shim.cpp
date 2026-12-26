@@ -86,7 +86,11 @@ uint64_t g_facetvec[128] = {};
 uint64_t g_facet_obj[64] = {};
 uint64_t g_facet_objs[128][64] = {};
 uint64_t g_facet_vtbl[128] = {};
+uint64_t g_locimp_vtbl[128] = {};
 void s_facet_generic(GuestCtx& c);
+void s_facet_incref(GuestCtx& c);
+void s_facet_decref(GuestCtx& c);
+template <int Slot> void s_facet_slot(GuestCtx& c);
 int32_t g_vb_pool[8192][16] = {};  // never wrap-reuse a live vbtable
 int g_vb_pool_next = 0;
 uint64_t g_last_ios_ctor = 0;  // virtual-base basic_ios constructed first
@@ -123,7 +127,37 @@ void init_tables() {
   // dispatches to s_facet_generic, which identifies the call by args.
   uint64_t fg = synth("?put@?$num_put@_WU?$char_traits@_W@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAV?$basic_ios@_WU?$char_traits@_W@std@@@2@_W_J@Z");
   for (auto& v : g_facet_vtbl) v = fg;
+  // Facet/_Locimp base vtable (MSVC): [0] dtor, [1] _Incref,
+  // [2] _Decref. Device regression dispatch #55 (guest 0x1400357b0
+  // call [[_Ptr]+0x10], test rax, then call [[rax]]): that is the
+  // locale temp dtor calling _Locimp::_Decref; our generic facet
+  // handler fell through to '.' (0x2e), guest dereferenced 0x2e as
+  // an object -> fault_addr=0x2e. _Refs is pinned huge, so _Decref
+  // must return nullptr (nothing to delete), _Incref returns this.
+  // Slots 3..15 get slot-aware entries: same slot means different
+  // do_* per facet type (decimal_point vs do_is vs do_put), and the
+  // return differs (char vs string-by-value vs iterator), so the
+  // handler needs the slot, not just arg shape.
   g_facet_vtbl[0] = d;
+  g_facet_vtbl[1] = synth("?_Incref@facet@locale@std@@UEAAXXZ");
+  g_facet_vtbl[2] = synth("?_Decref@facet@locale@std@@UEAAPEAV123@XZ");
+  g_facet_vtbl[3] = synth("?facet_slot3@std@@YAXXZ");
+  g_facet_vtbl[4] = synth("?facet_slot4@std@@YAXXZ");
+  g_facet_vtbl[5] = synth("?facet_slot5@std@@YAXXZ");
+  g_facet_vtbl[6] = synth("?facet_slot6@std@@YAXXZ");
+  g_facet_vtbl[7] = synth("?facet_slot7@std@@YAXXZ");
+  g_facet_vtbl[8] = synth("?facet_slot8@std@@YAXXZ");
+  g_facet_vtbl[9] = synth("?facet_slot9@std@@YAXXZ");
+  g_facet_vtbl[10] = synth("?facet_slot10@std@@YAXXZ");
+  g_facet_vtbl[11] = synth("?facet_slot11@std@@YAXXZ");
+  g_facet_vtbl[12] = synth("?facet_slot12@std@@YAXXZ");
+  g_facet_vtbl[13] = synth("?facet_slot13@std@@YAXXZ");
+  g_facet_vtbl[14] = synth("?facet_slot14@std@@YAXXZ");
+  g_facet_vtbl[15] = synth("?facet_slot15@std@@YAXXZ");
+  for (auto& v : g_locimp_vtbl) v = fg;
+  g_locimp_vtbl[0] = d;
+  g_locimp_vtbl[1] = g_facet_vtbl[1];
+  g_locimp_vtbl[2] = g_facet_vtbl[2];
   // Device dispatch #268: garbage target (x86 code bytes as a qword)
   // after _Lockit dtor in use_facet, rcx=guest wostringstream vtable
   // 0x14451faf8, rdx=adjustor thunk 0x1424a5d34. A facet virtual slot
@@ -147,7 +181,7 @@ void init_tables() {
   // +0x10) left [locale+8]=0 -> fault_addr=0x18. Fill every offset a
   // guest reader may use so locale/Locimp are interchangeable:
   // locale+0/+8 = Locimp; Locimp+8/+0x10 = facetvec, +0x18 = count.
-  g_locimp[0] = (uint64_t)(uintptr_t)g_facet_vtbl;  // _Locimp is polymorphic: guest calls [[_Ptr]+0x10]
+  g_locimp[0] = (uint64_t)(uintptr_t)g_locimp_vtbl;  // _Locimp polymorphic: guest calls [[_Ptr]+0x10] (_Decref)
   g_locimp[4] = 0x7fffffff;  // _Refs slack
   g_locimp[5] = 0x7fffffff;  // _Catmask slack
   g_locimp[1] = (uint64_t)(uintptr_t)g_facetvec;
@@ -805,7 +839,9 @@ void facet_write_text(GuestCtx& c, uint64_t sb, const std::string& text,
   }
   buf_sync_to_guest(c, sb);
 }
-void s_facet_generic(GuestCtx& c) {
+void s_facet_incref(GuestCtx& c) { c.gpr[RAX] = c.gpr[RCX]; }
+void s_facet_decref(GuestCtx& c) { c.gpr[RAX] = 0; }  // _Refs pinned: never delete
+void s_facet_generic_slot(GuestCtx& c, int slot) {
   uint64_t rdx = c.gpr[RDX], r8 = c.gpr[8], r9 = c.gpr[9];
   uint64_t stack1 = rd64g(c, c.gpr[RSP] + 0x28);
   uint64_t stack2 = rd64g(c, c.gpr[RSP] + 0x30);
@@ -880,7 +916,38 @@ void s_facet_generic(GuestCtx& c) {
     c.gpr[RAX] = rdx;
     return;
   }
-  if (rdx <= 0x1ff && r8 < 0x10000) {  // ctype::do_is(mask, ch)
+  // ctype range forms sharing slots with numpunct string returns:
+  // slot4 do_is(first,last,vec), slot5/6 do_scan_is/not(first,last).
+  // Pointer-pair shape (r8>rdx, bounded) wins over grouping/truename.
+  auto ptr_pair = [&] {
+    return rdx > 0x10000 && r8 > rdx && r8 - rdx <= 0x100000 &&
+           !(rdx >= 0x140000000ULL && rdx < 0x150000000ULL);
+  };
+  if (slot == 4 && ptr_pair() && r9 > 0x10000) {
+    for (uint64_t at = rdx, i = 0; at < r8; at += 2, i++) {
+      uint16_t ch = 0; guest_read(c, at, ch);
+      uint32_t got = 0;
+      if (ch < 128) {
+        if (std::isspace(ch)) got |= 0x01;
+        if (std::isprint(ch)) got |= 0x02;
+        if (std::iscntrl(ch)) got |= 0x04;
+        if (std::isupper(ch)) got |= 0x08;
+        if (std::islower(ch)) got |= 0x10;
+        if (std::isalpha(ch)) got |= 0x18;
+        if (std::isdigit(ch)) got |= 0x20;
+        if (std::ispunct(ch)) got |= 0x40;
+        if (std::isxdigit(ch)) got |= 0x80;
+      }
+      guest_write(c, r9 + i, (uint8_t)got);
+    }
+    c.gpr[RAX] = r9 + (r8 - rdx) / 2;
+    return;
+  }
+  if ((slot == 5 || slot == 6) && ptr_pair()) {
+    c.gpr[RAX] = r8;  // scan found nothing before last (safe end)
+    return;
+  }
+  if ((slot == 0 || slot == 3) && rdx <= 0x1ff && r8 < 0x10000) {  // ctype::do_is(mask, ch)
     uint32_t mask = (uint32_t)rdx; int ch = (int)r8; uint32_t got = 0;
     if (ch < 128) {
       if (std::isspace(ch)) got |= 0x01;
@@ -896,18 +963,50 @@ void s_facet_generic(GuestCtx& c) {
     c.gpr[RAX] = (got & mask) ? 1 : 0;
     return;
   }
-  // numpunct::grouping/do_grouping returns std::string by value:
-  // rcx=facet this, rdx=hidden retptr (MSVC member ABI). Leaving it untouched hands guest a stale
-  // reused-stack string object (garbage ptr/size -> crash). Write a
-  // valid empty SSO string (ptr=0,size=0,cap=15) when rcx is a
-  // plausible writable object address; decimal_point callers read
-  // only rax, which stays '.'.
-  if (rdx && !(rdx & 7) &&
-      !(rdx >= 0x140000000ULL && rdx < 0x150000000ULL)) {
-    for (int i = 0; i < 4; i++) wr64g(c, rdx + i * 8, 0);
-    wr64g(c, rdx + 24, 15);
+  // Return audit by slot (same slot, different facet types):
+  //  3: numpunct do_decimal_point -> char '.' (rdx is stale, ignore)
+  //  4: numpunct do_thousands_sep -> char ','
+  //  5: numpunct do_grouping -> std::string by value (rdx=retptr)
+  //  6/7: do_truename/do_falsename -> wstring by value (rdx=retptr),
+  //       or ctype do_toupper/do_tolower(ch) when rdx is a small char
+  //  8..15: ctype do_to* range / do_widen / do_narrow, money/time
+  //       do_* -- char/ptr returns; never a small-int object pointer.
+  // String-by-value: write valid empty SSO (ptr=0,size=0,cap=15)
+  // and return the retptr in rax (guest dereferences rax as the
+  // string object; returning '.' here is the dispatch #55 fault).
+  auto write_empty_string = [&]() {
+    if (rdx && !(rdx & 7) &&
+        !(rdx >= 0x140000000ULL && rdx < 0x150000000ULL)) {
+      for (int i = 0; i < 4; i++) wr64g(c, rdx + i * 8, 0);
+      wr64g(c, rdx + 24, 15);
+      c.gpr[RAX] = rdx;
+      return true;
+    }
+    return false;
+  };
+  if (slot == 3) { c.gpr[RAX] = '.'; return; }
+  if (slot == 4) { c.gpr[RAX] = ','; return; }
+  if (slot == 5) { if (!write_empty_string()) c.gpr[RAX] = rdx; return; }
+  if (slot == 6 || slot == 7) {
+    if (rdx < 0x10000) {  // ctype do_toupper/do_tolower(ch)
+      int ch = (int)rdx;
+      c.gpr[RAX] = (uint64_t)(slot == 6 ? std::toupper(ch) : std::tolower(ch));
+    } else if (!write_empty_string()) c.gpr[RAX] = rdx;
+    return;
   }
-  c.gpr[RAX] = '.';  // numpunct decimal_point / harmless default
+  if (slot >= 8) {
+    // do_widen/do_narrow(ch) small rdx; range forms return last ptr.
+    c.gpr[RAX] = rdx < 0x10000 ? rdx : (r8 ? r8 : rdx);
+    return;
+  }
+  // Slot unknown (direct num_put import / legacy): grouping shape
+  // only when rdx looks like a retptr and no sb/ios args present.
+  if (write_empty_string()) return;
+  c.gpr[RAX] = '.';
+}
+void s_facet_generic(GuestCtx& c) { s_facet_generic_slot(c, 0); }
+template <int Slot> void s_facet_slot(GuestCtx& c) {
+  s_facet_generic_slot(c, Slot);
 }
 template <int E> void s_ctype_is(GuestCtx& c) {  // is(mask, ch)
   uint32_t mask = (uint32_t)c.gpr[RDX];
@@ -1025,6 +1124,21 @@ void register_msvcp_shims() {
   register_shim("msvcp140.dll", "?is@?$ctype@_W@std@@QEBA_NF_W@Z", s_ctype_is<2>);
   register_shim("msvcp140.dll", "?is@?$ctype@D@std@@QEBA_NFD@Z", s_ctype_is<1>);
   register_shim("msvcp140.dll", "?put@?$num_put@_WU?$char_traits@_W@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAV?$basic_ios@_WU?$char_traits@_W@std@@@2@_W_J@Z", s_facet_generic);
+  register_shim("msvcp140.dll", "?_Incref@facet@locale@std@@UEAAXXZ", s_facet_incref);
+  register_shim("msvcp140.dll", "?_Decref@facet@locale@std@@UEAAPEAV123@XZ", s_facet_decref);
+  register_shim("msvcp140.dll", "?facet_slot3@std@@YAXXZ", s_facet_slot<3>);
+  register_shim("msvcp140.dll", "?facet_slot4@std@@YAXXZ", s_facet_slot<4>);
+  register_shim("msvcp140.dll", "?facet_slot5@std@@YAXXZ", s_facet_slot<5>);
+  register_shim("msvcp140.dll", "?facet_slot6@std@@YAXXZ", s_facet_slot<6>);
+  register_shim("msvcp140.dll", "?facet_slot7@std@@YAXXZ", s_facet_slot<7>);
+  register_shim("msvcp140.dll", "?facet_slot8@std@@YAXXZ", s_facet_slot<8>);
+  register_shim("msvcp140.dll", "?facet_slot9@std@@YAXXZ", s_facet_slot<9>);
+  register_shim("msvcp140.dll", "?facet_slot10@std@@YAXXZ", s_facet_slot<10>);
+  register_shim("msvcp140.dll", "?facet_slot11@std@@YAXXZ", s_facet_slot<11>);
+  register_shim("msvcp140.dll", "?facet_slot12@std@@YAXXZ", s_facet_slot<12>);
+  register_shim("msvcp140.dll", "?facet_slot13@std@@YAXXZ", s_facet_slot<13>);
+  register_shim("msvcp140.dll", "?facet_slot14@std@@YAXXZ", s_facet_slot<14>);
+  register_shim("msvcp140.dll", "?facet_slot15@std@@YAXXZ", s_facet_slot<15>);
   register_shim("msvcp140.dll", "?_Xbad_function_call@std@@YAXXZ", s_xthrow);
   register_shim("msvcp140.dll", "?_Xlength_error@std@@YAXPEBD@Z", s_xthrow);
   register_shim("msvcp140.dll", "?_Xout_of_range@std@@YAXPEBD@Z", s_xthrow);
