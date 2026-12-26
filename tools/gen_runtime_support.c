@@ -257,9 +257,30 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * Stamp the dispatch target; the import adapter overwrites it
      * with the return address on normal shim return. */
     g[16] = target;
+    if (dispatch_no < 256)
+        fprintf(stderr,
+                "checkpoint dispatch_regs %s #%lu target=0x%llx "
+                "rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx "
+                "rbx=0x%llx rbp=0x%llx rsi=0x%llx rdi=0x%llx "
+                "rsp=0x%llx ret=0x%llx\n",
+                kind, dispatch_no, (unsigned long long)target,
+                (unsigned long long)g[1], (unsigned long long)g[2],
+                (unsigned long long)g[8], (unsigned long long)g[9],
+                (unsigned long long)g[3], (unsigned long long)g[5],
+                (unsigned long long)g[6], (unsigned long long)g[7],
+                (unsigned long long)entry_rsp,
+                (unsigned long long)ret_addr);
     if (!route_special(cpu, target))
         resolve(target, kind)(cpu);
-    int normal = ret_addr && g[16] == ret_addr &&
+    /* Lifted ret is `rsp += 8; return;` -- it does NOT set rip to
+     * the popped return address (the caller sets rip=next after
+     * dispatch). Requiring rip==ret_addr made this restore dead
+     * code for every guest-to-guest call: device rerun dispatch
+     * #68 rcx=0x40 again with no callee_saved_restore log. A
+     * normal return is rsp popped by 8..0x88 (ret/ret-imm) and
+     * rip not the exit sentinel; longjmp/SEH move rsp to another
+     * frame, outside that window. */
+    int normal = ret_addr && g[16] != EXIT_SENTINEL &&
                  g[4] >= entry_rsp + 8 && g[4] <= entry_rsp + 8 + 0x80;
     int fallthrough = ret_addr && g[4] == entry_rsp && g[16] == target;
     if (!normal && !fallthrough) return; /* longjmp/SEH: regs are theirs */

@@ -14,7 +14,7 @@ void L_000144494c50(void *cpu) {
   unsigned long long *g = (unsigned long long *)cpu;
   g[3] = 0x40; g[6] = 0x40; g[7] = 0x40; g[12] = 0x40;
   *(unsigned long long *)((char *)cpu + 184 + 6 * 16) = 0x40;
-  g[16] = *(unsigned long long *)g[4]; g[4] += 8; /* ret */
+  g[4] += 8; /* lifted ret: rsp pop only, rip untouched */
 }
 /* Guest callee that falls through without ret: dispatch must pop
  * the return address instead of leaking rsp into caller frame. */
@@ -130,5 +130,6 @@ PY
 
 grep -q 'callee_saved_restore dispatch #0 target=0x144494c50 rbx 0x40->0x1111' "$TMP/out.txt"
 grep -q 'fallthrough_return dispatch #1 target=0x144494c60' "$TMP/out.txt"
+grep -q 'dispatch_regs dispatch #0 target=0x144494c50 rcx=' "$TMP/out.txt"
 grep -q 'VERDICT link_rc=0' "$TMP/out.txt"
 grep -q 'entry trace tail' "$TMP/out.txt"
