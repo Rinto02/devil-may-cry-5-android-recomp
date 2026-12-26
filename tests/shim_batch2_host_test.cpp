@@ -281,6 +281,25 @@ int main() {
     guest_read(ctx,io2+8,v); CHECK(v==0);
     guest_read(ctx,io2+0x40,v); CHECK(v!=0);        // _Ploc
   }
+  // Device dispatch #760 shape: narrow istream [this] holds a guest
+  // vtable whose [vtbl+4]=1; old range check accepted offset 1 and
+  // ios landed at this+1. Must stale-clear + install off=16, then
+  // narrow streambuf get works with elem=1.
+  {
+    const uint64_t sb=0x13000, is=sb+0x70, ios_at=is+16, vtbl=0x13800;
+    std::memset(ctx.mem+sb,0,0x200);
+    guest_write(ctx,vtbl,(1ULL<<32)|0x1234ULL);  // fn ptr + [vtbl+4]=1
+    guest_write(ctx,is,vtbl);
+    call(M,"??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ",sb);
+    call(M,"??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",is,sb,0);
+    uint64_t v=0; guest_read(ctx,is,v); CHECK(v!=0 && v!=vtbl);
+    int32_t off=0; std::memcpy(&off,(void*)(uintptr_t)(v+4),4); CHECK(off==16);
+    guest_read(ctx,ios_at+0x48,v); CHECK(v==sb);
+    const uint64_t txt=0x13900; std::memcpy(ctx.mem+txt,"Hi",3);
+    call(M,"?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z",sb,txt,txt,txt+2);
+    CHECK(call(M,"?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ",is)=='H');
+    CHECK(call(M,"?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",sb)=='i');
+  }
   // num_put facet virtual: wostringstream << -123 with no setp yet.
   {
     const uint64_t os=0xe000, sb=os+8, ios_at=os+0x88;

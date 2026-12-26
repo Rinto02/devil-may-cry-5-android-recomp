@@ -235,7 +235,11 @@ int32_t valid_vbptr_off(GuestCtx& c, uint64_t vbptr) {
   if (c.identity_mem || vbptr >= c.mem_size)
     std::memcpy(&off, (void*)(uintptr_t)(vbptr + 4), 4);
   else if (!guest_read(c, vbptr + 4, off)) return -1;
-  if (off <= 0 || off > 0x200) return -1;
+  // Device dispatch #760: narrow istream [this] held a guest VTABLE
+  // (0x14451fbd0), not a vbtable; [vtbl+4]=1 passed the old range
+  // check, ios resolved to this+1, fault. A real vbtable ios offset
+  // is a whole subobject displacement: >=8 and 8-aligned.
+  if (off < 8 || off > 0x200 || (off & 7)) return -1;
   return off;
 }
 void zero_guest(GuestCtx& c, uint64_t self, uint64_t bytes) {
@@ -1037,8 +1041,11 @@ void register_msvcp_shims() {
   register_shim("msvcp140.dll", "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", s_buf_dtor);
   register_shim("msvcp140.dll", "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ", s_buf_dtor);
   register_shim("msvcp140.dll", "?setg@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", s_setg<2>);
+  register_shim("msvcp140.dll", "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", s_setg<1>);
   register_shim("msvcp140.dll", "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", s_setp3<2>);
   register_shim("msvcp140.dll", "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W0@Z", s_setp<2>);
+  register_shim("msvcp140.dll", "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", s_setp3<1>);
+  register_shim("msvcp140.dll", "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z", s_setp<1>);
   register_shim("msvcp140.dll", "?eback@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", s_eback);
   register_shim("msvcp140.dll", "?gptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", s_gptr);
   register_shim("msvcp140.dll", "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", s_gptr);
@@ -1055,7 +1062,9 @@ void register_msvcp_shims() {
   register_shim("msvcp140.dll", "?snextc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAGXZ", s_snextc<2>);
   register_shim("msvcp140.dll", "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", s_snextc<1>);
   register_shim("msvcp140.dll", "?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z", s_sputc<2>);
+  register_shim("msvcp140.dll", "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z", s_sputc<1>);
   register_shim("msvcp140.dll", "?sputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA_JPEB_W_J@Z", s_xsputn<2>);
+  register_shim("msvcp140.dll", "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z", s_xsputn<1>);
   register_shim("msvcp140.dll", "?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z", s_xsgetn<2>);
   register_shim("msvcp140.dll", "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z", s_xsgetn<1>);
   register_shim("msvcp140.dll", "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z", s_xsputn<2>);
@@ -1109,7 +1118,9 @@ void register_msvcp_shims() {
   register_shim("msvcp140.dll", "?_Ipfx@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA_N_N@Z", s_ipfx);
   register_shim("msvcp140.dll", "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z", s_ipfx);
   register_shim("msvcp140.dll", "?_Osfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", s_osfx);
+  register_shim("msvcp140.dll", "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ", s_osfx);
   register_shim("msvcp140.dll", "?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ", s_flush);
+  register_shim("msvcp140.dll", "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ", s_flush);
   register_shim("msvcp140.dll", "?get@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAGXZ", s_istream_get<2>);
   register_shim("msvcp140.dll", "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ", s_istream_get<1>);
   register_shim("msvcp140.dll", "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAN@Z", s_extract_real<2>);
