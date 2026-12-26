@@ -1,6 +1,7 @@
 #include "dmc5rt/guest.h"
 #include "dmc5rt/log.h"
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
 #include <unordered_map>
 #include <string>
@@ -18,11 +19,23 @@ void guest_shutdown(GuestCtx& ctx) {
 static std::unordered_map<std::string, ShimFn>& shims() {
   static std::unordered_map<std::string, ShimFn> m; return m;
 }
+static std::string lower(std::string s) {
+  for (char& ch : s) ch = (char)std::tolower((unsigned char)ch);
+  return s;
+}
+// Ordinal imports arrive as "ordinal:N" (census/image-map) or "#N"
+// (older image-map builds); DLL names arrive in PE case (WS2_32.dll)
+// while registrations are lowercase. Normalize both sides or every
+// ordinal import is unbound (device dispatch 5481: WS2_32.dll!#115).
+static std::string norm_name(const std::string& n) {
+  if (!n.empty() && n[0] == '#') return "ordinal:" + n.substr(1);
+  return n;
+}
 void register_shim(const char* dll, const char* name, ShimFn fn) {
-  shims()[std::string(dll) + "!" + name] = fn;
+  shims()[lower(dll) + "!" + norm_name(name)] = fn;
 }
 ShimFn find_shim_by_name(const char* name) {
-  std::string suffix = std::string("!") + name;
+  std::string suffix = std::string("!") + norm_name(name);
   for (auto& kv : shims())
     if (kv.first.size() > suffix.size() &&
         kv.first.compare(kv.first.size() - suffix.size(), suffix.size(), suffix) == 0)
@@ -31,7 +44,7 @@ ShimFn find_shim_by_name(const char* name) {
 }
 size_t shim_count() { return shims().size(); }
 ShimFn find_shim(const char* dll, const char* name) {
-  auto it = shims().find(std::string(dll) + "!" + name);
+  auto it = shims().find(lower(dll) + "!" + norm_name(name));
   return it == shims().end() ? nullptr : it->second;
 }
 static std::unordered_map<uint64_t, GuestFn>& guest_fns() {

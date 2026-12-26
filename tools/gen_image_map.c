@@ -52,7 +52,7 @@ static int bind_thunks(uint32_t int_rva, uint32_t iat_rva, const char *dll,
         char namebuf[256];
         const char *name;
         if (thunk & (1ULL << 63)) {
-            snprintf(namebuf, sizeof namebuf, "#%llu",
+            snprintf(namebuf, sizeof namebuf, "ordinal:%llu",
                      (unsigned long long)(thunk & 0xffff));
             name = namebuf;
         } else {

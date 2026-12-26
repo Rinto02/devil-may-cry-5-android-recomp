@@ -13,6 +13,8 @@
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 // Phase F batch 4: remaining imports. Sockets are real POSIX; network
@@ -34,7 +36,7 @@ uint64_t alloc_g(GuestCtx& c, uint64_t n) {
   if (!c.bump) c.bump = 0x100000;
   uint64_t at = (c.bump + 15) & ~15ull;
   if (n > c.mem_size || at > c.mem_size - n) return 0;
-  std::memset(c.mem + at, 0, (size_t)n); c.bump = at + n; return at;
+  std::memset(guest_ptr(c, at), 0, (size_t)n); c.bump = at + n; return at;
 }
 std::string rn(GuestCtx& c, uint64_t at, size_t mx = 4096) {
   std::string s;
@@ -72,12 +74,12 @@ bool read_sockaddr(GuestCtx& c, uint64_t at, sockaddr_storage& ss, socklen_t& le
   if (fam == AF_INET) {
     len = sizeof(sockaddr_in);
     return guest_range(c, at, len) &&
-           (std::memcpy(&ss, c.mem + at, len), true);
+           (std::memcpy(&ss, guest_ptr(c, at), len), true);
   }
   if (fam == AF_INET6) {
     len = sizeof(sockaddr_in6);
     return guest_range(c, at, len) &&
-           (std::memcpy(&ss, c.mem + at, len), true);
+           (std::memcpy(&ss, guest_ptr(c, at), len), true);
   }
   len = sizeof(sa_family_t); ss.ss_family = fam; return true;
 }
@@ -87,7 +89,7 @@ bool write_sockaddr(GuestCtx& c, uint64_t at, uint64_t len_at,
   if (cap < (int32_t)len) { guest_write(c, len_at, (int32_t)len);
     g_wsa_err = 10014; return false; }
   if (!guest_range(c, at, len)) return false;
-  std::memcpy(c.mem + at, &ss, len);
+  std::memcpy(guest_ptr(c, at), &ss, len);
   guest_write(c, len_at, (int32_t)len); return true;
 }
 void s_socket(GuestCtx& c) {  // ordinal:23
@@ -138,7 +140,7 @@ void s_getsockopt(GuestCtx& c) {  // ordinal:7
     g_wsa_err = 10014; return ret(c, ~0ull);
   }
   socklen_t len = (socklen_t)cap;
-  if (::getsockopt(to_fd(c.gpr[RCX]), level, opt, c.mem + c.gpr[9], &len) < 0)
+  if (::getsockopt(to_fd(c.gpr[RCX]), level, opt, guest_ptr(c, c.gpr[9]), &len) < 0)
     return wsa_fail(c);
   guest_write(c, sarg(c, 1), (int32_t)len); ret(c, 0);
 }
@@ -159,19 +161,19 @@ void s_recv_send(GuestCtx& c, bool send_, bool addr) {
   ssize_t r;
   if (send_ && addr) {
     if (!read_sockaddr(c, sarg(c, 0), ss, len)) { g_wsa_err = 10014; return ret(c, ~0ull); }
-    r = ::sendto(to_fd(c.gpr[RCX]), c.mem + c.gpr[RDX], (size_t)c.gpr[8],
+    r = ::sendto(to_fd(c.gpr[RCX]), guest_ptr(c, c.gpr[RDX]), (size_t)c.gpr[8],
                  (int)c.gpr[9], (sockaddr*)&ss, len);
   } else if (send_) {
-    r = ::send(to_fd(c.gpr[RCX]), c.mem + c.gpr[RDX], (size_t)c.gpr[8],
+    r = ::send(to_fd(c.gpr[RCX]), guest_ptr(c, c.gpr[RDX]), (size_t)c.gpr[8],
                (int)c.gpr[9]);
   } else if (addr) {
-    r = ::recvfrom(to_fd(c.gpr[RCX]), c.mem + c.gpr[RDX], (size_t)c.gpr[8],
+    r = ::recvfrom(to_fd(c.gpr[RCX]), guest_ptr(c, c.gpr[RDX]), (size_t)c.gpr[8],
                    (int)c.gpr[9], sarg(c, 0) ? (sockaddr*)&ss : nullptr,
                    sarg(c, 0) ? &len : nullptr);
     if (r >= 0 && sarg(c, 0))
       write_sockaddr(c, sarg(c, 0), sarg(c, 1), ss, len);
   } else {
-    r = ::recv(to_fd(c.gpr[RCX]), c.mem + c.gpr[RDX], (size_t)c.gpr[8],
+    r = ::recv(to_fd(c.gpr[RCX]), guest_ptr(c, c.gpr[RDX]), (size_t)c.gpr[8],
                (int)c.gpr[9]);
   }
   if (r < 0) return wsa_fail(c);
@@ -234,18 +236,79 @@ void s_setsockopt(GuestCtx& c) {
   if (!guest_range(c, c.gpr[9], (size_t)sarg(c, 0))) {
     g_wsa_err = 10014; return ret(c, ~0ull);
   }
-  if (::setsockopt(to_fd(c.gpr[RCX]), level, opt, c.mem + c.gpr[9],
+  if (::setsockopt(to_fd(c.gpr[RCX]), level, opt, guest_ptr(c, c.gpr[9]),
                    (socklen_t)sarg(c, 0)) < 0) return wsa_fail(c);
   ret(c, 0);
 }
+void write_wide_fwd(GuestCtx& c, uint64_t at, const char* t) {
+  for (size_t i = 0;; i++) { guest_write(c, at + i * 2, (uint16_t)(uint8_t)t[i]); if (!t[i]) break; }
+}
+
+void s_getpeername_(GuestCtx& c) { s_getsockname(c, true); }
+void s_htonl(GuestCtx& c) { ret(c, htonl((uint32_t)c.gpr[RCX])); }
+void s_ntohl(GuestCtx& c) { ret(c, ntohl((uint32_t)c.gpr[RCX])); }
+void s_ioctlsocket(GuestCtx& c) {  // ordinal:10 (was misbound inet_addr)
+  uint32_t cmd = (uint32_t)c.gpr[RDX];
+  if (cmd == 0x8004667eu) {  // FIONBIO
+    uint32_t on = 0; guest_read(c, c.gpr[8], on);
+    int fl = ::fcntl(to_fd(c.gpr[RCX]), F_GETFL, 0);
+    if (fl < 0 || ::fcntl(to_fd(c.gpr[RCX]), F_SETFL,
+                          on ? fl | O_NONBLOCK : fl & ~O_NONBLOCK) < 0)
+      return wsa_fail(c);
+    return ret(c, 0);
+  }
+  if (cmd == 0x4004667fu) {  // FIONREAD
+    int avail = 0;
+    if (::ioctl(to_fd(c.gpr[RCX]), FIONREAD, &avail) < 0) return wsa_fail(c);
+    guest_write(c, c.gpr[8], (uint32_t)avail); return ret(c, 0);
+  }
+  g_wsa_err = 10022; ret(c, ~0ull);
+}
+void s_inet_ntoa(GuestCtx& c) {
+  in_addr a; a.s_addr = (uint32_t)c.gpr[RCX];
+  const char* t = ::inet_ntoa(a);
+  static thread_local uint64_t buf = 0;
+  if (!buf) buf = alloc_g(c, 64);
+  if (!buf || !t) { g_wsa_err = 10014; return ret(c, 0); }
+  for (size_t i = 0;; i++) { guest_write(c, buf + i, (uint8_t)t[i]); if (!t[i]) break; }
+  ret(c, buf);
+}
+void s_shutdown(GuestCtx& c) {
+  int how = (int)c.gpr[RDX];
+  if (::shutdown(to_fd(c.gpr[RCX]), how == 0 ? SHUT_RD : how == 1 ? SHUT_WR : SHUT_RDWR) < 0)
+    return wsa_fail(c);
+  ret(c, 0);
+}
+void s_gethostname(GuestCtx& c) {
+  char host[256] = "dmc5-android";
+  ::gethostname(host, sizeof host - 1);
+  size_t n = std::strlen(host) + 1;
+  if (!c.gpr[RCX] || (uint64_t)c.gpr[RDX] < n) { g_wsa_err = 10014; return ret(c, ~0ull); }
+  for (size_t i = 0; i < n; i++) guest_write(c, c.gpr[RCX] + i, (uint8_t)host[i]);
+  ret(c, 0);
+}
+void s_wsa_set_last_error(GuestCtx& c) { g_wsa_err = (int)c.gpr[RCX]; }
+void s_inet_ntop(GuestCtx& c, bool wide) {
+  char buf[64] = {};
+  if (!::inet_ntop((int)c.gpr[RCX], guest_ptr(c, c.gpr[RDX]), buf, sizeof buf)) {
+    g_wsa_err = 10047; return ret(c, 0);
+  }
+  size_t n = std::strlen(buf) + 1;
+  if (!c.gpr[8] || (uint64_t)c.gpr[9] < n) { g_wsa_err = 10014; return ret(c, 0); }
+  if (wide) write_wide_fwd(c, c.gpr[8], buf);
+  else for (size_t i = 0; i < n; i++) guest_write(c, c.gpr[8] + i, (uint8_t)buf[i]);
+  ret(c, c.gpr[8]);
+}
+void s_inet_ntop_a(GuestCtx& c) { s_inet_ntop(c, false); }
+void s_inet_ntop_w(GuestCtx& c) { s_inet_ntop(c, true); }
 void s_wsa_get_last_error(GuestCtx& c) { ret(c, (uint64_t)g_wsa_err); }
 void s_wsa_startup(GuestCtx& c) {
   // WSADATA: wVersion, wHighVersion, then strings/counts. Fill honestly.
   if (c.gpr[RDX] && guest_range(c, c.gpr[RDX], 408)) {
-    std::memset(c.mem + c.gpr[RDX], 0, 408);
+    std::memset(guest_ptr(c, c.gpr[RDX]), 0, 408);
     guest_write(c, c.gpr[RDX], (uint16_t)c.gpr[RCX]);
     guest_write(c, c.gpr[RDX] + 2, (uint16_t)0x0202);
-    std::memcpy(c.mem + c.gpr[RDX] + 4, "dmc5rt sockets", 15);
+    std::memcpy(guest_ptr(c, c.gpr[RDX] + 4), "dmc5rt sockets", 15);
     guest_write(c, c.gpr[RDX] + 260 + 128, (uint16_t)0x400);
   }
   g_wsa_err = 0; ret(c, 0);
@@ -264,7 +327,7 @@ void s_inet_pton(GuestCtx& c, bool wide) {
   uint8_t buf[16]{};
   int r = ::inet_pton((int)c.gpr[RCX], s.c_str(), buf);
   if (r == 1 && guest_range(c, c.gpr[8], (int)c.gpr[RCX] == AF_INET6 ? 16 : 4))
-    std::memcpy(c.mem + c.gpr[8], buf, (int)c.gpr[RCX] == AF_INET6 ? 16 : 4);
+    std::memcpy(guest_ptr(c, c.gpr[8]), buf, (int)c.gpr[RCX] == AF_INET6 ? 16 : 4);
   if (r < 0) g_wsa_err = 10047;
   ret(c, (uint64_t)(int64_t)r);
 }
@@ -291,7 +354,7 @@ void s_getaddrinfo(GuestCtx& c) {
     uint64_t node_at = alloc_g(c, 48);
     uint64_t addr_at = alloc_g(c, a->ai_addrlen);
     if (!node_at || !addr_at) break;
-    std::memcpy(c.mem + addr_at, a->ai_addr, a->ai_addrlen);
+    std::memcpy(guest_ptr(c, addr_at), a->ai_addr, a->ai_addrlen);
     int32_t f[4] = {a->ai_flags, a->ai_family, a->ai_socktype, a->ai_protocol};
     for (int i = 0; i < 4; i++) guest_write(c, node_at + i * 4, f[i]);
     guest_write(c, node_at + 16, (uint64_t)a->ai_addrlen);
@@ -370,7 +433,7 @@ void s_write_process_memory(GuestCtx& c) {
   if (n && (!guest_range(c, dst, (size_t)n) || !guest_range(c, src, (size_t)n))) {
     set_last_error(299); return ret(c, 0);
   }
-  if (n) std::memmove(c.mem + dst, c.mem + src, (size_t)n);
+  if (n) std::memmove(guest_ptr(c, dst), guest_ptr(c, src), (size_t)n);
   if (sarg(c, 1)) guest_write(c, sarg(c, 1), n);
   ret(c, 1);
 }
@@ -382,7 +445,7 @@ void s_module_first_w(GuestCtx& c) {
   if (!at || size < 1080 || !guest_range(c, at, 1080)) {
     set_last_error(24); return ret(c, 0);
   }
-  std::memset(c.mem + at, 0, 1080);
+  std::memset(guest_ptr(c, at), 0, 1080);
   guest_write(c, at, (uint32_t)1080);
 #if defined(__unix__) || defined(__ANDROID__)
   guest_write(c, at + 8, (uint32_t)::getpid());
@@ -587,7 +650,7 @@ void s_co_create_instance(GuestCtx& c) {
   ret(c, 0x80040154ull);  // REGDB_E_CLASSNOTREG
 }
 void s_prop_variant_clear(GuestCtx& c) {
-  if (guest_range(c, c.gpr[RCX], 24)) std::memset(c.mem + c.gpr[RCX], 0, 24);
+  if (guest_range(c, c.gpr[RCX], 24)) std::memset(guest_ptr(c, c.gpr[RCX]), 0, 24);
   ret(c, 0);
 }
 void s_s_ok(GuestCtx& c) { ret(c, 0); }
@@ -620,7 +683,7 @@ void register_batch4_shims() {
   register_shim("ws2_32.dll", "ordinal:6", s_getsockname_);
   register_shim("ws2_32.dll", "ordinal:7", s_getsockopt);
   register_shim("ws2_32.dll", "ordinal:9", s_htons);
-  register_shim("ws2_32.dll", "ordinal:10", s_inet_addr);
+  register_shim("ws2_32.dll", "ordinal:10", s_ioctlsocket);
   register_shim("ws2_32.dll", "ordinal:13", s_listen);
   register_shim("ws2_32.dll", "ordinal:15", s_ntohs);
   register_shim("ws2_32.dll", "ordinal:16", s_recv);
@@ -634,6 +697,47 @@ void register_batch4_shims() {
   register_shim("ws2_32.dll", "ordinal:115", s_wsa_startup);
   register_shim("ws2_32.dll", "ordinal:116", s_wsa_cleanup);
   register_shim("ws2_32.dll", "ordinal:151", s_wsa_fd_is_set);
+  register_shim("ws2_32.dll", "ordinal:5", s_getpeername_);
+  register_shim("ws2_32.dll", "ordinal:8", s_htonl);
+  register_shim("ws2_32.dll", "ordinal:11", s_inet_addr);
+  register_shim("ws2_32.dll", "ordinal:12", s_inet_ntoa);
+  register_shim("ws2_32.dll", "ordinal:14", s_ntohl);
+  register_shim("ws2_32.dll", "ordinal:22", s_shutdown);
+  register_shim("ws2_32.dll", "ordinal:57", s_gethostname);
+  register_shim("ws2_32.dll", "ordinal:112", s_wsa_set_last_error);
+  // Named aliases: GetProcAddress by name must hit the same handlers.
+  register_shim("ws2_32.dll", "accept", s_accept);
+  register_shim("ws2_32.dll", "bind", s_bind);
+  register_shim("ws2_32.dll", "closesocket", s_closesocket);
+  register_shim("ws2_32.dll", "connect", s_connect);
+  register_shim("ws2_32.dll", "getpeername", s_getpeername_);
+  register_shim("ws2_32.dll", "getsockname", s_getsockname_);
+  register_shim("ws2_32.dll", "getsockopt", s_getsockopt);
+  register_shim("ws2_32.dll", "htonl", s_htonl);
+  register_shim("ws2_32.dll", "htons", s_htons);
+  register_shim("ws2_32.dll", "ioctlsocket", s_ioctlsocket);
+  register_shim("ws2_32.dll", "inet_addr", s_inet_addr);
+  register_shim("ws2_32.dll", "inet_ntoa", s_inet_ntoa);
+  register_shim("ws2_32.dll", "listen", s_listen);
+  register_shim("ws2_32.dll", "ntohl", s_ntohl);
+  register_shim("ws2_32.dll", "ntohs", s_ntohs);
+  register_shim("ws2_32.dll", "recv", s_recv);
+  register_shim("ws2_32.dll", "recvfrom", s_recvfrom);
+  register_shim("ws2_32.dll", "select", s_select);
+  register_shim("ws2_32.dll", "send", s_send);
+  register_shim("ws2_32.dll", "sendto", s_sendto);
+  register_shim("ws2_32.dll", "setsockopt", s_setsockopt);
+  register_shim("ws2_32.dll", "shutdown", s_shutdown);
+  register_shim("ws2_32.dll", "socket", s_socket);
+  register_shim("ws2_32.dll", "gethostname", s_gethostname);
+  register_shim("ws2_32.dll", "WSAGetLastError", s_wsa_get_last_error);
+  register_shim("ws2_32.dll", "WSASetLastError", s_wsa_set_last_error);
+  register_shim("ws2_32.dll", "WSAStartup", s_wsa_startup);
+  register_shim("ws2_32.dll", "WSACleanup", s_wsa_cleanup);
+  register_shim("ws2_32.dll", "__WSAFDIsSet", s_wsa_fd_is_set);
+  register_shim("ws2_32.dll", "InetNtopW", s_inet_ntop_w);
+  register_shim("ws2_32.dll", "inet_ntop", s_inet_ntop_a);
+  register_shim("ws2_32.dll", "GetAddrInfoW", s_getaddrinfo);
   register_shim("ws2_32.dll", "InetPtonW", s_inet_pton_w);
   register_shim("ws2_32.dll", "inet_pton", s_inet_pton_a);
   register_shim("ws2_32.dll", "getaddrinfo", s_getaddrinfo);

@@ -39,7 +39,16 @@ int main() {
   CHECK(call(W,"ordinal:9",0x1234)==0x3412);         // htons
   CHECK(call(W,"ordinal:15",0x3412)==0x1234);        // ntohs
   put8(A,"127.0.0.1");
-  CHECK(call(W,"ordinal:10",A)==0x0100007f);         // inet_addr
+  CHECK(call(W,"ordinal:11",A)==0x0100007f);         // inet_addr
+  // Device shape dispatch 5481: PE-case dll + "#115" ordinal name.
+  CHECK(find_shim("WS2_32.dll","#115")!=nullptr);
+  CHECK(find_shim("WS2_32.dll","ordinal:115")!=nullptr);
+  CHECK(find_shim("ws2_32.dll","WSAStartup")!=nullptr);
+  CHECK(call(W,"ordinal:8",0x01020304)==0x04030201);  // htonl
+  CHECK(call(W,"ordinal:14",0x04030201)==0x01020304); // ntohl
+  CHECK(call(W,"gethostname",F,64)==0 && ctx.mem[F]!=0);
+  call(W,"WSASetLastError",10035);
+  CHECK(call(W,"WSAGetLastError")==10035);
   CHECK(call(W,"inet_pton",2,A,B)==1);               // AF_INET
   CHECK(ctx.mem[B]==127 && ctx.mem[B+3]==1);
   put16(A,"10.0.0.2");

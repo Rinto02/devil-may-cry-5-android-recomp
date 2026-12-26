@@ -367,6 +367,20 @@ void load_library_impl(GuestCtx& c, const std::string& raw) {
   module_registry()[c.gpr[RAX]] = leaf;
   static unsigned long logs = 0;
   if (logs++ < 64)
+    if (leaf == "steam_api64.dll") {
+      // Presence only: the real DLL entry is never executed (it
+      // crashed the lazy-JIT route); SteamAPI_* stay offline shims.
+      const char* dirs[] = {"guest_fs/steam_api64.dll",
+                            "/sdcard/Download/steam_api64.dll"};
+      bool present = false;
+      for (const char* d : dirs) {
+        FILE* f = std::fopen(d, "rb");
+        if (f) { present = true; std::fclose(f); break; }
+      }
+      std::fprintf(stderr,
+                   "checkpoint steam dll_present=%d entry_executed=0\n",
+                   present ? 1 : 0);
+    }
     std::fprintf(stderr, "checkpoint module LoadLibrary %s base=0x%llx\n",
                  leaf.c_str(), (unsigned long long)c.gpr[RAX]);
 }
@@ -396,14 +410,16 @@ void s_get_module_handle_ex_a(GuestCtx& c) {  // (flags, name, outModule)
 }
 void s_get_proc_address(GuestCtx& c) {  // (module, nameOrOrdinal)
   uint8_t first = 0;
+  std::string name;
   if (c.gpr[RDX] < 0x10000 &&
       !(guest_read(c, c.gpr[RDX], first) &&
         (std::isalpha(first) || first == '_'))) {
-    // Ordinal export (flat guest pointers can also be low, hence the
-    // readable-name check): ordinals are not modeled.
-    set_last_error(kErrProcNotFound); c.gpr[RAX] = 0; return;
+    // Ordinal export: resolve via the ordinal:N registration
+    // (WS2_32 whole surface is ordinal-imported; dispatch 5481).
+    name = "ordinal:" + std::to_string(c.gpr[RDX] & 0xffff);
+  } else {
+    name = read_narrow(c, c.gpr[RDX]);
   }
-  std::string name = read_narrow(c, c.gpr[RDX]);
   auto mit = module_registry().find(c.gpr[RCX]);
   bool main_module = c.gpr[RCX] == (c.image_base ? c.image_base
                                                   : 0x140000000ull);
