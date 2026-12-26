@@ -794,7 +794,7 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         else if (slot == 14) pp = stack_arg_at(6);
         else if (slot >= 12 && slot <= 18) pp = stack_arg_at(0);
         else if (slot == 19) pp = c.gpr[RDX];
-        else if (slot >= 20 && slot <= 27) pp = c.gpr[8];
+        else if (slot >= 20 && slot <= 27) pp = c.gpr[8];  // incl 27 DeferredContext(flags,pp)
         else pp = c.gpr[9];
         if (!pp) { c.gpr[RAX] = kEInvalidArg; return; }
         bool shader = slot >= 12 && slot <= 18;
@@ -816,6 +816,57 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         if (slot >= 7 && slot <= 10) guest_write(c, obj + 192, c.gpr[RDX]);
         if (desc && guest_range(c, desc, 64) && slot != 19 && slot != 27 && slot != 28)
           std::memcpy(c.mem + obj + 128, c.mem + desc, 64);
+        if (slot >= 7 && slot <= 10) {
+          // View creation: guest passes desc=null for default view
+          // (device seq Tex2D->SRV r8=0 ->RTV r8=0). Zeroed stored
+          // desc reads back Format=0/ViewDimension=UNKNOWN on
+          // GetDesc -- init-abort candidate. Synthesize real desc
+          // from resource creation slot + stored resource desc.
+          uint64_t res = c.gpr[RDX];
+          uint32_t rslot = (res && guest_range(c,res,228)) ? field32(c,res,212) : 0;
+          auto rf = [&](uint32_t off){ return (res&&guest_range(c,res,228))?field32(c,res,128+off):0; };
+          if (!desc) {
+            uint32_t fmt=0,dim=0,array=1,mips=1,samples=1,misc=0;
+            if (rslot==4){fmt=rf(12);mips=rf(4);array=rf(8);}
+            else if (rslot==5){fmt=rf(16);mips=rf(8);array=rf(12);samples=rf(20);misc=rf(40);}
+            else if (rslot==6){fmt=rf(16);mips=rf(12);}
+            // typeless -> default typed view format
+            switch(fmt){case 27:fmt=28;break;case 53:fmt=54;break;case 39:fmt=41;break;
+              case 44:fmt=45;break;case 55:fmt=56;break;case 60:fmt=61;break;
+              case 9:fmt=10;break;case 15:fmt=16;break;case 31:fmt=32;break;
+              case 34:fmt=35;break;case 62:fmt=63;break;case 19:fmt=20;break;
+              case 22:fmt=23;break;case 25:fmt=26;break;default:break;}
+            bool cube=(misc&4)!=0;
+            if (slot==7) dim = rslot==3?1:rslot==4?(array>1?3:2):rslot==6?8:
+                cube?(array>6?10:9):samples>1?(array>1?7:6):(array>1?5:4);
+            else if (slot==10) dim = rslot==4?(array>1?2:1):
+                samples>1?(array>1?5:4):(array>1?3:2);  // DSV dims
+            else dim = rslot==3?1:rslot==4?(array>1?3:2):rslot==6?8:
+                samples>1?(array>1?7:6):(array>1?5:4);  // UAV/RTV dims
+            std::memset(c.mem+obj+128,0,40);
+            set_field32(c,obj,128,fmt); set_field32(c,obj,132,dim);
+            uint32_t u = slot==10?140:136;  // DSV union after Flags
+            if (slot==7) {  // SRV: MostDetailedMip=0, MipLevels=-1
+              set_field32(c,obj,u,0); set_field32(c,obj,u+4,0xFFFFFFFFu);
+              if (dim==3||dim==5||dim==7){set_field32(c,obj,u+8,0);set_field32(c,obj,u+12,array?array:1);}
+              if (dim==10){set_field32(c,obj,u+8,0);set_field32(c,obj,u+12,array/6?array/6:1);}
+              if (dim==1){uint32_t bw=rf(0),stride=rf(20);
+                set_field32(c,obj,u,0);
+                set_field32(c,obj,u+4,stride?bw/stride:bw/4);}
+            } else {  // RTV/UAV/DSV: MipSlice=0 (+array slice/count)
+              set_field32(c,obj,u,0);
+              if (dim==3||dim==5||dim==7||(slot==10&&(dim==2||dim==3||dim==5))){
+                set_field32(c,obj,u+4,0); set_field32(c,obj,u+8,array?array:1);}
+              if (dim==1&&slot!=10){uint32_t bw=rf(0),stride=rf(20);
+                set_field32(c,obj,u+4,stride?bw/stride:bw/4);}
+            }
+            std::fprintf(stderr,"checkpoint d3d11 view slot=%d desc=null synth format=%u dim=%u res_slot=%u mips=%u array=%u\n",
+              slot,fmt,dim,rslot,mips,array);
+          } else {
+            std::fprintf(stderr,"checkpoint d3d11 view slot=%d desc format=%u dim=%u res_slot=%u\n",
+              slot,field32(c,obj,128),field32(c,obj,132),rslot);
+          }
+        }
         uint64_t backing_size = 0;
         uint32_t d0 = 0, d1 = 0, d2 = 0;
         guest_read(c, obj + 128, d0); guest_read(c, obj + 132, d1);
@@ -954,7 +1005,7 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         c.gpr[RAX] = kSOk; return;
       }
       if (slot == 44 || slot == 51 || slot == 62) {
-        uint64_t pp = slot == 44 ? c.gpr[9] : c.gpr[9];
+        uint64_t pp = c.gpr[8];  // CreateDeferredContext1/2/3(flags,pp)
         if (!pp) { c.gpr[RAX] = kEInvalidArg; return; }
         uint64_t ctx = make_object(c, kContext);
         if (!ctx) { c.gpr[RAX] = kEFail; return; }
@@ -984,6 +1035,7 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         // CreateFence: all create a child object; pp position varies.
         uint64_t pp = 0;
         if (slot == 47) pp = stack_arg_at(2);
+        else if (slot == 49) pp = stack_arg_at(0);  // OpenSharedResourceByName(name,access,riid,pp)
         else if (slot == 68) pp = stack_arg_at(0);
         else if (slot == 45 || slot == 46 || slot == 56 || slot == 60)
           pp = c.gpr[8];            // desc, pp
@@ -1113,6 +1165,14 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
       c.gpr[RAX] = kSOk; return;
     }
     case kChild: {
+      // Child slot meaning depends on creation slot (field 212):
+      // resource 3-6: 7 GetType 8 SetEvictionPriority
+      //   9 GetEvictionPriority 10 GetDesc
+      // view 7-10: 7 GetResource 8 GetDesc
+      // state/query 20-26: 7 GetDesc. Shader/layout/linkage: none.
+      // (Old code: slot8 always GetDesc memcpy + slot7 GetType
+      // never wrote dimension -- guest read uninitialized/UNKNOWN.)
+      uint32_t cslot = field32(c, self, 212);
       if (slot == 3) {  // ID3D11DeviceChild::GetDevice
         if (!c.gpr[RDX] || !device) { c.gpr[RAX] = kEInvalidArg; return; }
         add_ref(c, device);
@@ -1122,23 +1182,39 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
       if (slot >= 4 && slot <= 6) {
         c.gpr[RAX] = private_data(c, self, slot == 4); return;
       }
-      if (slot == 7) {  // View::GetResource / Resource::GetType
-        uint64_t parent = 0; guest_read(c, self + 192, parent);
-        if (parent && c.gpr[RDX]) {
-          add_ref(c, parent);
+      auto copy_desc = [&](uint32_t size) {
+        if (!c.gpr[RDX] || !guest_range(c, c.gpr[RDX], size)) {
+          c.gpr[RAX] = kEInvalidArg; return; }
+        std::memcpy(guest_ptr(c,c.gpr[RDX]), guest_ptr(c,self+128), size);
+        c.gpr[RAX] = kSOk;
+      };
+      if (cslot >= 3 && cslot <= 6) {  // ID3D11Resource
+        if (slot == 7) {  // GetType(pResourceDimension)
+          if (!c.gpr[RDX]) { c.gpr[RAX]=kEInvalidArg; return; }
+          guest_write(c, c.gpr[RDX], cslot-2);  // BUFFER1 TEX1D2 2D3 3D4
+          c.gpr[RAX]=kSOk; return;
+        }
+        if (slot == 8) { set_field32(c,self,216,(uint32_t)c.gpr[RDX]);
+                         c.gpr[RAX]=kSOk; return; }  // SetEvictionPriority
+        if (slot == 9) { c.gpr[RAX]=field32(c,self,216); return; }
+        if (slot == 10) {  // GetDesc: Buffer24 Tex1D32 Tex2D44 Tex3D40
+          copy_desc(cslot==3?24:cslot==4?32:cslot==5?44:40); return; }
+      } else if (cslot >= 7 && cslot <= 10) {  // view
+        if (slot == 7) {  // GetResource
+          uint64_t parent = 0; guest_read(c, self + 192, parent);
+          if (!c.gpr[RDX]) { c.gpr[RAX]=kEInvalidArg; return; }
+          if (parent) add_ref(c, parent);
           guest_write(c, c.gpr[RDX], parent);
           c.gpr[RAX] = kSOk; return;
         }
-        c.gpr[RAX] = kSOk; return;  // GetType void-ish probe
+        if (slot == 8) { copy_desc(40); return; }  // view GetDesc
+      } else if ((cslot >= 20 && cslot <= 26) || cslot==45 || cslot==46 ||
+                 cslot==56 || cslot==60) {
+        if (slot == 7) { copy_desc(cslot==21||cslot==23?52:cslot==22||cslot==46||cslot==56?40:cslot>=24&&cslot!=45?8:64); return; }
       }
-      if (slot == 8 || slot == 10) {  // View/Resource GetDesc
-        if (c.gpr[RDX] && guest_range(c, c.gpr[RDX], 64))
-          std::memcpy(c.mem + c.gpr[RDX], c.mem + self + 128, 64);
-        c.gpr[RAX] = c.gpr[RDX] ? kSOk : kEInvalidArg; return;
-      }
-      if (c.gpr[RDX] && guest_range(c, c.gpr[RDX], 64))
-        std::memset(c.mem + c.gpr[RDX], 0, 64);
-      c.gpr[RAX] = kSOk; return;
+      std::fprintf(stderr,"checkpoint d3d11 child create_slot=%u slot=%d E_NOTIMPL\n",
+                   cslot, slot);
+      c.gpr[RAX] = kENotImpl; return;
     }
     case kDxgiDevice: {
       // IDXGIDevice: 3-6 DXGIObject, 7 GetAdapter, 8 CreateSurface,
@@ -1300,25 +1376,31 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
   c.gpr[RAX] = kENotImpl;
 }
 const char* com_slot_name(uint32_t kind, int slot) {
+  // Verified vtable maps: Device Create* 3-28 (3 Buffer 4 Tex1D
+  // 5 Tex2D 6 Tex3D 7 SRV 8 UAV 9 RTV 10 DSV 11 InputLayout
+  // 12-18 shaders 19 ClassLinkage 20-23 states 24 Query
+  // 25 Predicate 26 Counter 27 DeferredContext 28 OpenShared),
+  // Context 3-112, SwapChain 7 GetDevice 8 Present 9 GetBuffer
+  // 12 GetDesc 13 ResizeBuffers 18 GetDesc1 22 Present1.
   if (kind == kContext) {
-    static const char* n[] = {"QI","AddRef","Release","GetDevice","GetPrivateData","SetPrivateData","SetPrivateDataInterface","VSSetConstantBuffers","PSSetShaderResources","PSSetShader","PSSetSamplers","VSSetShader","DrawIndexed","Draw","Map","Unmap","PSSetConstantBuffers","IASetInputLayout","IASetVertexBuffers","IASetIndexBuffer","DrawIndexedInstanced","DrawInstanced","GSSetConstantBuffers","GSSetShader","IASetPrimitiveTopology","VSSetShaderResources","VSSetSamplers","Begin","End","GetData","SetPredication","GSSetShaderResources","GSSetSamplers","OMSetRenderTargets","OMSetRenderTargetsAndUAV","OMSetBlendState","OMSetDepthStencilState","SOSetTargets","DrawAuto","DrawIndexedInstancedIndirect","DrawInstancedIndirect","Dispatch","DispatchIndirect","RSSetState","RSSetViewports","RSSetScissorRects","CopySubresourceRegion","CopyResource","UpdateSubresource","CopyStructureCount","ClearRenderTargetView","ClearUAVUint","ClearUAVFloat","ClearDepthStencilView","GenerateMips","SetResourceMinLOD","GetResourceMinLOD","ResolveSubresource","ExecuteCommandList","HSSetShaderResources","HSSetShader","HSSetSamplers","HSSetConstantBuffers","DSSetShaderResources","DSSetShader","DSSetSamplers","DSSetConstantBuffers","CSSetShaderResources","CSSetUAV","CSSetShader","CSSetSamplers","CSSetConstantBuffers"};
+    static const char* n[] = {"QI","AddRef","Release","GetDevice","GetPrivateData","SetPrivateData","SetPrivateDataInterface","VSSetConstantBuffers","PSSetShaderResources","PSSetShader","PSSetSamplers","VSSetShader","DrawIndexed","Draw","Map","Unmap","PSSetConstantBuffers","IASetInputLayout","IASetVertexBuffers","IASetIndexBuffer","DrawIndexedInstanced","DrawInstanced","GSSetConstantBuffers","GSSetShader","IASetPrimitiveTopology","VSSetShaderResources","VSSetSamplers","Begin","End","GetData","SetPredication","GSSetShaderResources","GSSetSamplers","OMSetRenderTargets","OMSetRenderTargetsAndUAV","OMSetBlendState","OMSetDepthStencilState","SOSetTargets","DrawAuto","DrawIndexedInstancedIndirect","DrawInstancedIndirect","Dispatch","DispatchIndirect","RSSetState","RSSetViewports","RSSetScissorRects","CopySubresourceRegion","CopyResource","UpdateSubresource","CopyStructureCount","ClearRenderTargetView","ClearUAVUint","ClearUAVFloat","ClearDepthStencilView","GenerateMips","SetResourceMinLOD","GetResourceMinLOD","ResolveSubresource","ExecuteCommandList","HSSetShaderResources","HSSetShader","HSSetSamplers","HSSetConstantBuffers","DSSetShaderResources","DSSetShader","DSSetSamplers","DSSetConstantBuffers","CSSetShaderResources","CSSetUAV","CSSetShader","CSSetSamplers","CSSetConstantBuffers","VSGetConstantBuffers","PSGetShaderResources","PSGetShader","PSGetSamplers","VSGetShader","PSGetConstantBuffers","IAGetInputLayout","IAGetVertexBuffers","IAGetIndexBuffer","GSGetConstantBuffers","GSGetShader","IAGetPrimitiveTopology","VSGetShaderResources","VSGetSamplers","GetPredication","GSGetShaderResources","GSGetSamplers","OMGetRenderTargets","OMGetRenderTargetsAndUAV","OMGetBlendState","OMGetDepthStencilState","SOGetTargets","RSGetState","RSGetViewports","RSGetScissorRects","HSGetShaderResources","HSGetShader","HSGetSamplers","HSGetConstantBuffers","DSGetShaderResources","DSGetShader","DSGetSamplers","DSGetConstantBuffers","CSGetShaderResources","CSGetUAV","CSGetShader","CSGetSamplers","CSGetConstantBuffers","ClearState","Flush","GetType","GetContextFlags","FinishCommandList"};
     if (slot >= 0 && slot < (int)(sizeof n/sizeof n[0])) return n[slot];
-    if (slot==108) return "ClearState"; if (slot==109) return "Flush";
-    if (slot==110) return "GetType"; if (slot==111) return "GetContextFlags";
-    if (slot==112) return "FinishCommandList";
     return "ContextExt";
   }
   if (kind == kDevice) {
-    if (slot==11) return "CreateInputLayout";
-    if (slot>=12&&slot<=18) return "CreateShader";
-    if (slot==9) return "CreateRenderTargetView";
-    if (slot==40||slot==43||slot==50||slot==61) return "GetImmediateContext";
-    if (slot==33) return "CheckFeatureSupport";
-    return "Device";
+    static const char* n[] = {"QI","AddRef","Release","CreateBuffer","CreateTexture1D","CreateTexture2D","CreateTexture3D","CreateShaderResourceView","CreateUnorderedAccessView","CreateRenderTargetView","CreateDepthStencilView","CreateInputLayout","CreateVertexShader","CreateGeometryShader","CreateGeometryShaderWithStreamOutput","CreatePixelShader","CreateHullShader","CreateDomainShader","CreateComputeShader","CreateClassLinkage","CreateBlendState","CreateDepthStencilState","CreateRasterizerState","CreateSamplerState","CreateQuery","CreatePredicate","CreateCounter","CreateDeferredContext","OpenSharedResource","CheckFormatSupport","CheckMultisampleQualityLevels","CheckCounterInfo","CheckCounter","CheckFeatureSupport","GetPrivateData","SetPrivateData","SetPrivateDataInterface","GetFeatureLevel","GetCreationFlags","GetDeviceRemovedReason","GetImmediateContext","SetExceptionMode","GetExceptionMode","GetImmediateContext1","CreateDeferredContext1","CreateBlendState1","CreateRasterizerState1","CreateDeviceContextState","OpenSharedResource1","OpenSharedResourceByName","GetImmediateContext2","CreateDeferredContext2","GetResourceTiling","CheckMultisampleQualityLevels1","CreateTexture2D1","CreateTexture3D1","CreateRasterizerState2","CreateShaderResourceView1","CreateUnorderedAccessView1","CreateRenderTargetView1","CreateQuery1","GetImmediateContext3","CreateDeferredContext3","WriteToSubresource","ReadFromSubresource","RegisterDeviceRemovedEvent","UnregisterDeviceRemovedEvent","OpenSharedFence","CreateFence"};
+    if (slot >= 0 && slot < (int)(sizeof n/sizeof n[0])) return n[slot];
+    return "DeviceExt";
   }
   if (kind == kSwapChain) {
-    if (slot==8) return "Present"; if (slot==9) return "GetBuffer";
-    if (slot==13) return "ResizeBuffers"; return "SwapChain";
+    static const char* n[] = {"QI","AddRef","Release","SetPrivateData","SetPrivateDataInterface","GetPrivateData","GetParent","GetDevice","Present","GetBuffer","SetFullscreenState","GetFullscreenState","GetDesc","ResizeBuffers","ResizeTarget","GetContainingOutput","GetFrameStatistics","GetLastPresentCount","GetDesc1","GetFullscreenDesc","GetHwnd","GetCoreWindow","Present1","IsTemporaryMonoSupported","GetRestrictToOutput","SetBackgroundColor","GetBackgroundColor","SetRotation","GetRotation","SetSourceSize","GetSourceSize","SetMaximumFrameLatency","GetMaximumFrameLatency","GetFrameLatencyWaitableObject","SetMatrixTransform","GetMatrixTransform","GetCurrentBackBufferIndex","CheckColorSpaceSupport","SetColorSpace1","ResizeBuffers1","SetHDRMetaData"};
+    if (slot >= 0 && slot < (int)(sizeof n/sizeof n[0])) return n[slot];
+    return "SwapChainExt";
+  }
+  if (kind == kChild) {
+    static const char* n[] = {"QI","AddRef","Release","GetDevice","GetPrivateData","SetPrivateData","SetPrivateDataInterface","Child7","Child8","Child9","Child10"};
+    if (slot >= 0 && slot < (int)(sizeof n/sizeof n[0])) return n[slot];
+    return "ChildExt";
   }
   return "COM";
 }
@@ -1326,7 +1408,17 @@ void com_dispatch(GuestCtx& c, int slot) {
   uint64_t self=c.gpr[RCX], rdx=c.gpr[RDX], r8=c.gpr[8], r9=c.gpr[9];
   uint32_t kind = guest_range(c,self,160) ? field32(c,self,12) : 0;
   com_dispatch_inner(c, slot);
-  post_rtv_note(com_slot_name(kind,slot), kind, slot, rdx, r8, r9, c.gpr[RAX]);
+  if (kind == kChild && guest_range(c,self,228)) {
+    // Name by creation slot: Tex2D.GetDesc / SRV.GetDesc etc.
+    static thread_local char buf[40];
+    uint32_t cs = field32(c,self,212);
+    const char* what = slot==7?(cs>=7&&cs<=10?"GetResource":cs>=3&&cs<=6?"GetType":"GetDesc")
+      : slot==8?(cs>=7&&cs<=10?"GetDesc":"SetEvictionPriority")
+      : slot==9?"GetEvictionPriority" : slot==10?"GetDesc" : com_slot_name(kind,slot);
+    std::snprintf(buf,sizeof buf,"%s.%s",cs>=3&&cs<=68?com_slot_name(kDevice,(int)cs)+6:"Child",what);
+    post_rtv_note(buf, kind, slot, rdx, r8, r9, c.gpr[RAX]);
+  } else
+    post_rtv_note(com_slot_name(kind,slot), kind, slot, rdx, r8, r9, c.gpr[RAX]);
 }
 template <int N> void com_thunk(GuestCtx& c) { com_dispatch(c, N); }
 template <int... Is> void register_thunks(std::integer_sequence<int, Is...>) {

@@ -582,12 +582,37 @@ int main() {
   CHECK(com_call(swap,9,0,A,F)==0);          // GetBuffer -> child object
   uint64_t back=0; guest_read(ctx,F,back); CHECK(back!=0);
   std::memset(ctx.mem+G,0,64);
-  CHECK(com_call(back,8,G)==0);              // backbuffer GetDesc real
+  CHECK(com_call(back,10,G)==0);             // Tex2D GetDesc slot10
   uint32_t bbw=0,bbh=0,bbf=0; guest_read(ctx,G,bbw);
   guest_read(ctx,G+4,bbh); guest_read(ctx,G+16,bbf);
   CHECK(bbw==1280&&bbh==720);
+  guest_write(ctx,G,(uint32_t)99); CHECK(com_call(back,7,G)==0);  // GetType
+  uint32_t dim=0; guest_read(ctx,G,dim); CHECK(dim==3);  // TEXTURE2D
   CHECK(com_call(device,9,back,0,F)==0);     // RTV from backbuffer
   uint64_t rtvbb=0; guest_read(ctx,F,rtvbb); CHECK(rtvbb!=0);
+  // Null-desc SRV/RTV on texture: synthesized desc readback
+  std::memset(ctx.mem+A,0,64);
+  guest_write(ctx,A,(uint32_t)256); guest_write(ctx,A+4,(uint32_t)256);
+  guest_write(ctx,A+8,(uint32_t)1); guest_write(ctx,A+12,(uint32_t)1);
+  guest_write(ctx,A+16,(uint32_t)28); guest_write(ctx,A+20,(uint32_t)1);
+  CHECK(com_call(device,5,A,0,F)==0);  // CreateTexture2D
+  uint64_t tex=0; guest_read(ctx,F,tex); CHECK(tex!=0);
+  CHECK(com_call(device,7,tex,0,F)==0);  // CreateSRV desc=null
+  uint64_t srv=0; guest_read(ctx,F,srv); CHECK(srv!=0);
+  std::memset(ctx.mem+G,0,40);
+  CHECK(com_call(srv,8,G)==0);  // SRV GetDesc
+  uint32_t sf=0,sd=0; guest_read(ctx,G,sf); guest_read(ctx,G+4,sd);
+  CHECK(sf==28&&sd==4);  // R8G8B8A8_UNORM / TEXTURE2D, not 0/UNKNOWN
+  uint64_t res2=0; CHECK(com_call(srv,7,F)==0); guest_read(ctx,F,res2);
+  CHECK(res2==tex);  // SRV GetResource
+  CHECK(com_call(device,9,tex,0,F)==0);  // CreateRTV desc=null
+  uint64_t rtv2=0; guest_read(ctx,F,rtv2); CHECK(rtv2!=0);
+  std::memset(ctx.mem+G,0,40); CHECK(com_call(rtv2,8,G)==0);
+  guest_read(ctx,G,sf); guest_read(ctx,G+4,sd); CHECK(sf==28&&sd==4);
+  // DeferredContext pp is r8 (flags,pp), not r9
+  guest_write(ctx,F,(uint64_t)0);
+  CHECK(com_call(device,27,0,F,0)==0);
+  uint64_t defctx=0; guest_read(ctx,F,defctx); CHECK(defctx!=0);
   // Post-RTV_BB context setup: OM/viewport/IA/Flush/GetData/Finish
   guest_write(ctx,E,rtvbb);
   CHECK(com_call(context,33,1,E,0)==0);      // OMSetRenderTargets
