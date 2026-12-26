@@ -23,6 +23,9 @@
 #include <vector>
 #if defined(__unix__) || defined(__ANDROID__)
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sched.h>
 #include <unistd.h>
 #endif
 #include <memory>
@@ -1432,6 +1435,7 @@ struct ThreadInfo {
   uint32_t exit_code = 259;  // STILL_ACTIVE
   int priority = 0; uint64_t affinity = 0; bool boost_disabled = false;
   uint32_t tid = 0;
+  int host_tid = 0;  // gettid() of the host thread, for real sched calls
   bool suspended = false, started = false; uint32_t suspend_count = 0;
   uint64_t start = 0, param = 0;
   GuestFn fn = nullptr;
@@ -1449,6 +1453,42 @@ static uint64_t cpu_mask() {
   if (!n) n = 8;
   return n >= 64 ? ~0ull : ((1ull << n) - 1);
 }
+// Real host scheduling: guest affinity/priority must reach the kernel,
+// not just a stored field. Stored-only affinity let every scheduler
+// worker run on any core at equal priority, so a Term task could race
+// ahead of the init task it depends on (Wwise init vs Term on device).
+static int win_priority_to_nice(int32_t prio) {
+  // THREAD_PRIORITY_IDLE=-15 .. TIME_CRITICAL=15 -> nice 19..-20.
+  if (prio <= -15) return 19;
+  if (prio >= 15) return -20;
+  return -prio * 5;  // -2->10 -1->5 0->0 1->-5 2->-10
+}
+static int apply_affinity(int host_tid, uint64_t mask) {
+#if defined(__linux__) || defined(__ANDROID__)
+  if (!host_tid || !mask) return -1;
+  cpu_set_t set; CPU_ZERO(&set);
+  for (int i = 0; i < 64; i++) if (mask & (1ull << i)) CPU_SET(i, &set);
+  return sched_setaffinity((pid_t)host_tid, sizeof(set), &set);
+#else
+  (void)host_tid; (void)mask; return -1;
+#endif
+}
+static int apply_priority(int host_tid, int32_t prio) {
+#if defined(__linux__) || defined(__ANDROID__)
+  if (!host_tid) return -1;
+  return setpriority(PRIO_PROCESS, (id_t)host_tid,
+                     win_priority_to_nice(prio));
+#else
+  (void)host_tid; (void)prio; return -1;
+#endif
+}
+static int self_host_tid() {
+#if defined(__linux__) || defined(__ANDROID__)
+  return (int)syscall(SYS_gettid);
+#else
+  return 0;
+#endif
+}
 static void launch_thread(uint64_t h) {
   ThreadInfo info;
   {
@@ -1463,6 +1503,23 @@ static void launch_thread(uint64_t h) {
   diag_thread_delta(1);
   std::thread([h, info, obj]() mutable {
     tls_guest_tid = info.tid;
+    {
+      int ht = self_host_tid();
+      uint64_t aff = 0; int32_t prio = 0;
+      { std::lock_guard<std::mutex> g(syncs_m());
+        ThreadInfo& t = thread_infos()[h];
+        t.host_tid = ht; aff = t.affinity; prio = t.priority; }
+      // Apply affinity/priority set before launch (CREATE_SUSPENDED
+      // pattern: guest configures the worker, then resumes it).
+      int ar = aff ? apply_affinity(ht, aff) : 0;
+      int pr = prio ? apply_priority(ht, prio) : 0;
+      if (aff || prio)
+        std::fprintf(stderr,
+          "checkpoint sched apply_at_launch handle=0x%llx host_tid=%d "
+          "affinity=0x%llx aff_rc=%d priority=%d prio_rc=%d errno=%d\n",
+          (unsigned long long)h, ht, (unsigned long long)aff, ar,
+          prio, pr, errno);
+    }
     uint32_t code = 0;
     try {
       if (info.fn) {
@@ -1707,28 +1764,85 @@ static void s_duplicate_handle(GuestCtx& c) {
   }
   c.gpr[RAX] = 1;
 }
-static void s_set_thread_priority(GuestCtx& c) {
+// Resolve a guest thread handle to its ThreadInfo. Pseudo-handle
+// (HANDLE)-2 = current thread; unknown handles fail honestly instead
+// of silently creating a phantom entry (old bug: any garbage handle
+// "succeeded" and the real worker never got its affinity/priority).
+static bool resolve_thread(uint64_t h, ThreadInfo& out, uint64_t& key) {
   std::lock_guard<std::mutex> g(syncs_m());
-  thread_infos()[c.gpr[RCX]].priority = (int32_t)c.gpr[RDX];
-  std::fprintf(stderr,"checkpoint sched SetThreadPriority handle=0x%llx priority=%d\n",
-      (unsigned long long)c.gpr[RCX], (int32_t)c.gpr[RDX]);
-  c.gpr[RAX] = 1;
+  if (h == ~1ull) {  // GetCurrentThread pseudo-handle
+    out.host_tid = self_host_tid();
+    out.tid = tls_guest_tid ? tls_guest_tid : 0x1000;
+    key = 0; return true;
+  }
+  auto it = thread_infos().find(h);
+  if (it == thread_infos().end()) return false;
+  out = it->second; key = h; return true;
+}
+static void store_thread_field(uint64_t key, int32_t* prio,
+                               uint64_t* aff, bool* boost) {
+  if (!key) return;
+  std::lock_guard<std::mutex> g(syncs_m());
+  auto it = thread_infos().find(key);
+  if (it == thread_infos().end()) return;
+  if (prio) it->second.priority = *prio;
+  if (aff) it->second.affinity = *aff;
+  if (boost) it->second.boost_disabled = *boost;
+}
+static void s_set_thread_priority(GuestCtx& c) {
+  ThreadInfo t; uint64_t key = 0;
+  if (!resolve_thread(c.gpr[RCX], t, key)) {
+    set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return;
+  }
+  int32_t prio = (int32_t)c.gpr[RDX];
+  store_thread_field(key, &prio, nullptr, nullptr);
+  int rc = t.host_tid ? apply_priority(t.host_tid, prio) : -2;
+  std::fprintf(stderr,
+    "checkpoint sched SetThreadPriority handle=0x%llx priority=%d "
+    "host_tid=%d nice=%d applied_rc=%d errno=%d\n",
+    (unsigned long long)c.gpr[RCX], prio, t.host_tid,
+    win_priority_to_nice(prio), rc, rc ? errno : 0);
+  c.gpr[RAX] = 1;  // stored; applied live or at launch, logged above
+}
+static void s_get_thread_priority(GuestCtx& c) {
+  ThreadInfo t; uint64_t key = 0;
+  if (!resolve_thread(c.gpr[RCX], t, key)) {
+    set_last_error(kErrInvalidHandle);
+    c.gpr[RAX] = 0x7fffffffull; return;  // THREAD_PRIORITY_ERROR_RETURN
+  }
+  c.gpr[RAX] = (uint64_t)(int64_t)t.priority;
 }
 static void s_set_thread_boost(GuestCtx& c) {
-  std::lock_guard<std::mutex> g(syncs_m());
-  thread_infos()[c.gpr[RCX]].boost_disabled = c.gpr[RDX] != 0;
+  ThreadInfo t; uint64_t key = 0;
+  if (!resolve_thread(c.gpr[RCX], t, key)) {
+    set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return;
+  }
+  bool b = c.gpr[RDX] != 0;
+  store_thread_field(key, nullptr, nullptr, &b);
   c.gpr[RAX] = 1;
 }
 static void s_set_thread_affinity(GuestCtx& c) {
-  std::lock_guard<std::mutex> g(syncs_m());
-  ThreadInfo& t = thread_infos()[c.gpr[RCX]];
+  ThreadInfo t; uint64_t key = 0;
+  if (!resolve_thread(c.gpr[RCX], t, key)) {
+    set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return;
+  }
   uint64_t prev = t.affinity ? t.affinity : cpu_mask();
-  t.affinity = c.gpr[RDX] & cpu_mask();
-  std::fprintf(stderr,"checkpoint sched SetThreadAffinityMask handle=0x%llx mask=0x%llx prev=0x%llx cpu_mask=0x%llx\n",
-      (unsigned long long)c.gpr[RCX], (unsigned long long)c.gpr[RDX],
-      (unsigned long long)prev, (unsigned long long)cpu_mask());
-  c.gpr[RAX] = t.affinity ? prev : 0;
-  if (!t.affinity) set_last_error(kErrInvalidParameter);
+  uint64_t mask = c.gpr[RDX] & cpu_mask();
+  if (!mask) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
+  store_thread_field(key, nullptr, &mask, nullptr);
+  int rc = t.host_tid ? apply_affinity(t.host_tid, mask) : -2;
+  std::fprintf(stderr,
+    "checkpoint sched SetThreadAffinityMask handle=0x%llx mask=0x%llx "
+    "prev=0x%llx cpu_mask=0x%llx host_tid=%d applied_rc=%d errno=%d\n",
+    (unsigned long long)c.gpr[RCX], (unsigned long long)c.gpr[RDX],
+    (unsigned long long)prev, (unsigned long long)cpu_mask(),
+    t.host_tid, rc, rc ? errno : 0);
+  c.gpr[RAX] = prev;
+}
+static void s_switch_to_thread(GuestCtx& c) {
+  // Real yield: task systems spin/yield waiting on a dependency flag;
+  // a no-op return burns the core the init task needs.
+  c.gpr[RAX] = sched_yield() == 0 ? 1 : 0;
 }
 static uint64_t g_process_affinity = 0;
 static void s_get_process_affinity(GuestCtx& c) {
@@ -1743,6 +1857,10 @@ static void s_set_process_affinity(GuestCtx& c) {
   uint64_t m = c.gpr[RDX] & cpu_mask();
   if (!m) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
   g_process_affinity = m;
+  int rc = apply_affinity(self_host_tid(), m);
+  std::fprintf(stderr,
+    "checkpoint sched SetProcessAffinityMask mask=0x%llx applied_rc=%d errno=%d\n",
+    (unsigned long long)m, rc, rc ? errno : 0);
   c.gpr[RAX] = 1;
 }
 static void s_exit_process(GuestCtx& c) { std::fprintf(stderr,"checkpoint shutdown ExitProcess code=%u\n",(uint32_t)c.gpr[RCX]); milestone_note("exit_process"); throw GuestExit{(int)(uint32_t)c.gpr[RCX]}; }
@@ -1884,6 +2002,8 @@ void register_win32_shims() {
   register_shim("kernel32.dll", "WaitForMultipleObjects", s_wait_multiple_noex);
   register_shim("kernel32.dll", "DuplicateHandle", s_duplicate_handle);
   register_shim("kernel32.dll", "SetThreadPriority", s_set_thread_priority);
+  register_shim("kernel32.dll", "GetThreadPriority", s_get_thread_priority);
+  register_shim("kernel32.dll", "SwitchToThread", s_switch_to_thread);
   register_shim("kernel32.dll", "SetThreadPriorityBoost", s_set_thread_boost);
   register_shim("kernel32.dll", "SetThreadAffinityMask", s_set_thread_affinity);
   register_shim("kernel32.dll", "GetProcessAffinityMask", s_get_process_affinity);

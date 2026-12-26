@@ -479,6 +479,16 @@ int main() {
   CHECK(sth!=0);
   uint32_t stid=0; guest_read(ctx,E,stid); CHECK(stid!=0);
   CHECK(call(K,"WaitForSingleObject",sth,50)==0x102);
+  // Real scheduling: affinity/priority on suspended worker stored and
+  // applied at launch; unknown handle fails honestly (no phantom entry).
+  CHECK(call(K,"SetThreadAffinityMask",sth,1)!=0);
+  CHECK(call(K,"SetThreadPriority",sth,-2)==1);
+  CHECK(call(K,"GetThreadPriority",sth)==(uint64_t)-2);
+  CHECK(call(K,"SetThreadAffinityMask",0xdead,1)==0);
+  CHECK(call(K,"SetThreadPriority",0xdead,0)==0);
+  CHECK(call(K,"GetThreadPriority",0xdead)==0x7fffffff);
+  CHECK(call(K,"SetThreadAffinityMask",sth,0)==0);
+  CHECK(call(K,"SwitchToThread")==1);
   CHECK(call(K,"ResumeThread",sth)==1);
   CHECK(call(K,"WaitForSingleObject",sth,5000)==0);
   CHECK(call(K,"GetExitCodeThread",sth,F)==1);
