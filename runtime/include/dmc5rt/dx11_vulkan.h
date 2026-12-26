@@ -11,5 +11,6 @@ bool dx11_init(void* native_window);
 void dx11_present();
 void dx11_shutdown();
 uint64_t dx11_present_count();
+void milestone_note(const char* why);  // swapchain/present/fatal/quit summary
 void register_dx_shims();  // dxgi.dll CreateDXGIFactory1, d3d11.dll D3D11CreateDevice
 }  // namespace dmc5rt

@@ -1,4 +1,5 @@
 #include "dmc5rt/win32_shim.h"
+#include "dmc5rt/dx11_vulkan.h"
 #include "dmc5rt/window.h"
 #include "dmc5rt/raw_input.h"
 #include "dmc5rt/log.h"
@@ -1342,7 +1343,7 @@ static void s_set_process_affinity(GuestCtx& c) {
   g_process_affinity = m;
   c.gpr[RAX] = 1;
 }
-static void s_exit_process(GuestCtx& c) { throw GuestExit{(int)(uint32_t)c.gpr[RCX]}; }
+static void s_exit_process(GuestCtx& c) { std::fprintf(stderr,"checkpoint shutdown ExitProcess code=%u\n",(uint32_t)c.gpr[RCX]); milestone_note("exit_process"); throw GuestExit{(int)(uint32_t)c.gpr[RCX]}; }
 
 
 bool signal_event_handle(uint64_t handle) { return signal_event_impl(handle); }

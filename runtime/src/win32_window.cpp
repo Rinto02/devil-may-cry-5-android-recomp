@@ -1,6 +1,7 @@
 #include "dmc5rt/window.h"
 #include "dmc5rt/log.h"
 #include "dmc5rt/win32_shim.h"
+#include "dmc5rt/dx11_vulkan.h"
 #include <algorithm>
 #include <cstdio>
 #include <atomic>
@@ -265,7 +266,7 @@ void s_create_window(GuestCtx& c) {
                (unsigned long long)handle, class_name.c_str(), win_w, win_h);
   c.gpr[RAX] = handle;
 }
-void s_destroy_window(GuestCtx& c) {
+void s_destroy_window(GuestCtx& c) { milestone_note("destroy_window"); std::fprintf(stderr,"checkpoint shutdown DestroyWindow hwnd=0x%llx\n",(unsigned long long)c.gpr[RCX]);
   const uint64_t handle = c.gpr[RCX];
   uint64_t proc = 0;
   {
@@ -368,7 +369,7 @@ void s_get_message(GuestCtx& c) {
     c.gpr[RAX] = message.message == WM_QUIT ? 0 : 1;
   }
 }
-void s_post_quit_message(GuestCtx& c) {
+void s_post_quit_message(GuestCtx& c) { milestone_note("quit_post"); std::fprintf(stderr,"checkpoint shutdown PostQuitMessage code=%llu\n",(unsigned long long)c.gpr[RCX]);
   enqueue(VirtualMessage{0, WM_QUIT, c.gpr[RCX], 0});
   c.gpr[RAX] = 0;
 }

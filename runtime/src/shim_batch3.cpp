@@ -967,12 +967,12 @@ void s_fatal_app_exit_w(GuestCtx& c) {
   std::fprintf(stderr, "checkpoint FatalAppExitW action=%u msg=\"%s\"\n",
                (uint32_t)c.gpr[RCX],
                wide_to_utf8(read_wide(c, c.gpr[RDX], 1024)).c_str());
-  throw GuestExit{1};
+  milestone_note("fatal_app_exit"); throw GuestExit{1};
 }
 void s_fatal_app_exit_a(GuestCtx& c) {
   std::fprintf(stderr, "checkpoint FatalAppExitA action=%u msg=\"%s\"\n",
                (uint32_t)c.gpr[RCX], read_narrow(c, c.gpr[RDX], 1024).c_str());
-  throw GuestExit{1};
+  milestone_note("fatal_app_exit"); throw GuestExit{1};
 }
 static uint64_t g_unhandled_filter = 0;
 void s_set_unhandled_exception_filter(GuestCtx& c) {

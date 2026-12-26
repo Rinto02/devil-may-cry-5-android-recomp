@@ -27,6 +27,16 @@ bool dx11_init(void*) {
 void dx11_present() { if (g_init) g_presents++; }
 void dx11_shutdown() { g_init = false; }
 uint64_t dx11_present_count() { return g_presents.load(); }
+static std::atomic<uint64_t> g_swapchains{0},g_devices{0},g_fatals{0},g_quits{0},g_destroys{0},g_exits{0};
+void milestone_note(const char* why){
+  std::string w=why?why:"";
+  if(w.rfind("swapchain",0)==0)g_swapchains++; else if(w.rfind("device",0)==0)g_devices++;
+  else if(w.rfind("fatal",0)==0)g_fatals++; else if(w.rfind("quit",0)==0)g_quits++;
+  else if(w.rfind("destroy",0)==0)g_destroys++; else if(w.rfind("exit",0)==0)g_exits++;
+  std::fprintf(stderr,"checkpoint milestone_summary why=%s devices=%llu swapchains=%llu presents=%llu fatals=%llu quits=%llu destroys=%llu exits=%llu\n",why,
+   (unsigned long long)g_devices.load(),(unsigned long long)g_swapchains.load(),(unsigned long long)g_presents.load(),
+   (unsigned long long)g_fatals.load(),(unsigned long long)g_quits.load(),(unsigned long long)g_destroys.load(),(unsigned long long)g_exits.load());
+}
 
 namespace {
 constexpr uint32_t kSOk = 0, kEFail = 0x80004005u, kENotImpl = 0x80004001u,
@@ -450,7 +460,7 @@ void com_dispatch(GuestCtx& c, int slot) {
         }
         std::fprintf(stderr, "checkpoint dxgi CreateSwapChain sc=0x%llx dev=0x%llx\n",
                      (unsigned long long)sc, (unsigned long long)c.gpr[RDX]);
-        c.gpr[RAX] = kSOk; return;
+        milestone_note("swapchain_create"); c.gpr[RAX] = kSOk; return;
       }
       if (slot == 11) {  // CreateSoftwareAdapter: no software rasterizer
         std::fprintf(stderr, "checkpoint dxgi CreateSoftwareAdapter E_NOTIMPL\n");
@@ -483,7 +493,7 @@ void com_dispatch(GuestCtx& c, int slot) {
         std::fprintf(stderr, "checkpoint dxgi CreateSwapChainFor%s sc=0x%llx dev=0x%llx\n",
                      slot == 15 ? "Hwnd" : "Composition",
                      (unsigned long long)sc, (unsigned long long)c.gpr[RDX]);
-        c.gpr[RAX] = kSOk; return;
+        milestone_note("swapchain_create_forhwnd"); c.gpr[RAX] = kSOk; return;
       }
       if (slot >= 16 && slot <= 23) { c.gpr[RAX] = kSOk; return; }
       // Factory3 25 GetCreationFlags; Factory4 26 EnumAdapterByLuid /
@@ -585,7 +595,7 @@ void com_dispatch(GuestCtx& c, int slot) {
       }
       if (slot == 8 || slot == 22) {  // Present / Present1
         if (!g_init) dx11_init(nullptr);
-        dx11_present();
+        dx11_present(); if(dx11_present_count()<=3) milestone_note("present");
         if (dx11_present_count() <= 3 || dx11_present_count() % 60 == 0)
           std::fprintf(stderr, "checkpoint dxgi Present count=%llu\n",
                        (unsigned long long)dx11_present_count());
@@ -1233,6 +1243,7 @@ void d3d11_create_common(GuestCtx& c, bool with_swap) {
       (unsigned long long)dev, (unsigned long long)ctx,
       (unsigned long long)sc, level, (unsigned long long)dev_vt,
       (unsigned long long)dev_slot0);
+  milestone_note(sc ? "swapchain_and_device" : "device_create");
   c.gpr[RAX] = kSOk;
 }
 void s_d3d11_create_device(GuestCtx& c) { d3d11_create_common(c, false); }
