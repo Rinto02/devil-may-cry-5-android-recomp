@@ -29,10 +29,28 @@ std::atomic<uint64_t> g_read_ops{0}, g_read_bytes{0}, g_write_ops{0},
     g_write_bytes{0}, g_msgq{0};
 std::atomic<int> g_threads{0};
 struct Waiter { std::string what; uint64_t handle; uint32_t timeout_ms;
+                uint64_t dispatch; uint64_t tid;
                 std::chrono::steady_clock::time_point since; };
 std::mutex g_wait_m;
 std::unordered_map<uint64_t, Waiter> g_waiters;
 std::atomic<uint64_t> g_wait_seq{0};
+struct WaitTrace { uint64_t seq, dispatch, handle, tid, waited_ms;
+                   uint32_t timeout_ms; char what[40]; char result[24]; };
+WaitTrace g_wait_ring[256];
+uint64_t g_wait_ring_n = 0;  // guarded by g_wait_m
+uint64_t host_tid() {
+  return (uint64_t)std::hash<std::thread::id>{}(std::this_thread::get_id());
+}
+void wait_trace(const char* what, uint64_t handle, uint32_t timeout_ms,
+                const char* result, uint64_t waited_ms) {
+  std::lock_guard<std::mutex> g(g_wait_m);
+  WaitTrace& e = g_wait_ring[g_wait_ring_n % 256];
+  e.seq = g_wait_ring_n++; e.handle = handle; e.timeout_ms = timeout_ms;
+  e.waited_ms = waited_ms; e.tid = host_tid();
+  e.dispatch = recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0;
+  std::snprintf(e.what, sizeof e.what, "%s", what ? what : "?");
+  std::snprintf(e.result, sizeof e.result, "%s", result ? result : "");
+}
 }  // namespace
 void diag_file_read(uint64_t b) { g_read_ops++; g_read_bytes += b; }
 void diag_file_write(uint64_t b) { g_write_ops++; g_write_bytes += b; }
@@ -40,9 +58,15 @@ void diag_thread_delta(int d) { g_threads += d; }
 void diag_msgq(uint64_t n) { g_msgq = n; }
 uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t ms) {
   uint64_t tok = ++g_wait_seq;
+  wait_trace(what, handle, ms, "begin", 0);
   std::lock_guard<std::mutex> g(g_wait_m);
-  g_waiters[tok] = {what, handle, ms, std::chrono::steady_clock::now()};
+  g_waiters[tok] = {what, handle, ms,
+                    recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0,
+                    host_tid(), std::chrono::steady_clock::now()};
   return tok;
+}
+void diag_wait_event(const char* what, uint64_t handle, const char* result) {
+  wait_trace(what, handle, 0, result, 0);
 }
 void diag_wait_end(uint64_t tok, const char* result) {
   Waiter w; bool found = false;
@@ -52,6 +76,7 @@ void diag_wait_end(uint64_t tok, const char* result) {
   if (!found) return;
   auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - w.since).count();
+  wait_trace(w.what.c_str(), w.handle, w.timeout_ms, result, (uint64_t)ms);
   // Only long waits are news; short polls would flood the log.
   if (ms >= 1000)
     std::fprintf(stderr,
@@ -113,6 +138,33 @@ extern "C" void recomp_dump_audio_attempts() {
         (unsigned long long)e.seq, (unsigned long long)e.dispatch, e.what,
         e.detail, (unsigned long long)e.result);
   }
+}
+extern "C" void recomp_dump_waits() {
+  using namespace dmc5rt;
+  auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> g(g_wait_m);
+  for (auto& kv : g_waiters) {
+    auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - kv.second.since).count();
+    std::fprintf(stderr,
+        "checkpoint wait_current what=%s handle=0x%llx timeout=%u "
+        "dispatch=%llu tid=%llu age_ms=%lld\n",
+        kv.second.what.c_str(), (unsigned long long)kv.second.handle,
+        kv.second.timeout_ms, (unsigned long long)kv.second.dispatch,
+        (unsigned long long)kv.second.tid, (long long)age);
+  }
+  uint64_t n = g_wait_ring_n;
+  uint64_t from = n > 256 ? n - 256 : 0;
+  for (uint64_t i = from; i < n; i++) {
+    const auto& e = g_wait_ring[i % 256];
+    std::fprintf(stderr,
+        "checkpoint wait_dump seq=%llu dispatch=%llu what=%s handle=0x%llx "
+        "timeout=%u result=%s waited_ms=%llu tid=%llu\n",
+        (unsigned long long)e.seq, (unsigned long long)e.dispatch, e.what,
+        (unsigned long long)e.handle, e.timeout_ms, e.result,
+        (unsigned long long)e.waited_ms, (unsigned long long)e.tid);
+  }
+  std::fflush(stderr);
 }
 namespace dmc5rt {
 // Wwise init watchpoint: objdump 0x1427f8380 checks byte

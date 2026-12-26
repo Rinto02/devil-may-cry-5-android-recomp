@@ -13,6 +13,11 @@ void diag_thread_delta(int delta);
 void diag_msgq(uint64_t depth);
 uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t timeout_ms);
 void diag_wait_end(uint64_t token, const char* result);
+// Wait trace ring: every wait begin/end plus signal/set/release/wake/
+// pulse/APC events with dispatch; still-blocked waiters and the ring
+// dump at fault via recomp_dump_waits (harness dlsym), so a Term/
+// shutdown task fault names which threads were parked on what.
+void diag_wait_event(const char* what, uint64_t handle, const char* result);
 // Deduped failure ring: every distinct failed open/module/proc/registry
 // name prints once uncapped (file log cap hid bank/config failures).
 void diag_fail(const char* kind, const char* name);

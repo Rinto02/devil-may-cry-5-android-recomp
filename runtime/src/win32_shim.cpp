@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <unordered_map>
 #include <unordered_set>
+#include <deque>
 #include <vector>
 #if defined(__unix__) || defined(__ANDROID__)
 #include <sys/mman.h>
@@ -289,10 +290,19 @@ static void s_strcmp(GuestCtx& c) {
     if (a != b || !a) { c.gpr[RAX] = (uint64_t)(int64_t)((int)a - (int)b); return; } }
   str_scan_stop("strcmp", c.gpr[RCX], kStrScanCap); c.gpr[RAX] = 0;
 }
+enum SyncKind { kGeneric, kEvent, kSemaphore, kThread, kMutex };
 struct SyncObj {
   std::mutex m; std::condition_variable cv;  // event/semaphore/condvar state
+  int kind = kGeneric;
   bool signaled = false; bool manual_reset = false;
   long count = 0; long sem_max = std::numeric_limits<long>::max();
+  int waiters = 0; int pulse_tokens = 0;  // PulseEvent wake tokens
+  // Mutex ownership (recursive; abandoned if owner thread exits).
+  std::thread::id mutex_owner{}; int mutex_recursion = 0; bool mutex_abandoned = false;
+  // SRW state: own reader/writer counts (std::mutex shared acquire was
+  // exclusive and ReleaseSRWLockShared unlocked a mutex it might not
+  // own -- UB; SRW release may also come from another thread).
+  int srw_readers = 0; bool srw_writer = false; int srw_writer_waiters = 0;
   // CriticalSection ownership (recursive, unlike SRW): guarded by cs_m.
   std::mutex cs_m; std::condition_variable cs_cv;
   bool cs_owned = false; std::thread::id cs_owner{}; int cs_recursion = 0;
@@ -320,67 +330,272 @@ static uint64_t next_handle() {
   std::lock_guard<std::mutex> g(syncs_m());
   uint64_t v = h += 0x10; live_handles().insert(v); return v;
 }
-static void s_create_event(GuestCtx& c) {  // (attr, manual, initial, name)
+// Named kernel objects: same name+kind returns the existing object
+// with ERROR_ALREADY_EXISTS, Open* finds it. Names were ignored, so a
+// second Create/Open pair silently got a different event/semaphore.
+static std::unordered_map<std::string, uint64_t>& named_objs() {
+  static std::unordered_map<std::string, uint64_t> m; return m;
+}
+template <typename Unit>
+static std::string guest_name(GuestCtx& c, uint64_t at) {
+  std::string n;
+  if (!at) return n;
+  for (uint64_t i = 0; i < 512; i++) {
+    Unit v = 0;
+    if (!guest_read(c, at + i * sizeof(Unit), v) || !v) break;
+    n.push_back(v < 128 ? (char)std::tolower((int)v) : '?');
+  }
+  return n;
+}
+static uint64_t named_lookup(const std::string& key, bool* existed) {
+  std::lock_guard<std::mutex> g(syncs_m());
+  auto it = named_objs().find(key);
+  *existed = it != named_objs().end() && syncs().count(it->second);
+  return *existed ? it->second : 0;
+}
+static void named_store(const std::string& key, uint64_t h) {
+  if (key.empty()) return;
+  std::lock_guard<std::mutex> g(syncs_m());
+  named_objs()[key] = h;
+}
+static bool run_pending_apcs(GuestCtx& c);  // defined with QueueUserAPC
+static void create_event_impl(GuestCtx& c, bool manual, bool initial,
+                              const std::string& name) {
+  bool existed = false;
+  std::string key = name.empty() ? name : "event:" + name;
+  if (!key.empty()) {
+    uint64_t h = named_lookup(key, &existed);
+    if (existed) { set_last_error(183); c.gpr[RAX] = h; return; }  // ALREADY_EXISTS
+  }
   uint64_t h = next_handle(); auto o = sync_at(h);
   {
     std::lock_guard<std::mutex> g(o->m);
-    o->manual_reset = c.gpr[RDX] != 0;
-    o->signaled = c.gpr[8] != 0;
+    o->kind = kEvent; o->manual_reset = manual; o->signaled = initial;
   }
+  named_store(key, h);
+  diag_wait_event(manual ? "CreateEventManual" : "CreateEventAuto", h,
+                  initial ? "signaled" : "nonsignaled");
   c.gpr[RAX] = h;
+}
+static void s_create_event(GuestCtx& c) {  // (attr, manual, initial, nameW)
+  create_event_impl(c, c.gpr[RDX] != 0, c.gpr[8] != 0,
+                    guest_name<uint16_t>(c, c.gpr[9]));
+}
+static void s_create_event_a(GuestCtx& c) {
+  create_event_impl(c, c.gpr[RDX] != 0, c.gpr[8] != 0,
+                    guest_name<uint8_t>(c, c.gpr[9]));
+}
+static void s_create_event_ex(GuestCtx& c) {  // (attr,name,flags,access)
+  uint32_t flags = (uint32_t)c.gpr[8];
+  create_event_impl(c, (flags & 1) != 0, (flags & 2) != 0,
+                    guest_name<uint16_t>(c, c.gpr[RDX]));
 }
 static std::atomic<int> g_signal_log{0};
 bool signal_event_impl(uint64_t handle) {
   auto o = sync_at(handle, false);
   if (!o) return false;
-  { std::lock_guard<std::mutex> g(o->m); o->signaled = true; }
+  { std::lock_guard<std::mutex> g(o->m);
+    if (o->kind != kEvent && o->kind != kGeneric) return false;
+    o->signaled = true; }
   o->cv.notify_all();
+  diag_wait_event("SetEvent", handle, "signaled");
   if (g_signal_log.fetch_add(1) < 64)
     std::fprintf(stderr, "checkpoint signal_event handle=0x%llx\n",
                  (unsigned long long)handle);
   return true;
 }
 static void s_set_event(GuestCtx& c) {
-  if (!signal_event_impl(c.gpr[RCX])) set_last_error(kErrInvalidHandle);
-  c.gpr[RAX] = sync_at(c.gpr[RCX], false) ? 1 : 0;
+  c.gpr[RAX] = signal_event_impl(c.gpr[RCX]) ? 1 : 0;
+  if (!c.gpr[RAX]) set_last_error(kErrInvalidHandle);
 }
 static void s_reset_event(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX], false);
-  if (o) { std::lock_guard<std::mutex> g(o->m); o->signaled = false; }
-  else set_last_error(kErrInvalidHandle);
-  c.gpr[RAX] = o ? 1 : 0;
+  bool ok = false;
+  if (o) { std::lock_guard<std::mutex> g(o->m);
+    if (o->kind == kEvent || o->kind == kGeneric) {
+      o->signaled = false; o->pulse_tokens = 0; ok = true; } }
+  if (!ok) set_last_error(kErrInvalidHandle);
+  diag_wait_event("ResetEvent", c.gpr[RCX], ok ? "reset" : "invalid");
+  c.gpr[RAX] = ok ? 1 : 0;
 }
-static void s_wait_single(GuestCtx& c) {  // (handle, timeout_ms)
+static void s_pulse_event(GuestCtx& c) {
+  auto o = sync_at(c.gpr[RCX], false);
+  bool ok = false;
+  if (o) { std::lock_guard<std::mutex> g(o->m);
+    if (o->kind == kEvent || o->kind == kGeneric) {
+      // Wake current waiters only: all for manual-reset, one for auto.
+      o->pulse_tokens = o->manual_reset ? o->waiters
+                                        : (o->waiters ? 1 : 0);
+      ok = true; } }
+  if (o) o->cv.notify_all();
+  if (!ok) set_last_error(kErrInvalidHandle);
+  diag_wait_event("PulseEvent", c.gpr[RCX], ok ? "pulsed" : "invalid");
+  c.gpr[RAX] = ok ? 1 : 0;
+}
+// Wait predicate/consume by object kind. Thread handles are
+// manual-reset (a second wait on an exited thread must return at
+// once -- the old auto-reset consume made it block), mutex wait
+// acquires ownership, semaphore decrements, auto-reset event clears.
+static bool sync_ready(SyncObj& o) {  // o.m held
+  switch (o.kind) {
+    case kSemaphore: return o.count > 0;
+    case kMutex: return o.mutex_recursion == 0 || o.mutex_abandoned ||
+                        o.mutex_owner == std::this_thread::get_id();
+    case kThread: return o.signaled;
+    default: return o.signaled || o.pulse_tokens > 0;
+  }
+}
+static uint32_t sync_consume(SyncObj& o) {  // o.m held, ready
+  switch (o.kind) {
+    case kSemaphore: o.count--; return 0;
+    case kMutex: {
+      uint32_t r = o.mutex_abandoned ? 0x80 : 0;  // WAIT_ABANDONED
+      o.mutex_abandoned = false;
+      o.mutex_owner = std::this_thread::get_id(); o.mutex_recursion++;
+      return r; }
+    case kThread: return 0;  // never consumed
+    default:
+      if (o.pulse_tokens > 0 && !o.signaled) o.pulse_tokens--;
+      else if (o.signaled && !o.manual_reset) o.signaled = false;
+      return 0;
+  }
+}
+static void wait_single_impl(GuestCtx& c, bool alertable) {
   auto o = sync_at(c.gpr[RCX], false);
   if (!o) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0xffffffffull; return; }
   uint32_t ms = (uint32_t)c.gpr[RDX];
-  uint64_t tok = diag_wait_begin("WaitForSingleObject", c.gpr[RCX], ms);
-  std::unique_lock<std::mutex> lk(o->m);
-  bool ok = ms == 0xffffffffu ? (o->cv.wait(lk, [&] { return o->signaled || o->count > 0; }), true)
-            : o->cv.wait_for(lk, std::chrono::milliseconds(ms),
-                             [&] { return o->signaled || o->count > 0; });
-  if (ok) {
-    if (o->count > 0) o->count--;
-    else if (o->signaled && !o->manual_reset) o->signaled = false;
+  uint64_t tok = diag_wait_begin(alertable ? "WaitForSingleObjectEx"
+                                           : "WaitForSingleObject",
+                                 c.gpr[RCX], ms);
+  auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(ms == 0xffffffffu ? 0 : ms);
+  uint32_t result = 0x102;  // WAIT_TIMEOUT
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lk(o->m);
+      o->waiters++;
+      auto ready = [&] { return sync_ready(*o); };
+      bool ok;
+      if (alertable) {  // slice so queued APCs run (WAIT_IO_COMPLETION)
+        auto slice = std::chrono::steady_clock::now() +
+                     std::chrono::milliseconds(5);
+        if (ms != 0xffffffffu && deadline < slice) slice = deadline;
+        ok = o->cv.wait_until(lk, slice, ready);
+      } else if (ms == 0xffffffffu) { o->cv.wait(lk, ready); ok = true; }
+      else ok = o->cv.wait_until(lk, deadline, ready);
+      o->waiters--;
+      if (ok) result = sync_consume(*o);
+    }
+    if (result != 0x102) break;
+    if (alertable && run_pending_apcs(c)) { result = 0xc0; break; }
+    if (ms != 0xffffffffu &&
+        std::chrono::steady_clock::now() >= deadline) break;
+    if (!alertable) break;
   }
-  lk.unlock();
-  diag_wait_end(tok, ok ? "signaled" : "timeout");
-  c.gpr[RAX] = ok ? 0 : 0x102;  // WAIT_OBJECT_0 / WAIT_TIMEOUT
+  diag_wait_end(tok, result == 0 ? "signaled" : result == 0x80 ? "abandoned"
+                     : result == 0xc0 ? "apc" : "timeout");
+  c.gpr[RAX] = result;
 }
-static void s_create_sem(GuestCtx& c) {  // (attr, initial, max, name)
-  long initial = (long)(int32_t)c.gpr[RDX], maximum = (long)(int32_t)c.gpr[8];
+static void s_wait_single(GuestCtx& c) { wait_single_impl(c, false); }
+static void s_wait_single_ex(GuestCtx& c) {  // (handle, ms, alertable)
+  wait_single_impl(c, c.gpr[8] != 0);
+}
+static void create_sem_impl(GuestCtx& c, long initial, long maximum,
+                            const std::string& name) {
   if (initial < 0 || maximum <= 0 || initial > maximum) {
     set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
   }
+  bool existed = false;
+  std::string key = name.empty() ? name : "semaphore:" + name;
+  if (!key.empty()) {
+    uint64_t h = named_lookup(key, &existed);
+    if (existed) { set_last_error(183); c.gpr[RAX] = h; return; }
+  }
   uint64_t h = next_handle(); auto o = sync_at(h);
-  std::lock_guard<std::mutex> g(o->m);
-  o->count = initial; o->sem_max = maximum;
+  { std::lock_guard<std::mutex> g(o->m);
+    o->kind = kSemaphore; o->count = initial; o->sem_max = maximum; }
+  named_store(key, h);
+  diag_wait_event("CreateSemaphore", h, "created");
   c.gpr[RAX] = h;
 }
+static void s_create_sem(GuestCtx& c) {  // (attr, initial, max, nameW)
+  create_sem_impl(c, (long)(int32_t)c.gpr[RDX], (long)(int32_t)c.gpr[8],
+                  guest_name<uint16_t>(c, c.gpr[9]));
+}
+static void s_create_sem_a(GuestCtx& c) {
+  create_sem_impl(c, (long)(int32_t)c.gpr[RDX], (long)(int32_t)c.gpr[8],
+                  guest_name<uint8_t>(c, c.gpr[9]));
+}
+static void s_create_sem_ex(GuestCtx& c) {  // (attr,initial,max,name,flags,access)
+  uint64_t name = 0; guest_read(c, c.gpr[RSP] + 0x28, name);
+  create_sem_impl(c, (long)(int32_t)c.gpr[RDX], (long)(int32_t)c.gpr[8],
+                  guest_name<uint16_t>(c, name));
+}
+static void create_mutex_impl(GuestCtx& c, bool initial_owner,
+                              const std::string& name) {
+  bool existed = false;
+  std::string key = name.empty() ? name : "mutex:" + name;
+  if (!key.empty()) {
+    uint64_t h = named_lookup(key, &existed);
+    if (existed) { set_last_error(183); c.gpr[RAX] = h; return; }
+  }
+  uint64_t h = next_handle(); auto o = sync_at(h);
+  { std::lock_guard<std::mutex> g(o->m);
+    o->kind = kMutex;
+    if (initial_owner) {
+      o->mutex_owner = std::this_thread::get_id(); o->mutex_recursion = 1;
+    } }
+  named_store(key, h);
+  diag_wait_event("CreateMutex", h, initial_owner ? "owned" : "free");
+  c.gpr[RAX] = h;
+}
+static void s_create_mutex(GuestCtx& c) {  // (attr, initialOwner, nameW)
+  create_mutex_impl(c, c.gpr[RDX] != 0, guest_name<uint16_t>(c, c.gpr[8]));
+}
+static void s_create_mutex_a(GuestCtx& c) {
+  create_mutex_impl(c, c.gpr[RDX] != 0, guest_name<uint8_t>(c, c.gpr[8]));
+}
+static void s_create_mutex_ex(GuestCtx& c) {  // (attr,name,flags,access)
+  create_mutex_impl(c, (c.gpr[8] & 1) != 0,
+                    guest_name<uint16_t>(c, c.gpr[RDX]));
+}
+static void s_release_mutex(GuestCtx& c) {
+  auto o = sync_at(c.gpr[RCX], false);
+  bool ok = false;
+  if (o) { std::lock_guard<std::mutex> g(o->m);
+    if (o->kind == kMutex && o->mutex_recursion > 0 &&
+        o->mutex_owner == std::this_thread::get_id()) {
+      if (--o->mutex_recursion == 0) o->cv.notify_all();
+      ok = true; } }
+  if (!ok) set_last_error(kErrInvalidHandle);
+  diag_wait_event("ReleaseMutex", c.gpr[RCX], ok ? "released" : "invalid");
+  c.gpr[RAX] = ok ? 1 : 0;
+}
+template <typename Unit>
+static void open_named_impl(GuestCtx& c, const char* kind) {
+  // (access, inherit, name)
+  std::string name = guest_name<Unit>(c, c.gpr[8]);
+  bool existed = false;
+  uint64_t h = name.empty() ? 0
+      : named_lookup(std::string(kind) + ":" + name, &existed);
+  if (!existed) { set_last_error(2); c.gpr[RAX] = 0; return; }  // FILE_NOT_FOUND
+  uint64_t dup = next_handle();
+  auto obj = sync_at(h);
+  { std::lock_guard<std::mutex> g(syncs_m()); syncs()[dup] = obj; }
+  diag_wait_event("OpenNamedObject", dup, kind);
+  c.gpr[RAX] = dup;
+}
+static void s_open_event(GuestCtx& c) { open_named_impl<uint16_t>(c, "event"); }
+static void s_open_event_a(GuestCtx& c) { open_named_impl<uint8_t>(c, "event"); }
+static void s_open_sem(GuestCtx& c) { open_named_impl<uint16_t>(c, "semaphore"); }
+static void s_open_sem_a(GuestCtx& c) { open_named_impl<uint8_t>(c, "semaphore"); }
+static void s_open_mutex(GuestCtx& c) { open_named_impl<uint16_t>(c, "mutex"); }
+static void s_open_mutex_a(GuestCtx& c) { open_named_impl<uint8_t>(c, "mutex"); }
 static void s_release_sem(GuestCtx& c) {  // (handle, release_count, prev_out)
   auto o = sync_at(c.gpr[RCX], false);
   long release = (long)(int32_t)c.gpr[RDX];
-  if (!o) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return; }
+  if (!o || (o->kind != kSemaphore && o->kind != kGeneric)) {
+    set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return; }
   if (release <= 0) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
   long prev;
   {
@@ -395,14 +610,65 @@ static void s_release_sem(GuestCtx& c) {  // (handle, release_count, prev_out)
     std::fprintf(stderr,
                  "checkpoint release_semaphore handle=0x%llx prev=%ld now=%ld\n",
                  (unsigned long long)c.gpr[RCX], prev, prev + release);
+  diag_wait_event("ReleaseSemaphore", c.gpr[RCX], "released");
   o->cv.notify_all();
   c.gpr[RAX] = 1;
 }
 // SRWLock / CriticalSection / ConditionVariable keyed by guest address.
-static void s_srw_init(GuestCtx& c) { sync_at(c.gpr[RCX]); c.gpr[RAX] = 0; }
-static void s_srw_acq(GuestCtx& c) { sync_at(c.gpr[RCX])->m.lock(); c.gpr[RAX] = 0; }
-static void s_srw_rel(GuestCtx& c) { auto o = sync_at(c.gpr[RCX], false); if (o) o->m.unlock(); c.gpr[RAX] = 0; }
-static void s_cs_init(GuestCtx& c) { sync_at(c.gpr[RCX]); c.gpr[RAX] = 1; }
+static void s_srw_init(GuestCtx& c) {
+  auto o = sync_at(c.gpr[RCX]);
+  std::lock_guard<std::mutex> g(o->m);
+  o->srw_readers = 0; o->srw_writer = false; o->srw_writer_waiters = 0;
+  c.gpr[RAX] = 0;
+}
+static bool srw_acquire(const std::shared_ptr<SyncObj>& o, bool shared,
+                        bool try_only, uint64_t addr) {
+  uint64_t tok = try_only ? 0 : diag_wait_begin(
+      shared ? "AcquireSRWLockShared" : "AcquireSRWLockExclusive",
+      addr, 0xffffffffu);
+  std::unique_lock<std::mutex> lk(o->m);
+  auto can = [&] { return shared ? (!o->srw_writer && !o->srw_writer_waiters)
+                                 : (!o->srw_writer && !o->srw_readers); };
+  if (try_only && !can()) return false;
+  if (!shared && !can()) {
+    o->srw_writer_waiters++;
+    o->cv.wait(lk, can);
+    o->srw_writer_waiters--;
+  } else if (!can()) o->cv.wait(lk, can);
+  if (shared) o->srw_readers++; else o->srw_writer = true;
+  lk.unlock();
+  if (tok) diag_wait_end(tok, "acquired");
+  return true;
+}
+static void srw_release(const std::shared_ptr<SyncObj>& o, bool shared,
+                        uint64_t addr) {
+  { std::lock_guard<std::mutex> g(o->m);
+    if (shared) { if (o->srw_readers > 0) o->srw_readers--; }
+    else o->srw_writer = false; }
+  o->cv.notify_all();
+  diag_wait_event(shared ? "ReleaseSRWLockShared" : "ReleaseSRWLockExclusive",
+                  addr, "released");
+}
+static void s_srw_acq_ex(GuestCtx& c) {
+  srw_acquire(sync_at(c.gpr[RCX]), false, false, c.gpr[RCX]); c.gpr[RAX] = 0; }
+static void s_srw_acq_sh(GuestCtx& c) {
+  srw_acquire(sync_at(c.gpr[RCX]), true, false, c.gpr[RCX]); c.gpr[RAX] = 0; }
+static void s_srw_try_ex(GuestCtx& c) {
+  c.gpr[RAX] = srw_acquire(sync_at(c.gpr[RCX]), false, true, c.gpr[RCX]) ? 1 : 0; }
+static void s_srw_try_sh(GuestCtx& c) {
+  c.gpr[RAX] = srw_acquire(sync_at(c.gpr[RCX]), true, true, c.gpr[RCX]) ? 1 : 0; }
+static void s_srw_rel_ex(GuestCtx& c) {
+  auto o = sync_at(c.gpr[RCX], false);
+  if (o) srw_release(o, false, c.gpr[RCX]); c.gpr[RAX] = 0; }
+static void s_srw_rel_sh(GuestCtx& c) {
+  auto o = sync_at(c.gpr[RCX], false);
+  if (o) srw_release(o, true, c.gpr[RCX]); c.gpr[RAX] = 0; }
+static void s_cs_init(GuestCtx& c) {
+  auto o = sync_at(c.gpr[RCX]);
+  std::lock_guard<std::mutex> g(o->cs_m);
+  o->cs_owned = false; o->cs_recursion = 0;  // reused address: no stale owner
+  c.gpr[RAX] = 1;
+}
 // CriticalSection is recursive for the owning thread (SRW is not).
 static void cs_acquire(const std::shared_ptr<SyncObj>& o, int recursion) {
   std::unique_lock<std::mutex> lk(o->cs_m);
@@ -1020,11 +1286,27 @@ static void s_close_handle(GuestCtx& c) {
     set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0;
   }
 }
-static void s_sleep_ex(GuestCtx& c) {  // (ms, alertable); APCs not modeled,
-  uint32_t ms = (uint32_t)c.gpr[RCX];  // same 100ms cap policy as Sleep
-  if (ms && ms != 0xffffffffu)
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms > 100 ? 100 : ms));
-  c.gpr[RAX] = 0;  // WAIT_OBJECT_0 (not WAIT_IO_COMPLETION: no APC queue)
+static void s_sleep_ex(GuestCtx& c) {  // (ms, alertable)
+  uint32_t ms = (uint32_t)c.gpr[RCX];
+  bool alertable = c.gpr[RDX] != 0;
+  // Full duration (the old 100ms cap turned timed sleeps into polling);
+  // alertable slices run queued APCs -> WAIT_IO_COMPLETION.
+  uint64_t tok = diag_wait_begin("SleepEx", 0, ms);
+  auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(ms == 0xffffffffu ? 0 : ms);
+  uint32_t result = 0;
+  for (;;) {
+    if (alertable && run_pending_apcs(c)) { result = 0xc0; break; }
+    auto now = std::chrono::steady_clock::now();
+    if (ms != 0xffffffffu && now >= deadline) break;
+    auto slice = std::chrono::milliseconds(alertable ? 5 : 1000);
+    if (ms != 0xffffffffu && deadline - now < slice) slice =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    if (slice.count() > 0) std::this_thread::sleep_for(slice);
+    else if (!alertable) break;
+  }
+  diag_wait_end(tok, result ? "apc" : "slept");
+  c.gpr[RAX] = result;
 }
 template <typename Unit>
 static void module_handle(GuestCtx& c) {
@@ -1077,6 +1359,7 @@ static void s_condvar_wake(GuestCtx& c) {
     if (o->cv_tokens < o->cv_waiters) o->cv_tokens++;  // lost if no waiter
   }
   o->cv.notify_one();
+  diag_wait_event("WakeConditionVariable", c.gpr[RCX], "wake");
   c.gpr[RAX] = 0;
 }
 static void s_condvar_wake_all(GuestCtx& c) {
@@ -1086,6 +1369,7 @@ static void s_condvar_wake_all(GuestCtx& c) {
     o->cv_tokens = o->cv_waiters;
   }
   o->cv.notify_all();
+  diag_wait_event("WakeAllConditionVariable", c.gpr[RCX], "wake_all");
   c.gpr[RAX] = 0;
 }
 static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)
@@ -1100,7 +1384,8 @@ static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)
     {
       std::lock_guard<std::mutex> g(cs->cs_m);
       if (!cs->cs_owned || cs->cs_owner != std::this_thread::get_id()) {
-        set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+        set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0;
+        diag_wait_end(tok, "invalid"); return;
       }
       saved_recursion = cs->cs_recursion;
       cs->cs_owned = false; cs->cs_recursion = 0;  // atomically release CS
@@ -1115,6 +1400,29 @@ static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)
   }
   diag_wait_end(tok, signaled ? "signaled" : "timeout");
   cs_acquire(cs, saved_recursion);  // reacquired on both paths, as Win32
+  if (!signaled) set_last_error(kErrTimeout);
+  c.gpr[RAX] = signaled ? 1 : 0;
+}
+
+static void s_condvar_sleep_srw(GuestCtx& c) {  // (condvar, srw, ms, flags)
+  auto cv = sync_at(c.gpr[RCX]);
+  auto srw = sync_at(c.gpr[RDX]);
+  uint32_t ms = (uint32_t)c.gpr[8];
+  bool shared = (c.gpr[9] & 1) != 0;  // CONDITION_VARIABLE_LOCKMODE_SHARED
+  uint64_t tok = diag_wait_begin("SleepConditionVariableSRW", c.gpr[RCX], ms);
+  bool signaled;
+  {
+    std::unique_lock<std::mutex> lk(cv->m);
+    srw_release(srw, shared, c.gpr[RDX]);  // atomically release SRW
+    cv->cv_waiters++;
+    auto ready = [&] { return cv->cv_tokens > 0; };
+    if (ms == 0xffffffffu) { cv->cv.wait(lk, ready); signaled = true; }
+    else signaled = cv->cv.wait_for(lk, std::chrono::milliseconds(ms), ready);
+    if (signaled) cv->cv_tokens--;
+    cv->cv_waiters--;
+  }
+  diag_wait_end(tok, signaled ? "signaled" : "timeout");
+  srw_acquire(srw, shared, false, c.gpr[RDX]);  // reacquired both paths
   if (!signaled) set_last_error(kErrTimeout);
   c.gpr[RAX] = signaled ? 1 : 0;
 }
@@ -1173,6 +1481,7 @@ static void launch_thread(uint64_t h) {
       thread_infos()[h].exit_code = code;
     }
     { std::lock_guard<std::mutex> g(obj->m); obj->signaled = true; }
+    diag_wait_event("ThreadExitSignal", h, "signaled");
     obj->cv.notify_all();
     diag_thread_delta(-1);
     std::fprintf(stderr,
@@ -1194,7 +1503,8 @@ static void s_create_thread(GuestCtx& c) {
     set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
   }
   uint64_t h = next_handle();
-  sync_at(h);
+  { auto o = sync_at(h); std::lock_guard<std::mutex> g(o->m);
+    o->kind = kThread; o->manual_reset = true; o->signaled = false; }
   static std::atomic<uint32_t> next_tid{0x2000};
   ThreadInfo info;
   info.tid = next_tid.fetch_add(4);
@@ -1264,13 +1574,16 @@ static void s_exit_code_process(GuestCtx& c) {
   guest_write(c, c.gpr[RDX], (uint32_t)259);  // current process: STILL_ACTIVE
   c.gpr[RAX] = 1;
 }
-static void s_wait_multiple(GuestCtx& c) {
-  // (count, handles, waitAll, timeoutMs, alertable)
+static void wait_multiple_impl(GuestCtx& c, bool ex) {
+  // (count, handles, waitAll, timeoutMs[, alertable])
   uint32_t count = (uint32_t)c.gpr[RCX];
   uint32_t timeout = 0; guest_read(c, c.gpr[RSP] + 0x28, timeout);
+  uint32_t alertable = 0;
+  if (ex) guest_read(c, c.gpr[RSP] + 0x30, alertable);
   if (!count || count > 64 || !c.gpr[RDX]) {
     set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0xffffffffull; return;
   }
+  std::vector<uint64_t> handles;
   std::vector<std::shared_ptr<SyncObj>> objs;
   for (uint32_t i = 0; i < count; i++) {
     uint64_t h = 0;
@@ -1279,40 +1592,100 @@ static void s_wait_multiple(GuestCtx& c) {
     }
     auto o = sync_at(h, false);
     if (!o) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0xffffffffull; return; }
-    objs.push_back(o);
+    handles.push_back(h); objs.push_back(o);
   }
   bool wait_all = c.gpr[8] != 0;
   uint64_t tok = diag_wait_begin(wait_all ? "WaitMultipleAll" : "WaitMultipleAny",
-                                 count ? 0 : 0, timeout);
+                                 handles[0], timeout);
   auto deadline = std::chrono::steady_clock::now() +
-                  std::chrono::milliseconds(timeout == 0xffffffffu ? 3600000 : timeout);
-  while (true) {
-    int ready = -1; bool all = true;
-    for (size_t i = 0; i < objs.size(); i++) {
-      std::lock_guard<std::mutex> g(objs[i]->m);
-      bool r = objs[i]->signaled || objs[i]->count > 0;
-      if (r && ready < 0) ready = (int)i;
-      if (!r) all = false;
-    }
-    if (wait_all ? all : ready >= 0) {
-      // Consume auto-reset/semaphore state like WaitForSingleObject.
+      std::chrono::milliseconds(timeout == 0xffffffffu ? 0 : timeout);
+  uint32_t result = 0x102;
+  for (;;) {
+    {
+      // Lock every distinct object (pointer order) so check+consume is
+      // atomic: the old poll-then-consume let another thread steal an
+      // auto-reset/semaphore between check and consume.
+      std::vector<SyncObj*> uniq;
+      for (auto& o : objs) uniq.push_back(o.get());
+      std::sort(uniq.begin(), uniq.end());
+      uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+      std::vector<std::unique_lock<std::mutex>> locks;
+      for (auto* o : uniq) locks.emplace_back(o->m);
+      int ready = -1; bool all = true;
       for (size_t i = 0; i < objs.size(); i++) {
-        if (!wait_all && (int)i != ready) continue;
-        std::lock_guard<std::mutex> g(objs[i]->m);
-        if (objs[i]->count > 0) objs[i]->count--;
-        else if (objs[i]->signaled && !objs[i]->manual_reset)
-          objs[i]->signaled = false;
+        bool r = sync_ready(*objs[i]);
+        if (r && ready < 0) ready = (int)i;
+        if (!r) all = false;
       }
-      diag_wait_end(tok, "signaled");
-      c.gpr[RAX] = wait_all ? 0 : (uint64_t)ready;
-      return;
+      if (wait_all ? all : ready >= 0) {
+        uint32_t r = 0;
+        std::vector<SyncObj*> done;
+        for (size_t i = 0; i < objs.size(); i++) {
+          if (!wait_all && (int)i != ready) continue;
+          if (std::find(done.begin(), done.end(), objs[i].get()) != done.end())
+            continue;  // duplicate handle consumes once
+          done.push_back(objs[i].get());
+          uint32_t cr = sync_consume(*objs[i]);
+          if (cr) r = cr;
+        }
+        result = wait_all ? r : (r ? r : (uint32_t)ready);
+        // WAIT_ABANDONED+n for wait-any index n.
+        if (!wait_all && r == 0x80) result = 0x80 + (uint32_t)ready;
+      }
     }
-    if (std::chrono::steady_clock::now() >= deadline) {
-      diag_wait_end(tok, "timeout");
-      c.gpr[RAX] = 0x102; return;  // WAIT_TIMEOUT
-    }
+    if (result != 0x102) break;
+    if (alertable && run_pending_apcs(c)) { result = 0xc0; break; }
+    if (timeout != 0xffffffffu &&
+        std::chrono::steady_clock::now() >= deadline) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
+  diag_wait_end(tok, result == 0x102 ? "timeout" : result == 0xc0 ? "apc"
+                     : "signaled");
+  c.gpr[RAX] = result;
+}
+static void s_wait_multiple(GuestCtx& c) { wait_multiple_impl(c, true); }
+static void s_wait_multiple_noex(GuestCtx& c) { wait_multiple_impl(c, false); }
+// ---- APC queue (alertable waits / SleepEx run these) ----
+struct Apc { uint64_t fn, data; };
+static std::mutex& apc_m() { static std::mutex m; return m; }
+static std::unordered_map<uint32_t, std::deque<Apc>>& apc_queues() {
+  static std::unordered_map<uint32_t, std::deque<Apc>> q; return q;
+}
+static bool run_pending_apcs(GuestCtx& c) {
+  uint32_t tid = tls_guest_tid ? tls_guest_tid : 0x1000;
+  std::deque<Apc> mine;
+  { std::lock_guard<std::mutex> g(apc_m());
+    auto it = apc_queues().find(tid);
+    if (it == apc_queues().end() || it->second.empty()) return false;
+    mine.swap(it->second); }
+  for (auto& a : mine) {
+    diag_wait_event("APCRun", a.fn, "run");
+    GuestFn fn = find_guest_fn(a.fn);
+    if (!fn && c.image_base && a.fn >= c.image_base)
+      fn = find_guest_fn(a.fn - c.image_base);
+    if (fn) { GuestCtx ac = c; ac.gpr[RCX] = a.data; fn(ac); }
+    else if (recomp_run_guest_thread &&
+             a.fn >= 0x140001000ull && a.fn < 0x144600000ull)
+      recomp_run_guest_thread(a.fn, a.data);
+    else diag_wait_event("APCRun", a.fn, "unresolved");
+  }
+  return true;
+}
+static void s_queue_user_apc(GuestCtx& c) {  // (fn, threadHandle, data)
+  uint32_t tid = 0;
+  if (c.gpr[RDX] == ~1ull) tid = tls_guest_tid ? tls_guest_tid : 0x1000;
+  else {
+    std::lock_guard<std::mutex> g(syncs_m());
+    auto it = thread_infos().find(c.gpr[RDX]);
+    if (it != thread_infos().end()) tid = it->second.tid;
+  }
+  if (!tid || !c.gpr[RCX]) {
+    set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return;
+  }
+  { std::lock_guard<std::mutex> g(apc_m());
+    apc_queues()[tid].push_back({c.gpr[RCX], c.gpr[8]}); }
+  diag_wait_event("QueueUserAPC", c.gpr[RCX], "queued");
+  c.gpr[RAX] = 1;
 }
 static void s_duplicate_handle(GuestCtx& c) {
   // (srcProc, srcHandle, tgtProc, outHandle, access, inherit, options)
@@ -1396,17 +1769,34 @@ void register_win32_shims() {
     register_shim(dll, "strcmp", s_strcmp);
   }
   register_shim("kernel32.dll", "CreateEventW", s_create_event);
+  register_shim("kernel32.dll", "CreateEventA", s_create_event_a);
+  register_shim("kernel32.dll", "CreateEventExW", s_create_event_ex);
+  register_shim("kernel32.dll", "OpenEventW", s_open_event);
+  register_shim("kernel32.dll", "OpenEventA", s_open_event_a);
   register_shim("kernel32.dll", "SetEvent", s_set_event);
   register_shim("kernel32.dll", "ResetEvent", s_reset_event);
+  register_shim("kernel32.dll", "PulseEvent", s_pulse_event);
   register_shim("kernel32.dll", "WaitForSingleObject", s_wait_single);
-  register_shim("kernel32.dll", "WaitForSingleObjectEx", s_wait_single);
+  register_shim("kernel32.dll", "WaitForSingleObjectEx", s_wait_single_ex);
   register_shim("kernel32.dll", "CreateSemaphoreW", s_create_sem);
+  register_shim("kernel32.dll", "CreateSemaphoreA", s_create_sem_a);
+  register_shim("kernel32.dll", "CreateSemaphoreExW", s_create_sem_ex);
+  register_shim("kernel32.dll", "OpenSemaphoreW", s_open_sem);
+  register_shim("kernel32.dll", "OpenSemaphoreA", s_open_sem_a);
   register_shim("kernel32.dll", "ReleaseSemaphore", s_release_sem);
+  register_shim("kernel32.dll", "CreateMutexW", s_create_mutex);
+  register_shim("kernel32.dll", "CreateMutexA", s_create_mutex_a);
+  register_shim("kernel32.dll", "CreateMutexExW", s_create_mutex_ex);
+  register_shim("kernel32.dll", "OpenMutexW", s_open_mutex);
+  register_shim("kernel32.dll", "OpenMutexA", s_open_mutex_a);
+  register_shim("kernel32.dll", "ReleaseMutex", s_release_mutex);
   register_shim("kernel32.dll", "InitializeSRWLock", s_srw_init);
-  register_shim("kernel32.dll", "AcquireSRWLockExclusive", s_srw_acq);
-  register_shim("kernel32.dll", "AcquireSRWLockShared", s_srw_acq);
-  register_shim("kernel32.dll", "ReleaseSRWLockExclusive", s_srw_rel);
-  register_shim("kernel32.dll", "ReleaseSRWLockShared", s_srw_rel);
+  register_shim("kernel32.dll", "AcquireSRWLockExclusive", s_srw_acq_ex);
+  register_shim("kernel32.dll", "AcquireSRWLockShared", s_srw_acq_sh);
+  register_shim("kernel32.dll", "TryAcquireSRWLockExclusive", s_srw_try_ex);
+  register_shim("kernel32.dll", "TryAcquireSRWLockShared", s_srw_try_sh);
+  register_shim("kernel32.dll", "ReleaseSRWLockExclusive", s_srw_rel_ex);
+  register_shim("kernel32.dll", "ReleaseSRWLockShared", s_srw_rel_sh);
   register_shim("kernel32.dll", "InitializeCriticalSection", s_cs_init);
   register_shim("kernel32.dll", "InitializeCriticalSectionAndSpinCount", s_cs_init);
   register_shim("kernel32.dll", "EnterCriticalSection", s_cs_enter);
@@ -1482,6 +1872,8 @@ void register_win32_shims() {
   register_shim("kernel32.dll", "WakeConditionVariable", s_condvar_wake);
   register_shim("kernel32.dll", "WakeAllConditionVariable", s_condvar_wake_all);
   register_shim("kernel32.dll", "SleepConditionVariableCS", s_condvar_sleep_cs);
+  register_shim("kernel32.dll", "SleepConditionVariableSRW", s_condvar_sleep_srw);
+  register_shim("kernel32.dll", "QueueUserAPC", s_queue_user_apc);
   register_shim("kernel32.dll", "CreateThread", s_create_thread);
   register_shim("kernel32.dll", "ResumeThread", s_resume_thread);
   register_shim("kernel32.dll", "SuspendThread", s_suspend_thread);
@@ -1489,6 +1881,7 @@ void register_win32_shims() {
   register_shim("kernel32.dll", "GetExitCodeThread", s_exit_code_thread);
   register_shim("kernel32.dll", "GetExitCodeProcess", s_exit_code_process);
   register_shim("kernel32.dll", "WaitForMultipleObjectsEx", s_wait_multiple);
+  register_shim("kernel32.dll", "WaitForMultipleObjects", s_wait_multiple_noex);
   register_shim("kernel32.dll", "DuplicateHandle", s_duplicate_handle);
   register_shim("kernel32.dll", "SetThreadPriority", s_set_thread_priority);
   register_shim("kernel32.dll", "SetThreadPriorityBoost", s_set_thread_boost);

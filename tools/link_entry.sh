@@ -178,6 +178,9 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
         void (*dump_audio)(void) =
             (void (*)(void))dlsym(g_lib, "recomp_dump_audio_attempts");
         if (dump_audio) dump_audio();
+        void (*dump_waits)(void) =
+            (void (*)(void))dlsym(g_lib, "recomp_dump_waits");
+        if (dump_waits) dump_waits();
         void (*dump_forensics)(long, uint64_t) =
             (void (*)(long, uint64_t))dlsym(
                 g_lib, "recomp_dump_fault_forensics");

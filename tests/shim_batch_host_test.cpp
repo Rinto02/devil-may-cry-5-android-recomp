@@ -401,6 +401,75 @@ int main() {
   call(K32, "DeleteCriticalSection", CS);
   call(K32, "DeleteCriticalSection", CS2);
 
+
+  // ---- Sync category: SRW shared, mutex, named, pulse, APC ----
+  const uint64_t SRW = 0x7200, CV3 = 0x7300;
+  call(K32, "InitializeSRWLock", SRW);
+  call(K32, "AcquireSRWLockShared", SRW);
+  // Second shared reader (other thread) must not block; exclusive must.
+  auto srw_other = [&](const char* n) {
+    GuestCtx o = ctx; o.gpr[RCX] = SRW;
+    find_shim(K32, n)(o); return o.gpr[RAX];
+  };
+  CHECK(std::async(std::launch::async, [&] {
+          uint64_t r = srw_other("TryAcquireSRWLockShared");
+          if (r) srw_other("ReleaseSRWLockShared");
+          return r; }).get() == 1);
+  CHECK(std::async(std::launch::async, [&] {
+          return srw_other("TryAcquireSRWLockExclusive"); }).get() == 0);
+  call(K32, "ReleaseSRWLockShared", SRW);
+  CHECK(call(K32, "TryAcquireSRWLockExclusive", SRW) == 1);
+  CHECK(std::async(std::launch::async, [&] {
+          return srw_other("TryAcquireSRWLockShared"); }).get() == 0);
+  call(K32, "ReleaseSRWLockExclusive", SRW);
+  // SleepConditionVariableSRW timeout reacquires shared.
+  call(K32, "InitializeConditionVariable", CV3);
+  call(K32, "AcquireSRWLockShared", SRW);
+  CHECK(call(K32, "SleepConditionVariableSRW", CV3, SRW, 20, 1) == 0 &&
+        call(K32, "GetLastError") == 1460);
+  call(K32, "ReleaseSRWLockShared", SRW);
+  // Mutex: initial owner recursion, other thread times out, release.
+  uint64_t mut = call(K32, "CreateMutexW", 0, 1, 0);
+  CHECK(mut != 0 && call(K32, "WaitForSingleObject", mut, 0) == 0);
+  CHECK(std::async(std::launch::async, [&] {
+          GuestCtx o = ctx; o.gpr[RCX] = mut; o.gpr[RDX] = 30;
+          find_shim(K32, "WaitForSingleObject")(o);
+          return o.gpr[RAX]; }).get() == 0x102);
+  CHECK(call(K32, "ReleaseMutex", mut) == 1);
+  CHECK(call(K32, "ReleaseMutex", mut) == 1);
+  CHECK(call(K32, "ReleaseMutex", mut) == 0);  // not owner anymore
+  // Named event: second create returns same object + ALREADY_EXISTS,
+  // OpenEvent finds it; SetEvent on a semaphore is invalid.
+  put16(A, u"dmc5-test-event");
+  uint64_t nev = call(K32, "CreateEventW", 0, 1, 0, A);
+  uint64_t nev2 = call(K32, "CreateEventW", 0, 1, 0, A);
+  CHECK(nev != 0 && nev2 == nev && call(K32, "GetLastError") == 183);
+  uint64_t oev = call(K32, "OpenEventW", 0x1F0003, 0, A);
+  CHECK(oev != 0 && call(K32, "SetEvent", oev) == 1);
+  CHECK(call(K32, "WaitForSingleObject", nev, 0) == 0);
+  CHECK(call(K32, "WaitForSingleObject", nev, 0) == 0);  // manual-reset
+  uint64_t sem2 = call(K32, "CreateSemaphoreW", 0, 0, 1, 0);
+  CHECK(call(K32, "SetEvent", sem2) == 0 &&
+        call(K32, "GetLastError") == 6);
+  // PulseEvent wakes a current waiter, leaves event nonsignaled.
+  uint64_t pev = call(K32, "CreateEventW", 0, 0, 0, 0);
+  auto pulse_waiter = std::async(std::launch::async, [&] {
+    GuestCtx o = ctx; o.gpr[RCX] = pev; o.gpr[RDX] = 5000;
+    find_shim(K32, "WaitForSingleObject")(o); return o.gpr[RAX];
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK(call(K32, "PulseEvent", pev) == 1);
+  CHECK(pulse_waiter.get() == 0);
+  CHECK(call(K32, "WaitForSingleObject", pev, 0) == 0x102);
+  // APC: queued to current thread runs in alertable SleepEx.
+  static std::atomic<uint64_t> apc_got{0};
+  register_guest_fn(0x777000, [](GuestCtx& c) { apc_got = c.gpr[RCX]; });
+  CHECK(call(K32, "QueueUserAPC", 0x777000, ~1ull, 4242) == 1);
+  CHECK(call(K32, "SleepEx", 5000, 1) == 0xc0);  // WAIT_IO_COMPLETION
+  CHECK(apc_got.load() == 4242);
+  // Alertable wait with no APC still times out honestly.
+  CHECK(call(K32, "WaitForSingleObjectEx", pev, 30, 1) == 0x102);
+
   guest_shutdown(ctx);
   std::printf("[shim-batch-host-test] %d checks, %d failures\n", checks, fails);
   return fails ? 1 : 0;
