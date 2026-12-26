@@ -38,7 +38,7 @@ constexpr uint32_t kErrTimeout = 1460;
 uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
   if (!size) return 0;
   if (c.identity_mem) {  // guest VA == host VA: host heap is guest heap
-    void* p = std::calloc(1, (size_t)size);
+    void* p = std::calloc(1, (size_t)size + 256);  // zero slack: field/slot over-read stays in-object
     return (uint64_t)(uintptr_t)p;
   }
   if (!c.mem) return 0;

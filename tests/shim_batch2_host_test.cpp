@@ -368,12 +368,30 @@ int main() {
     CHECK(refs>0x1000000);
     guest_write(ctx,ctx.gpr[RSP]+0x28,(uint64_t)' ');
     guest_write(ctx,ctx.gpr[RSP]+0x30,(uint64_t)(int64_t)456);
-    uint64_t r=call(M,"?put@?$num_put@_WU?$char_traits@_W@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAV?$basic_ios@_WU?$char_traits@_W@std@@@2@_W_J@Z",ret,facet,sb,ios_at);
+    uint64_t r=call(M,"?put@?$num_put@_WU?$char_traits@_W@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAV?$basic_ios@_WU?$char_traits@_W@std@@@2@_W_J@Z",facet,ret,sb,ios_at);
     CHECK(r==ret);
     uint64_t it=0; guest_read(ctx,ret,it); CHECK(it==sb);
     uint64_t pb=0,pp=0; guest_read(ctx,sb+0x10,pb); guest_read(ctx,sb+0x30,pp);
     CHECK(pb!=0 && pp-pb==6);
     uint16_t w0=0; guest_read(ctx,pb,w0); CHECK(w0=='4');
+  }
+  // Mega-audit: ios/buf/facet vtables 128 slots, std-stream sb
+  // inside its row (was overlapping next stream), grouping
+  // hidden-return string valid empty SSO.
+  {
+    extern "C" uint64_t recomp_data_import(const char*, const char*);
+    uint64_t iv=recomp_data_import("msvcp140.dll","??_7?$basic_ios@_WU?$char_traits@_W@std@@@std@@6B@");
+    uint64_t bv=recomp_data_import("msvcp140.dll","??_7?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@6B@");
+    uint64_t s0=0,s100=0; std::memcpy(&s0,(void*)(uintptr_t)iv,8);
+    std::memcpy(&s100,(void*)(uintptr_t)(iv+100*8),8); CHECK(s100==s0);
+    std::memcpy(&s0,(void*)(uintptr_t)(bv+3*8),8);
+    std::memcpy(&s100,(void*)(uintptr_t)(bv+100*8),8); CHECK(s100!=0);
+    uint64_t cout_=recomp_data_import("msvcp140.dll","?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A");
+    uint64_t cerr_=recomp_data_import("msvcp140.dll","?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A");
+    CHECK(cerr_-cout_>=0x200);
+    const uint64_t ret=0x12000; std::memset(ctx.mem+ret,0xAB,32);
+    call(M,"?put@?$num_put@_WU?$char_traits@_W@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAV?$basic_ios@_WU?$char_traits@_W@std@@@2@_W_J@Z",0,ret,0,0);
+    uint64_t cap=0; guest_read(ctx,ret+24,cap); CHECK(cap==15);
   }
   std::printf("[shim-batch2] %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;

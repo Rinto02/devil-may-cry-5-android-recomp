@@ -46,7 +46,7 @@ Ios& ios(uint64_t self) {
 uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
   if (!size) return 0;
   if (c.identity_mem) {  // guest VA == host VA: host heap is guest heap
-    void* p = std::calloc(1, (size_t)size);
+    void* p = std::calloc(1, (size_t)size + 256);  // zero slack: field/slot over-read stays in-object
     return (uint64_t)(uintptr_t)p;
   }
   if (!c.mem) return 0;
@@ -71,18 +71,23 @@ uint64_t synth(const char* name) {
   return recomp_synthetic_import
              ? recomp_synthetic_import("msvcp140.dll", name) : 0;
 }
-int32_t g_ostream_vbtable[2] = {0, 8};
-int32_t g_istream_vbtable[2] = {0, 16};
-uint64_t g_ios_vtbl[16] = {};
-uint64_t g_buf_vtbl[32] = {};
-uint64_t g_locale_obj[8] = {};
-uint64_t g_locimp[16] = {};
-uint64_t g_facetvec[64] = {};
-uint64_t g_facet_obj[16] = {};
-uint64_t g_facet_objs[64][16] = {};
-uint64_t g_facet_vtbl[64] = {};
+// Mega-audit: EVERY shim vtable/object oversized with zero slack.
+// A guest virtual slot or field read past a shim table must land in
+// our zero/generic slack, never adjacent host globals (dispatch
+// #268 garbage target) or the next static object (std streams:
+// sb at +0x100 overlapped the next 0x100-byte stream row).
+int32_t g_ostream_vbtable[16] = {0, 8};
+int32_t g_istream_vbtable[16] = {0, 16};
+uint64_t g_ios_vtbl[128] = {};
+uint64_t g_buf_vtbl[128] = {};
+uint64_t g_locale_obj[64] = {};
+uint64_t g_locimp[64] = {};
+uint64_t g_facetvec[128] = {};
+uint64_t g_facet_obj[64] = {};
+uint64_t g_facet_objs[128][64] = {};
+uint64_t g_facet_vtbl[128] = {};
 void s_facet_generic(GuestCtx& c);
-int32_t g_vb_pool[64][2] = {};
+int32_t g_vb_pool[8192][16] = {};  // never wrap-reuse a live vbtable
 int g_vb_pool_next = 0;
 uint64_t g_last_ios_ctor = 0;  // virtual-base basic_ios constructed first
 bool g_tables_init = false;
@@ -127,7 +132,7 @@ void init_tables() {
   // (num_put/num_get do_* overloads, ctype do_* family) and give
   // facet objects room for _Refs/_Plocale fields guest code touches,
   // so no slot/field read lands outside our tables.
-  for (int i = 0; i < 64; i++) {
+  for (int i = 0; i < 128; i++) {
     g_facet_objs[i][0] = (uint64_t)(uintptr_t)g_facet_vtbl;
     g_facet_objs[i][1] = 0x7fffffff;  // _Refs: never decref to zero
     g_facet_objs[i][2] = (uint64_t)(uintptr_t)g_locale_obj;
@@ -142,7 +147,9 @@ void init_tables() {
   // +0x10) left [locale+8]=0 -> fault_addr=0x18. Fill every offset a
   // guest reader may use so locale/Locimp are interchangeable:
   // locale+0/+8 = Locimp; Locimp+8/+0x10 = facetvec, +0x18 = count.
-  g_locimp[0] = 0x7fffffff;  // refcount-ish
+  g_locimp[0] = (uint64_t)(uintptr_t)g_facet_vtbl;  // _Locimp is polymorphic: guest calls [[_Ptr]+0x10]
+  g_locimp[4] = 0x7fffffff;  // _Refs slack
+  g_locimp[5] = 0x7fffffff;  // _Catmask slack
   g_locimp[1] = (uint64_t)(uintptr_t)g_facetvec;
   g_locimp[2] = (uint64_t)(uintptr_t)g_facetvec;  // _Facetvec +0x10
   g_locimp[3] = 64;                               // _Facetcount +0x18
@@ -321,7 +328,7 @@ uint64_t stream_ios_guest(GuestCtx& c, uint64_t self, bool most_derived,
   // +0x1b8 from the next istream) is never reused here.
   if (!vbptr && g_last_ios_ctor > self && g_last_ios_ctor - self <= 0x200 &&
       g_last_ios_ctor != sb && (sb < self || sb < g_last_ios_ctor)) {
-    int slot = g_vb_pool_next++ & 63;
+    int slot = g_vb_pool_next < 8192 ? g_vb_pool_next++ : 8191;
     g_vb_pool[slot][0] = 0;
     g_vb_pool[slot][1] = (int32_t)(g_last_ios_ctor - self);
     wr64g(c, self, (uint64_t)(uintptr_t)g_vb_pool[slot]);
@@ -616,9 +623,9 @@ void s_tie(GuestCtx& c) {
   uint64_t t = at ? rd64g(c, at + 0x50) : 0;
   c.gpr[RAX] = t ? t : ios(at).tie;
 }
-void s_getloc(GuestCtx& c) {  // locale by value: rcx=hidden ret, rdx=this
+void s_getloc(GuestCtx& c) {  // locale by value, MSVC member ABI: rcx=this, rdx=hidden retptr
   init_tables();
-  uint64_t at = ios_at_of(c, c.gpr[RDX]);
+  uint64_t at = ios_at_of(c, c.gpr[RCX]);
   uint64_t ploc = at ? rd64g(c, at + 0x40) : 0;
   // Resolve Locimp from locale object (_Ptr at +8, fallback +0);
   // ios _Ploc may itself be the dual-layout g_locale_obj.
@@ -627,9 +634,13 @@ void s_getloc(GuestCtx& c) {  // locale by value: rcx=hidden ret, rdx=this
   if (!locimp) locimp = (uint64_t)(uintptr_t)g_locimp;
   // use_facet reads [locale+8] as Locimp (dispatch #53 fault 0x18
   // when only +0 was written); write both offsets.
-  guest_write(c, c.gpr[RCX], locimp);
-  guest_write(c, c.gpr[RCX] + 8, locimp);
-  c.gpr[RAX] = c.gpr[RCX];
+  uint64_t ret = c.gpr[RDX];
+  for (int i = 0; i < 8; i++) guest_write(c, ret + i * 8, (uint64_t)0);
+  guest_write(c, ret, locimp);
+  guest_write(c, ret + 8, locimp);  // guest reads [ret+8] as _Ptr
+  guest_write(c, ret + 16, (uint64_t)(uintptr_t)g_facetvec);
+  guest_write(c, ret + 24, (uint64_t)64);
+  c.gpr[RAX] = ret;
 }
 void s_ipfx(GuestCtx& c) {  // sentry _Ipfx(bool): flush tie, true if good
   uint64_t at = ios_at_of(c, c.gpr[RCX]);
@@ -693,8 +704,14 @@ void s_extract_float(GuestCtx& c) {
 std::recursive_mutex g_lockit_mutex;
 std::unordered_map<uint64_t, int> g_lockit_held;
 void s_lockit_ctor(GuestCtx& c) {
-  g_lockit_mutex.lock();
-  std::lock_guard<std::mutex> g(g_m); g_lockit_held[c.gpr[RCX]]++;
+  // Reused stack _Lockit: a stale held count for this address would
+  // leave the recursive mutex locked after one dtor -> next ctor
+  // deadlocks. Same this cannot nest, so reset to exactly one hold.
+  bool already = false;
+  { std::lock_guard<std::mutex> g(g_m);
+    already = g_lockit_held[c.gpr[RCX]] > 0;
+    g_lockit_held[c.gpr[RCX]] = 1; }
+  if (!already) g_lockit_mutex.lock();
   c.gpr[RAX] = c.gpr[RCX];
 }
 void s_lockit_dtor(GuestCtx& c) {
@@ -793,11 +810,10 @@ void s_facet_generic(GuestCtx& c) {
   uint64_t stack1 = rd64g(c, c.gpr[RSP] + 0x28);
   uint64_t stack2 = rd64g(c, c.gpr[RSP] + 0x30);
   uint64_t stack3 = rd64g(c, c.gpr[RSP] + 0x38);
-  // MSVC x64 hidden-return ABI: num_put::put / num_get::get return a
-  // 16-byte iterator by value, so rcx=hidden retptr, rdx=facet this,
+  // MSVC x64 member UDT-return ABI (same as getloc, device-proven
+  // rcx=ios rdx=retptr): rcx=facet this, rdx=hidden retptr,
   // r8=iterator(streambuf), r9=ios (put) / iterator-end (get), stack
-  // fill+value (put) / ios+state&+value& (get). The old identification
-  // assumed rcx=this and misread every real guest facet virtual.
+  // fill+value (put) / ios+state&+value& (get).
   if (sb_shaped(c, r8) && ios_shaped(c, r9)) {  // num_put::put
     int32_t flags = ios_flags(c, r9);
     char tmp[64];
@@ -807,8 +823,8 @@ void s_facet_generic(GuestCtx& c) {
     else if (flags & 0x0400) std::snprintf(tmp, sizeof tmp, "%llo", (unsigned long long)stack2);
     else std::snprintf(tmp, sizeof tmp, "%lld", (long long)stack2);
     facet_write_text(c, r8, tmp, r9, stack1);
-    if (c.gpr[RCX]) { wr64g(c, c.gpr[RCX], r8); wr64g(c, c.gpr[RCX] + 8, 0); }
-    c.gpr[RAX] = c.gpr[RCX];
+    if (rdx) { wr64g(c, rdx, r8); wr64g(c, rdx + 8, 0); }
+    c.gpr[RAX] = rdx;
     return;
   }
   if (sb_shaped(c, r8) && ios_shaped(c, stack1)) {  // num_get::get
@@ -828,11 +844,11 @@ void s_facet_generic(GuestCtx& c) {
     buf_sync_to_guest(c, r8);
     if (text.empty()) { if (stack2) guest_write(c, stack2, (uint32_t)2); }
     else if (stack3) guest_write(c, stack3, (int64_t)std::strtoll(text.c_str(), nullptr, 10));
-    if (c.gpr[RCX]) { wr64g(c, c.gpr[RCX], r8); wr64g(c, c.gpr[RCX] + 8, 0); }
-    c.gpr[RAX] = c.gpr[RCX];
+    if (rdx) { wr64g(c, rdx, r8); wr64g(c, rdx + 8, 0); }
+    c.gpr[RAX] = rdx;
     return;
   }
-  if (sb_shaped(c, rdx) && ios_shaped(c, r8)) {  // num_put::put
+  if (sb_shaped(c, rdx) && ios_shaped(c, r8)) {  // num_put::put (legacy shape)
     int32_t flags = ios_flags(c, r8);
     char tmp[64];
     if (flags & 0x1000)  // floatfield fixed-ish: value bits are double
@@ -879,6 +895,17 @@ void s_facet_generic(GuestCtx& c) {
     }
     c.gpr[RAX] = (got & mask) ? 1 : 0;
     return;
+  }
+  // numpunct::grouping/do_grouping returns std::string by value:
+  // rcx=facet this, rdx=hidden retptr (MSVC member ABI). Leaving it untouched hands guest a stale
+  // reused-stack string object (garbage ptr/size -> crash). Write a
+  // valid empty SSO string (ptr=0,size=0,cap=15) when rcx is a
+  // plausible writable object address; decimal_point callers read
+  // only rax, which stays '.'.
+  if (rdx && !(rdx & 7) &&
+      !(rdx >= 0x140000000ULL && rdx < 0x150000000ULL)) {
+    for (int i = 0; i < 4; i++) wr64g(c, rdx + i * 8, 0);
+    wr64g(c, rdx + 24, 15);
   }
   c.gpr[RAX] = '.';  // numpunct decimal_point / harmless default
 }
@@ -1012,8 +1039,8 @@ extern "C" uint64_t recomp_data_import(const char* dll, const char* name) {
   if (d != "msvcp140.dll") return 0;
   init_tables();
   std::string n = name;
-  static uint64_t streams[8][32] = {};
-  static uint64_t ids[64] = {};
+  static uint64_t streams[8][64] = {};  // sb at +0x100 inside row
+  static uint64_t ids[64][8] = {};  // stride: guest field writes stay in-row
   static std::unordered_map<std::string, int> id_slots;
   auto stream_obj = [&](int idx, bool istream) -> uint64_t {
     uint64_t self = (uint64_t)(uintptr_t)streams[idx];
@@ -1045,7 +1072,7 @@ extern "C" uint64_t recomp_data_import(const char* dll, const char* name) {
     auto it = id_slots.find(n);
     int slot = it != id_slots.end() ? it->second
                                     : (int)id_slots.emplace(n, (int)id_slots.size() % 64).first->second;
-    return (uint64_t)(uintptr_t)&ids[slot];
+    return (uint64_t)(uintptr_t)ids[slot];
   }
   return 0;
 }

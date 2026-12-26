@@ -167,7 +167,12 @@ static int route_special(void *cpu, uint64_t target) {
  * synthetic imports, exit sentinel. Anything else is a layout bug
  * to name, never a guessed jump (rdx candidate is logged only). */
 static int target_plausible(uint64_t t) {
-    if (t >= 0x140000000ULL && t < 0x150000000ULL) return 1;
+    /* Guest code lives in .text only (RVA 0x1000..0x4511c07 for the
+     * pinned exe; allow the whole first 0x4600000). A target in
+     * .rdata/.data is a vtable/object address called directly --
+     * layout bug, guard it with the slot dump below instead of
+     * resolving a nonsense L_ symbol. */
+    if (t >= 0x140001000ULL && t < 0x144600000ULL) return 1;
     if (t >= IMPORT_BASE && t < IMPORT_END) return 1;
     if (t == EXIT_SENTINEL) return 1;
     return 0;
@@ -185,6 +190,24 @@ static void guard_target(void *cpu, uint64_t target, const char *kind) {
             (unsigned long long)g[4], (unsigned long long)g[5],
             (unsigned long long)g[6], (unsigned long long)g[7],
             (unsigned long long)g[8], (unsigned long long)g[9]);
+    /* Object/vtable forensics: dump [rax]/[rcx] and, when either
+     * points into guest .rdata (a vtable) or host tables, its first
+     * 16 slots -- settles slot-offset vs object-vs-vtable confusion
+     * (dispatch #268: rcx=guest vtable 0x14451faf8, rax=facet) in
+     * one run instead of another objdump round trip. */
+    const char *rn[2] = {"rax", "rcx"};
+    for (int r = 0; r < 2; r++) {
+        uint64_t base = g[r == 0 ? 0 : 1];
+        if (base < 0x10000ULL) continue;
+        fprintf(stderr, "checkpoint dispatch_guard %s_obj=0x%llx slots:",
+                rn[r], (unsigned long long)base);
+        for (int i = 0; i < 16; i++) {
+            uint64_t v = 0;
+            memcpy(&v, (void *)(uintptr_t)(base + i * 8), 8);
+            fprintf(stderr, " [%d]=0x%llx", i, (unsigned long long)v);
+        }
+        fprintf(stderr, "\n");
+    }
     for (int i = 0; i < 8; i++) {
         uint64_t v = 0;
         if (g[4]) memcpy(&v, (void *)(uintptr_t)(g[4] + i * 8), 8);

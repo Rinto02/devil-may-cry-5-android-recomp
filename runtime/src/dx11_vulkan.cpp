@@ -38,7 +38,7 @@ constexpr int kSlots = 160;
 uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
   if (!size) return 0;
   if (c.identity_mem) {  // guest VA == host VA: host heap is guest heap
-    void* p = std::calloc(1, (size_t)size);
+    void* p = std::calloc(1, (size_t)size + 256);  // zero slack: field/slot over-read stays in-object
     return (uint64_t)(uintptr_t)p;
   }
   if (!c.mem) return 0;
@@ -57,7 +57,7 @@ void set_field32(GuestCtx& c, uint64_t obj, uint64_t off, uint32_t v) {
 }
 uint64_t make_object(GuestCtx& c, Kind kind) {
   uint64_t vt = alloc_guest(c, kSlots * 8);
-  uint64_t obj = alloc_guest(c, 160);
+  uint64_t obj = alloc_guest(c, 512);  // slack past desc@+48
   if (!vt || !obj) return 0;
   for (int i = 0; i < kSlots; i++)
     guest_write(c, vt + i * 8, kComBase + (uint64_t)i * 16);

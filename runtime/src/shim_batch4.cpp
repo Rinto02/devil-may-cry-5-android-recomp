@@ -26,7 +26,7 @@ uint64_t sarg(GuestCtx& c, int i) {
 uint64_t alloc_g(GuestCtx& c, uint64_t n) {
   if (!n) return 0;
   if (c.identity_mem) {  // guest VA == host VA (device)
-    void* p = std::calloc(1, (size_t)n);
+    void* p = std::calloc(1, (size_t)n + 256);  // zero slack
     return (uint64_t)(uintptr_t)p;
   }
   if (!c.mem) return 0;
