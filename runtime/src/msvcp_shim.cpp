@@ -73,14 +73,14 @@ uint64_t synth(const char* name) {
 }
 int32_t g_ostream_vbtable[2] = {0, 8};
 int32_t g_istream_vbtable[2] = {0, 16};
-uint64_t g_ios_vtbl[8] = {};
-uint64_t g_buf_vtbl[16] = {};
+uint64_t g_ios_vtbl[16] = {};
+uint64_t g_buf_vtbl[32] = {};
 uint64_t g_locale_obj[8] = {};
 uint64_t g_locimp[16] = {};
 uint64_t g_facetvec[64] = {};
 uint64_t g_facet_obj[16] = {};
-uint64_t g_facet_objs[64][4] = {};
-uint64_t g_facet_vtbl[16] = {};
+uint64_t g_facet_objs[64][16] = {};
+uint64_t g_facet_vtbl[64] = {};
 void s_facet_generic(GuestCtx& c);
 int32_t g_vb_pool[64][2] = {};
 int g_vb_pool_next = 0;
@@ -119,11 +119,23 @@ void init_tables() {
   uint64_t fg = synth("?put@?$num_put@_WU?$char_traits@_W@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAV?$basic_ios@_WU?$char_traits@_W@std@@@2@_W_J@Z");
   for (auto& v : g_facet_vtbl) v = fg;
   g_facet_vtbl[0] = d;
+  // Device dispatch #268: garbage target (x86 code bytes as a qword)
+  // after _Lockit dtor in use_facet, rcx=guest wostringstream vtable
+  // 0x14451faf8, rdx=adjustor thunk 0x1424a5d34. A facet virtual slot
+  // past a 16-entry table reads adjacent host globals as a call
+  // target. Size every shim vtable well past the widest MSVC facet
+  // (num_put/num_get do_* overloads, ctype do_* family) and give
+  // facet objects room for _Refs/_Plocale fields guest code touches,
+  // so no slot/field read lands outside our tables.
   for (int i = 0; i < 64; i++) {
     g_facet_objs[i][0] = (uint64_t)(uintptr_t)g_facet_vtbl;
+    g_facet_objs[i][1] = 0x7fffffff;  // _Refs: never decref to zero
+    g_facet_objs[i][2] = (uint64_t)(uintptr_t)g_locale_obj;
     g_facetvec[i] = (uint64_t)(uintptr_t)g_facet_objs[i];
   }
   g_facet_obj[0] = (uint64_t)(uintptr_t)g_facet_vtbl;
+  g_facet_obj[1] = 0x7fffffff;
+  g_facet_obj[2] = (uint64_t)(uintptr_t)g_locale_obj;
   // Guest use_facet assembly (dispatch #53, rip 0x140042b38):
   // locale._Ptr at locale+8, then cmp id,[Locimp+0x18] (_Facetcount)
   // and _Facetvec at Locimp+0x10. Old layout (_Ptr+0, vec+8, count
@@ -780,6 +792,46 @@ void s_facet_generic(GuestCtx& c) {
   uint64_t rdx = c.gpr[RDX], r8 = c.gpr[8], r9 = c.gpr[9];
   uint64_t stack1 = rd64g(c, c.gpr[RSP] + 0x28);
   uint64_t stack2 = rd64g(c, c.gpr[RSP] + 0x30);
+  uint64_t stack3 = rd64g(c, c.gpr[RSP] + 0x38);
+  // MSVC x64 hidden-return ABI: num_put::put / num_get::get return a
+  // 16-byte iterator by value, so rcx=hidden retptr, rdx=facet this,
+  // r8=iterator(streambuf), r9=ios (put) / iterator-end (get), stack
+  // fill+value (put) / ios+state&+value& (get). The old identification
+  // assumed rcx=this and misread every real guest facet virtual.
+  if (sb_shaped(c, r8) && ios_shaped(c, r9)) {  // num_put::put
+    int32_t flags = ios_flags(c, r9);
+    char tmp[64];
+    if (flags & 0x1000)
+      std::snprintf(tmp, sizeof tmp, "%f", [&]{ double d; std::memcpy(&d,&stack2,8); return d; }());
+    else if (flags & 0x0800) std::snprintf(tmp, sizeof tmp, "%llx", (unsigned long long)stack2);
+    else if (flags & 0x0400) std::snprintf(tmp, sizeof tmp, "%llo", (unsigned long long)stack2);
+    else std::snprintf(tmp, sizeof tmp, "%lld", (long long)stack2);
+    facet_write_text(c, r8, tmp, r9, stack1);
+    if (c.gpr[RCX]) { wr64g(c, c.gpr[RCX], r8); wr64g(c, c.gpr[RCX] + 8, 0); }
+    c.gpr[RAX] = c.gpr[RCX];
+    return;
+  }
+  if (sb_shaped(c, r8) && ios_shaped(c, stack1)) {  // num_get::get
+    Buf& b = buf(r8);
+    buf_sync_from_guest(c, r8);
+    std::string text;
+    while (b.gptr && b.gptr < b.egptr) {
+      int64_t ch = -1;
+      if (b.elem == 1) { uint8_t v=0; if (guest_read(c, b.gptr, v)) ch = v; }
+      else { uint16_t v=0; if (guest_read(c, b.gptr, v)) ch = v; }
+      if (ch < 0) break;
+      if (text.empty() && ch < 128 && std::isspace((int)ch)) { b.gptr += b.elem; continue; }
+      if (!(std::isdigit((int)ch) || ch == '.' || ch == '-' || ch == '+' ||
+            ch == 'e' || ch == 'E')) break;
+      text.push_back((char)ch); b.gptr += b.elem;
+    }
+    buf_sync_to_guest(c, r8);
+    if (text.empty()) { if (stack2) guest_write(c, stack2, (uint32_t)2); }
+    else if (stack3) guest_write(c, stack3, (int64_t)std::strtoll(text.c_str(), nullptr, 10));
+    if (c.gpr[RCX]) { wr64g(c, c.gpr[RCX], r8); wr64g(c, c.gpr[RCX] + 8, 0); }
+    c.gpr[RAX] = c.gpr[RCX];
+    return;
+  }
   if (sb_shaped(c, rdx) && ios_shaped(c, r8)) {  // num_put::put
     int32_t flags = ios_flags(c, r8);
     char tmp[64];

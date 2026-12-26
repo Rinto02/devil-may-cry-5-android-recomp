@@ -159,7 +159,44 @@ static int route_special(void *cpu, uint64_t target) {
     }
     return 0;
 }
+/* Batch guard (device dispatch #268): target was a garbage qword
+ * (x86 code bytes) after _Lockit dtor in use_facet, rcx=guest
+ * vtable, rdx=adjustor thunk. A vtable slot read outside its table
+ * must stop here with full regs/stack, not dlsym a nonsense symbol
+ * and lose the caller. Plausible targets: guest image code,
+ * synthetic imports, exit sentinel. Anything else is a layout bug
+ * to name, never a guessed jump (rdx candidate is logged only). */
+static int target_plausible(uint64_t t) {
+    if (t >= 0x140000000ULL && t < 0x150000000ULL) return 1;
+    if (t >= IMPORT_BASE && t < IMPORT_END) return 1;
+    if (t == EXIT_SENTINEL) return 1;
+    return 0;
+}
+static void guard_target(void *cpu, uint64_t target, const char *kind) {
+    if (target_plausible(target)) return;
+    uint64_t *g = (uint64_t *)cpu;
+    fprintf(stderr,
+            "checkpoint FATAL dispatch_guard %s #%lu target=0x%llx "
+            "rax=0x%llx rcx=0x%llx rdx=0x%llx rbx=0x%llx rsp=0x%llx "
+            "rbp=0x%llx rsi=0x%llx rdi=0x%llx r8=0x%llx r9=0x%llx\n",
+            kind, g_dispatch_count, (unsigned long long)target,
+            (unsigned long long)g[0], (unsigned long long)g[1],
+            (unsigned long long)g[2], (unsigned long long)g[3],
+            (unsigned long long)g[4], (unsigned long long)g[5],
+            (unsigned long long)g[6], (unsigned long long)g[7],
+            (unsigned long long)g[8], (unsigned long long)g[9]);
+    for (int i = 0; i < 8; i++) {
+        uint64_t v = 0;
+        if (g[4]) memcpy(&v, (void *)(uintptr_t)(g[4] + i * 8), 8);
+        fprintf(stderr, "checkpoint dispatch_guard stack[%d]=0x%llx%s\n",
+                i, (unsigned long long)v,
+                target_plausible(v) ? " plausible" : "");
+    }
+    fflush(stderr);
+    abort();
+}
 void dispatch(void *cpu, uint64_t target) {
+    guard_target(cpu, target, "dispatch");
     g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
     /* cpu rip (offset 128) is only updated by generated code at call
      * sites, so a fault inside a shim reported a stale guest_rip
@@ -184,6 +221,7 @@ int recomp_run_entry(void *fn, void *cpu) {
 }
 
 void dispatch_jmp(void *cpu, uint64_t target) {
+    guard_target(cpu, target, "dispatch_jmp");
     g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
     ((uint64_t *)cpu)[16] = target;
     if (route_special(cpu, target)) return;

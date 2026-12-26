@@ -423,3 +423,20 @@ dispatch stamps cpu.rip=target (fault guest_rip was stale), import
 adapter rip=return address on normal return, explicit ctx.rip
 (longjmp) wins. Host: shim_batch2 138 checks + batch1/3/4 + link
 mock (rip assert) PASS. Device rerun pending (link only).
+
+## 2026-12-26 facet vtable guard batch (dispatch #268 garbage target)
+Device: dispatch #268 target=0x4857102474894808 (x86 code bytes as a
+qword) after _Lockit dtor in use_facet, rcx=guest wostringstream
+vtable 0x14451faf8, rdx=adjustor thunk 0x1424a5d34, rax=facet.
+Audit: shim facet vtable had 16 slots and facet objects 4 qwords; a
+virtual slot/field past the table reads adjacent host globals as a
+call target. Batch: facet vtable 64 slots (all generic), facet
+objects 16 qwords with _Refs/_Plocale fields, streambuf vtable 32,
+ios vtable 16. Facet generic now also speaks the MSVC hidden-return
+ABI (rcx=retptr, rdx=facet, r8=iterator sb, r9=ios/end, stack
+fill+value / ios+state+value) for num_put::put and num_get::get,
+writing the 16-byte iterator result. Dispatch guard: implausible
+target (not guest image / synthetic import / sentinel) aborts with
+full regs + stack dump naming the layout bug, never a guessed jump.
+Host: shim_batch2 144 checks + batch1/3/4 + link mock PASS.
+Device rerun pending (link only); D4/title not claimed.

@@ -344,6 +344,37 @@ int main() {
     call(M,"?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z",sb,loc);
     uint64_t pl=0; guest_read(ctx,sb+0x60,pl); CHECK(pl==loc);
   }
+  // Facet vtable width + hidden-return num_put ABI (dispatch #268:
+  // garbage target after _Lockit dtor; slot past a 16-entry facet
+  // table read adjacent globals). Every slot to 63 must hold the
+  // same generic entry, and rcx=retptr/rdx=facet/r8=sb/r9=ios with
+  // stack fill+value must write text + iterator {sb,0}.
+  {
+    const uint64_t os=0x11000, sb=os+8, ios_at=os+0x88, ret=os+0x180;
+    std::memset(ctx.mem+os,0,0x200);
+    call(M,"??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",ios_at);
+    call(M,"??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z",os,sb,1);
+    call(M,"??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",sb);
+    uint64_t loc=call(M,"?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ");
+    uint64_t vec=0; std::memcpy(&vec,(void*)(uintptr_t)(loc+0x10),8);
+    uint64_t facet=0; std::memcpy(&facet,(void*)(uintptr_t)(vec+8),8);
+    uint64_t vtbl=0; std::memcpy(&vtbl,(void*)(uintptr_t)facet,8);
+    uint64_t slot3=0,slot40=0,slot63=0;
+    std::memcpy(&slot3,(void*)(uintptr_t)(vtbl+3*8),8);
+    std::memcpy(&slot40,(void*)(uintptr_t)(vtbl+40*8),8);
+    std::memcpy(&slot63,(void*)(uintptr_t)(vtbl+63*8),8);
+    CHECK(slot40==slot3 && slot63==slot3);
+    uint64_t refs=0; std::memcpy(&refs,(void*)(uintptr_t)(facet+8),8);
+    CHECK(refs>0x1000000);
+    guest_write(ctx,ctx.gpr[RSP]+0x28,(uint64_t)' ');
+    guest_write(ctx,ctx.gpr[RSP]+0x30,(uint64_t)(int64_t)456);
+    uint64_t r=call(M,"?put@?$num_put@_WU?$char_traits@_W@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAV?$basic_ios@_WU?$char_traits@_W@std@@@2@_W_J@Z",ret,facet,sb,ios_at);
+    CHECK(r==ret);
+    uint64_t it=0; guest_read(ctx,ret,it); CHECK(it==sb);
+    uint64_t pb=0,pp=0; guest_read(ctx,sb+0x10,pb); guest_read(ctx,sb+0x30,pp);
+    CHECK(pb!=0 && pp-pb==6);
+    uint16_t w0=0; guest_read(ctx,pb,w0); CHECK(w0=='4');
+  }
   std::printf("[shim-batch2] %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }
