@@ -5,6 +5,38 @@
 # generated code/objects/lib stay on device.
 # Usage: bash tools/link_entry.sh   (ENTRY_CALL=1 to attempt call)
 set -uo pipefail
+# Indirect/mid closure automation: a computed jump target that is
+# not a literal in generated C (dispatch 2611162 -> 0x14251067b)
+# cannot be closed by the supplement literal scan. Harvest it,
+# supplement-lift it (tail-entry alias when mid-function), relink
+# and rerun -- all in this one command, up to AUTO_CLOSURE_ROUNDS
+# (default 24). Stops on any other fault, on stagnation (same
+# target twice), or when EXE is unset. AUTO_CLOSURE=0 disables.
+if [ "${AUTO_CLOSURE:-1}" != "0" ] && [ -z "${_AUTO_CLOSURE_INNER:-}" ] \
+   && [ -n "${ENTRY_CALL:-}" ] && [ -n "${EXE:-}" ]; then
+  _OUT="${LIFT_OUT:-$HOME/dmc5-lift-local}"
+  mkdir -p "$_OUT/link-logs"
+  _seen=""
+  for _round in $(seq 1 "${AUTO_CLOSURE_ROUNDS:-24}"); do
+    _AUTO_CLOSURE_INNER=1 bash "$0" "$@"
+    _tgt=$(grep -oE 'unresolved dispatch(_jmp)? target=0x[0-9a-fA-F]+' \
+             "$_OUT/link-logs/entry.log" 2>/dev/null | tail -1 | \
+             grep -oE '0x[0-9a-fA-F]+$')
+    [ -n "$_tgt" ] || break
+    case " $_seen " in *" $_tgt "*)
+      echo "auto-closure STOP: $_tgt still unresolved after supplement (stagnation)"
+      break;; esac
+    _seen="$_seen $_tgt"
+    echo "auto-closure round $_round: unresolved $_tgt -> supplement lift + relink + rerun"
+    grep -qix "$_tgt" "$_OUT/unresolved-targets.txt" 2>/dev/null || \
+      echo "$_tgt" >> "$_OUT/unresolved-targets.txt"
+    if ! bash "$(dirname "$0")/supplement_lift.sh" "$EXE"; then
+      echo "auto-closure STOP: supplement failed for $_tgt"
+      break
+    fi
+  done
+  exit 0
+fi
 OUT="${LIFT_OUT:-$HOME/dmc5-lift-local}"
 OBJ="$OUT/obj"; GEN="$OUT/generated"; LOG="$OUT/link-logs"
 mkdir -p "$LOG"

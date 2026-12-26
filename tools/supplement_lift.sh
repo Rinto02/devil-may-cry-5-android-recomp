@@ -99,6 +99,22 @@ for cf in glob.glob(os.path.join(out, 'generated', '*.c')):
 targets.add(0x144494c50)
 for x in os.environ.get('EXTRA_TARGETS', '').split():
     targets.add(int(x, 16))
+# Runtime-harvested indirect/mid targets: computed jumps (jump
+# tables, vtable-ish thunks) never appear as literals in generated
+# C, so literal scan alone cannot close them (dispatch 2611162 ->
+# 0x14251067b). link_entry.sh appends every unresolved target to
+# unresolved-targets.txt and auto-reruns this script; also parse
+# the entry log directly so a manual supplement run harvests too.
+_harv = os.path.join(out, 'unresolved-targets.txt')
+if os.path.exists(_harv):
+    for tok in open(_harv, errors='ignore').read().split():
+        try: targets.add(int(tok, 16))
+        except ValueError: pass
+_elog = os.path.join(out, 'link-logs', 'entry.log')
+if os.path.exists(_elog):
+    for m in re.finditer(r'unresolved dispatch(?:_jmp)? target=(0x[0-9a-fA-F]+)',
+                         open(_elog, errors='ignore').read()):
+        targets.add(int(m.group(1), 16))
 defined = set()
 nm = subprocess.run(['nm', '-g', '--defined-only'] +
                     sorted(glob.glob(os.path.join(out, 'obj', '*.o'))),
