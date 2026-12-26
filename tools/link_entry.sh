@@ -5,6 +5,19 @@
 # generated code/objects/lib stay on device.
 # Usage: bash tools/link_entry.sh   (ENTRY_CALL=1 to attempt call)
 set -uo pipefail
+# Player's own game folder (pak files): GAME_DIR env wins; default
+# is his on-device layout (exe + pak together there). Without it
+# pak lookup fell to guest_fs and timed out (harness_rc=124) after
+# window create on re_chunk_000.pak INVALID.
+GAME_DIR="${GAME_DIR:-/sdcard/Download/Maglev/DevilMayCry5}"
+export GAME_DIR
+if [ -f "$GAME_DIR/re_chunk_000.pak" ]; then _pak=1; else _pak=0; fi
+# Exe lives in the same folder: default EXE from GAME_DIR when unset
+# (explicit EXE= still wins); all game files track from that folder.
+if [ -z "${EXE:-}" ] && [ -f "$GAME_DIR/DevilMayCry5.exe" ]; then
+  EXE="$GAME_DIR/DevilMayCry5.exe"; export EXE
+fi
+echo "checkpoint game_dir=$GAME_DIR pak_present=$_pak exe=${EXE:-unset}"
 # Indirect/mid closure automation: a computed jump target that is
 # not a literal in generated C (dispatch 2611162 -> 0x14251067b)
 # cannot be closed by the supplement literal scan. Harvest it,
@@ -217,7 +230,7 @@ fi
 if [ $LINK_RC -eq 0 ] && [ -x "$LOG/harness" ]; then
   CANDS=$(grep -oiE "[A-Za-z_][A-Za-z0-9_]*$ENTRY_RVA[A-Za-z0-9_]*" "$LOG/defined.txt" | sort -u | head -5)
   echo "entry candidates: ${CANDS:-none}"
-  timeout "${ENTRY_TIMEOUT:-15}" "$LOG/harness" "$OUT/libdmc5gen.so" $CANDS > "$LOG/entry.log" 2>&1
+  timeout "${ENTRY_TIMEOUT:-60}" "$LOG/harness" "$OUT/libdmc5gen.so" $CANDS > "$LOG/entry.log" 2>&1
   HARNESS_RC=$?
   cat "$LOG/entry.log"
 fi

@@ -165,6 +165,40 @@ int main() {
   CHECK(std::memcmp(ctx.mem+C,"/Wwise/Test\n",12)==0);
   CHECK(call(K,"CloseHandle",afh)==1);
   unsetenv("EXE");
+  // GAME_DIR pak category: pak in game folder (not guest root, not
+  // exe dir), case-insensitive component, guest-absolute install
+  // prefix stripped, 64-bit size/seek past 2GB via sparse file.
+  std::system("mkdir -p /tmp/dmc5rt-game-dir && "
+              "printf 'PAKDATA!' > /tmp/dmc5rt-game-dir/re_chunk_000.pak");
+  setenv("GAME_DIR", "/tmp/dmc5rt-game-dir", 1);
+  put16(A,"re_chunk_000.pak");
+  stack(0,3); stack(1,0x80); stack(2,0);
+  uint64_t pfh = call(K,"CreateFileW",A,0x80000000ull,0,0);
+  CHECK(pfh!=~0ull && pfh!=0);
+  std::memset(ctx.mem+C,0,16);
+  stack(0,0);  // no OVERLAPPED
+  CHECK(call(K,"ReadFile",pfh,C,8,E)==1);
+  CHECK(std::memcmp(ctx.mem+C,"PAKDATA!",8)==0);
+  CHECK(call(K,"CloseHandle",pfh)==1);
+  put16(A,"C:\\Games\\DevilMayCry5\\RE_CHUNK_000.PAK");
+  stack(0,3); stack(1,0x80); stack(2,0);
+  pfh = call(K,"CreateFileW",A,0x80000000ull,0,0);
+  CHECK(pfh!=~0ull && pfh!=0);
+  CHECK(call(K,"GetFileSize",pfh,0)==8);
+  CHECK(call(K,"CloseHandle",pfh)==1);
+  std::system("truncate -s 3000000000 /tmp/dmc5rt-game-dir/big.pak");
+  put16(A,"big.pak");
+  stack(0,3); stack(1,0x80); stack(2,0);
+  pfh = call(K,"CreateFileW",A,0x80000000ull,0,0);
+  CHECK(pfh!=~0ull && pfh!=0);
+  int64_t bigsz=0;
+  CHECK(call(K,"GetFileSizeEx",pfh,E)==1);
+  guest_read(ctx,E,bigsz); CHECK(bigsz==3000000000ll);
+  guest_write(ctx,E,(int32_t)(2999999992ull>>32));
+  CHECK(call(K,"SetFilePointer",pfh,(uint32_t)2999999992ull,E,0)==
+        (uint32_t)2999999992ull);
+  CHECK(call(K,"CloseHandle",pfh)==1);
+  unsetenv("GAME_DIR");
   // FindFirst/Next
   put16(A,"save\\*.dat");
   uint64_t find = call(K,"FindFirstFileW",A,D);

@@ -370,13 +370,21 @@ void load_library_impl(GuestCtx& c, const std::string& raw) {
     if (leaf == "steam_api64.dll") {
       // Presence only: the real DLL entry is never executed (it
       // crashed the lazy-JIT route); SteamAPI_* stay offline shims.
-      const char* dirs[] = {"guest_fs/steam_api64.dll",
-                            "/sdcard/Download/steam_api64.dll"};
       bool present = false;
-      for (const char* d : dirs) {
-        FILE* f = std::fopen(d, "rb");
+      for (const char* var : {"GAME_DIR", "DMC5RT_GAME_DIR",
+                              "DMC5RT_EXE_DIR"}) {
+        const char* d = std::getenv(var);
+        if (!d || !*d) continue;
+        std::string cand = std::string(d) + "/steam_api64.dll";
+        FILE* f = std::fopen(cand.c_str(), "rb");
         if (f) { present = true; std::fclose(f); break; }
       }
+      if (!present)
+        for (const char* d : {"guest_fs/steam_api64.dll",
+                              "/sdcard/Download/steam_api64.dll"}) {
+          FILE* f = std::fopen(d, "rb");
+          if (f) { present = true; std::fclose(f); break; }
+        }
       std::fprintf(stderr,
                    "checkpoint steam dll_present=%d entry_executed=0\n",
                    present ? 1 : 0);
@@ -982,36 +990,89 @@ std::filesystem::path guest_root() {
   return env && *env ? std::filesystem::path(env)
                      : std::filesystem::path("guest_fs");
 }
+// Read candidates in order: writable guest root (saves/config the
+// guest wrote), then the player's own game folder (GAME_DIR /
+// DMC5RT_GAME_DIR -- pak files live there, NOT beside the copied
+// exe in Download; window-created run timed out on
+// re_chunk_000.pak INVALID under guest_fs), then exe dir
+// (DMC5RT_EXE_DIR / $EXE parent, dispatch #994 runtime.args).
+std::vector<std::filesystem::path> read_candidates() {
+  std::vector<std::filesystem::path> dirs{guest_root()};
+  for (const char* var : {"GAME_DIR", "DMC5RT_GAME_DIR",
+                          "DMC5RT_EXE_DIR"}) {
+    const char* d = std::getenv(var);
+    if (d && *d) dirs.emplace_back(d);
+  }
+  if (const char* exe = std::getenv("EXE"); exe && *exe) {
+    auto parent = std::filesystem::path(exe).parent_path();
+    if (!parent.empty()) dirs.push_back(parent);
+  }
+  return dirs;
+}
+bool iequals(const std::string& a, const std::string& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); i++)
+    if (std::tolower((uint8_t)a[i]) != std::tolower((uint8_t)b[i]))
+      return false;
+  return true;
+}
+// Windows paths are case-insensitive; the copied game folder may
+// differ in case per component. Walk component-wise, exact first.
+std::filesystem::path resolve_case_insensitive(
+    const std::filesystem::path& base, const std::filesystem::path& rel) {
+  std::filesystem::path cur = base;
+  std::error_code ec;
+  for (const auto& part : rel) {
+    std::filesystem::path exact = cur / part;
+    if (std::filesystem::exists(exact, ec)) { cur = exact; continue; }
+    bool found = false;
+    if (std::filesystem::is_directory(cur, ec)) {
+      for (auto& e : std::filesystem::directory_iterator(cur, ec)) {
+        if (iequals(e.path().filename().string(), part.string())) {
+          cur = e.path(); found = true; break;
+        }
+      }
+    }
+    if (!found) return {};
+  }
+  return cur;
+}
 std::filesystem::path translate_path(const std::string& raw) {
   std::string p = raw;
   for (char& ch : p) if (ch == '\\') ch = '/';
-  if (p.size() >= 2 && p[1] == ':') p = p.substr(2);       // drive letter
   if (p.rfind("//?/", 0) == 0) p = p.substr(4);
+  if (p.size() >= 2 && p[1] == ':') p = p.substr(2);       // drive letter
   std::filesystem::path rel;
-  std::filesystem::path raw_path(p);
-  for (const auto& part : raw_path) {
+  for (const auto& part : std::filesystem::path(p)) {
     std::string s = part.string();
     if (s == "/" || s == "." || s.empty()) continue;
     if (s == "..") { rel = rel.parent_path(); continue; }  // clamp at root
     rel /= part;
   }
-  std::filesystem::path under_root = guest_root() / rel;
-  std::error_code ec;
-  if (std::filesystem::exists(under_root, ec)) return under_root;
-  // Read fallback: game files live beside the exe (device dispatch
-  // #994: configs\runtime.args not found under ./guest_fs, guest fell
-  // back to embedded defaults with a null slot 0). Writes still go
-  // to guest_root: only an existing exe-dir file is returned here.
-  const char* exe_dir = std::getenv("DMC5RT_EXE_DIR");
-  std::filesystem::path dir;
-  if (exe_dir && *exe_dir) dir = exe_dir;
-  else if (const char* exe = std::getenv("EXE"); exe && *exe)
-    dir = std::filesystem::path(exe).parent_path();
-  if (!dir.empty()) {
-    std::filesystem::path beside = dir / rel;
-    if (std::filesystem::exists(beside, ec)) return beside;
+  // Guest-absolute install path C:\Games\DevilMayCry5\<file> maps to
+  // <file> inside the game folder, not Games/DevilMayCry5/<file>.
+  {
+    std::vector<std::string> parts;
+    for (const auto& part : rel) parts.push_back(part.string());
+    if (parts.size() > 2 && iequals(parts[0], "Games") &&
+        iequals(parts[1], "DevilMayCry5")) {
+      std::filesystem::path stripped;
+      for (size_t i = 2; i < parts.size(); i++) stripped /= parts[i];
+      rel = stripped;
+    }
   }
-  return under_root;
+  std::error_code ec;
+  for (const auto& dir : read_candidates()) {
+    std::filesystem::path cand = rel.empty() ? dir : dir / rel;
+    if (std::filesystem::exists(cand, ec)) return cand;
+    if (!rel.empty()) {
+      auto ci = resolve_case_insensitive(dir, rel);
+      if (!ci.empty() && std::filesystem::exists(ci, ec)) return ci;
+    }
+  }
+  // Not found anywhere: writes/new files go to the guest root,
+  // never into the player's game folder.
+  return guest_root() / rel;
 }
 // Bounded file forensics: device #994 scan ran over 103 wide-string
 // entries (first null) split from a buffer whose source was unknown.
@@ -1055,11 +1116,33 @@ std::shared_ptr<FileObj> file_at(uint64_t h) {
   return it == g_files.end() ? nullptr : it->second;
 }
 uint64_t file_size_of(std::FILE* f) {
+#if defined(__unix__) || defined(__ANDROID__)
+  off_t cur = fseeko(f, 0, SEEK_CUR) == 0 ? ftello(f) : 0;
+  if (fseeko(f, 0, SEEK_END) != 0) return 0;
+  off_t end = ftello(f);
+  fseeko(f, cur, SEEK_SET);
+  return end < 0 ? 0 : (uint64_t)end;
+#else
   long cur = std::ftell(f);
   std::fseek(f, 0, SEEK_END);
   long end = std::ftell(f);
   std::fseek(f, cur, SEEK_SET);
   return end < 0 ? 0 : (uint64_t)end;
+#endif
+}
+bool file_seek64(std::FILE* f, int64_t off, int whence) {
+#if defined(__unix__) || defined(__ANDROID__)
+  return fseeko(f, (off_t)off, whence) == 0;
+#else
+  return std::fseek(f, (long)off, whence) == 0;
+#endif
+}
+int64_t file_tell64(std::FILE* f) {
+#if defined(__unix__) || defined(__ANDROID__)
+  return (int64_t)ftello(f);
+#else
+  return std::ftell(f);
+#endif
 }
 void s_create_file_w(GuestCtx& c) {
   // (name, access, share, security, disposition, flags, template)
@@ -1122,12 +1205,12 @@ void s_read_file(GuestCtx& c) {  // (handle, buffer, bytes, readOut, overlapped)
     uint32_t lo = 0, hi = 0;
     guest_read(c, overlapped + 16, lo);
     guest_read(c, overlapped + 20, hi);
-    std::fseek(o->f, (long)(((uint64_t)hi << 32) | lo), SEEK_SET);
+    file_seek64(o->f, (int64_t)(((uint64_t)hi << 32) | lo), SEEK_SET);
   }
   size_t got = want ? std::fread(c.mem + c.gpr[RDX], 1, want, o->f) : 0;
   if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)got);
   if (overlapped) {
-    int64_t pos = std::ftell(o->f);
+    int64_t pos = file_tell64(o->f);
     guest_write(c, overlapped + 16, (uint32_t)pos);
     guest_write(c, overlapped + 20, (uint32_t)((uint64_t)pos >> 32));
   }
@@ -1152,7 +1235,7 @@ void s_write_file(GuestCtx& c) {
     uint32_t lo = 0, hi = 0;
     guest_read(c, overlapped + 16, lo);
     guest_read(c, overlapped + 20, hi);
-    std::fseek(o->f, (long)(((uint64_t)hi << 32) | lo), SEEK_SET);
+    file_seek64(o->f, (int64_t)(((uint64_t)hi << 32) | lo), SEEK_SET);
   }
   size_t put = want ? std::fwrite(c.mem + c.gpr[RDX], 1, want, o->f) : 0;
   std::fflush(o->f);
@@ -1168,10 +1251,10 @@ void s_set_file_pointer(GuestCtx& c) {  // (handle, distLow, distHigh*, method)
     dist = (int64_t)(((uint64_t)(uint32_t)hi << 32) | (uint32_t)dist);
   }
   int whence = c.gpr[9] == 1 ? SEEK_CUR : c.gpr[9] == 2 ? SEEK_END : SEEK_SET;
-  if (std::fseek(o->f, (long)dist, whence) != 0) {
+  if (!file_seek64(o->f, dist, whence)) {
     set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0xffffffffull; return;
   }
-  int64_t pos = std::ftell(o->f);
+  int64_t pos = file_tell64(o->f);
   if (c.gpr[8]) guest_write(c, c.gpr[8], (int32_t)(pos >> 32));
   c.gpr[RAX] = (uint32_t)pos;
 }
