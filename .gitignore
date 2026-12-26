@@ -19,3 +19,10 @@ game/
 saves/
 shader-cache/
 __pycache__/
+
+# Local census / IAT address maps from player's own copy — never commit
+census.json
+census-rerun.json
+dmc5-iat-refs.json
+dmc5-iat-functions.json
+docs/iat-function-map.json

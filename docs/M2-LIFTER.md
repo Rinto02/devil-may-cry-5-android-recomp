@@ -166,7 +166,8 @@ The pinned executable's IAT reference report identifies these USER32 callsites:
 | `RegisterDeviceNotificationW` | 2 | 2 |
 | `UnregisterDeviceNotification` | 2 | 2 |
 
-The counts are from `dmc5-iat-functions.json`; attribution is by containing
+The counts are from a locally generated IAT map (untracked, see
+`docs/IAT-FUNCTION-MAP.md`); attribution is by containing
 `.pdata` function range and is not a semantic proof that each call executes.
 
 The runtime now registers all seven imports. It models virtual keyboard and

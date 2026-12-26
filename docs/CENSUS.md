@@ -44,7 +44,7 @@ scan; `--max-insns N` caps it for a quick smoke run.
 
 ## Raw Input callsite follow-up
 
-The committed `dmc5-iat-refs.json` records Raw Input IAT reference RVAs, but it does not contain executable instructions or argument values. To refresh the callsite map on the machine holding the player's own pinned executable, run:
+`dmc5-iat-refs.json` (Raw Input IAT reference RVAs) is generated locally and never committed — game-derived address maps were purged from history 2026-12-26. To build the callsite map on the machine holding the player's own pinned executable, run:
 
 ```sh
 python3 tools/census.py /path/to/DevilMayCry5.exe --no-insns --iat-refs > dmc5-iat-refs.json
@@ -54,10 +54,11 @@ The `iat_references.references[]` rows include each matched IAT reference instru
 
 ## Real executable metadata (pinned build)
 
-The first metadata-only report is committed as
-[`census-real-exe.json`](../census-real-exe.json). It was generated from
-the player's own `DevilMayCry5.exe` with `--no-insns`; it contains no
-executable bytes or game assets.
+A stripped metadata report is committed as
+[`census-real-exe.json`](../census-real-exe.json): file identity plus
+imported API names only. The full census (sections, directories, exports,
+debug, IAT references) is regenerated locally from the player's own copy
+and must not be committed.
 
 | Identity / PE field | Measured value |
 |---|---:|

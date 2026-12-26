@@ -3,7 +3,7 @@
 Do NOT send the exe. Send only the four `.txt` outputs + the census
 JSON + the sha256 line. Image base `0x140000000`; ranges below are
 VA = base + RVA. End RVA is the next attributed .pdata function start
-from `docs/iat-function-map.json` — an upper bound, not a proven
+from the locally generated IAT map (untracked) — an upper bound, not a proven
 function end; that is exactly what the disassembly will settle.
 
 | # | Purpose | Start VA (RVA) | End VA (RVA) | Why this one |
