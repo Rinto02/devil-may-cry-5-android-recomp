@@ -321,9 +321,9 @@ int main() {
   put16(A, u"setupapi.dll");
   CHECK(call(K32, "GetModuleHandleW", A) != 0);
   // Zero-count copies with null dst are no-ops (dispatch 5341 memmove)
-  CHECK(call("vcruntime140.dll", "memmove", 0, A, 0) == 0);
-  CHECK(call("vcruntime140.dll", "memcpy", 0, 0, 0) == 0);
-  CHECK(call("vcruntime140.dll", "memset", 0, 0x41, 0) == 0);
+  CHECK(call("vcruntime140.dll", "memmove", 0, A, 0) != 0);  // scratch, caller derefs return
+  CHECK(call("vcruntime140.dll", "memcpy", 0, 0, 0) != 0);
+  CHECK(call("vcruntime140.dll", "memset", 0, 0x41, 0) != 0);
   put16(A, u"no-such-module.dll");
   CHECK(call(K32, "GetModuleHandleW", A) == 0 &&
         call(K32, "GetLastError") == 126);

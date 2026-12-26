@@ -237,9 +237,14 @@ static bool gcopy(GuestCtx& c, uint64_t d, uint64_t src, uint64_t n) {
   if (!guest_range(c, d, (size_t)n) || !guest_range(c, src, (size_t)n)) return false;
   std::memmove(c.mem + d, c.mem + src, (size_t)n); return true;
 }
-static void s_memcpy(GuestCtx& c) { c.gpr[RAX] = gcopy(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8]) ? c.gpr[RCX] : 0; }
+static void s_memcpy(GuestCtx& c) {
+  // Null dst + zero count: caller dereferences the return (dispatch
+  // 5343 mov [rsp+rbx+0x20]); hand back writable scratch, not null.
+  if (!c.gpr[8] && !c.gpr[RCX]) { c.gpr[RAX] = alloc_guest(c, 64); return; }
+  c.gpr[RAX] = gcopy(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8]) ? c.gpr[RCX] : 0;
+}
 static void s_memset(GuestCtx& c) {
-  if (!c.gpr[8]) { c.gpr[RAX] = c.gpr[RCX]; return; }  // memset(NULL, v, 0) no-op
+  if (!c.gpr[8]) { c.gpr[RAX] = c.gpr[RCX] ? c.gpr[RCX] : alloc_guest(c, 64); return; }
   if (!guest_range(c, c.gpr[RCX], (size_t)c.gpr[8])) { c.gpr[RAX] = 0; return; }
   std::memset(c.mem + c.gpr[RCX], (int)c.gpr[RDX], (size_t)c.gpr[8]);
   c.gpr[RAX] = c.gpr[RCX];

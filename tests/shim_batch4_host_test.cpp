@@ -146,14 +146,28 @@ int main() {
   // HID/Setup/IPHLP/MF/DInput/D3D12/OLE honest errors
   CHECK(call("hid.dll","HidD_GetAttributes",0,A)==0);
   CHECK(call("hid.dll","HidP_GetCaps",0,A)==0xC0110001ull);
-  CHECK(call("setupapi.dll","SetupDiEnumDeviceInterfaces")==0);
-  CHECK(call("setupapi.dll","SetupDiEnumDeviceInfo")==0);
-  guest_write(ctx,C,(uint32_t)0xdead); stack(2,C);
-  CHECK(call("setupapi.dll","SetupDiGetDeviceRegistryPropertyW",1,A,1,B)==0);
-  uint32_t req=1; guest_read(ctx,C,req); CHECK(req==0 && last_error()==13);
-  guest_write(ctx,C,(uint32_t)0xdead); stack(0,C);
-  CHECK(call("setupapi.dll","SetupDiGetDeviceInterfaceDetailW",1,A,B,0)==0);
-  guest_read(ctx,C,req); CHECK(req==0);
+  // One synthetic adapter (dispatch 5343: no device -> path length underflow)
+  uint64_t devs=call("setupapi.dll","SetupDiGetClassDevsW",A,0,0,0x12);
+  CHECK(devs!=0 && devs!=~0ull);
+  stack(0,B);
+  CHECK(call("setupapi.dll","SetupDiEnumDeviceInterfaces",devs,0,A,0)==1);
+  uint32_t cbs=0; guest_read(ctx,B,cbs); CHECK(cbs==32);
+  stack(0,B);
+  CHECK(call("setupapi.dll","SetupDiEnumDeviceInterfaces",devs,0,A,1)==0);
+  CHECK(call("setupapi.dll","SetupDiEnumDeviceInfo",devs,0,B)==1);
+  guest_write(ctx,C,(uint32_t)0); stack(0,0); stack(1,0); stack(2,C);
+  CHECK(call("setupapi.dll","SetupDiGetDeviceRegistryPropertyW",devs,B,1,0)==0);
+  uint32_t req=0; guest_read(ctx,C,req); CHECK(req>2 && last_error()==122);
+  stack(0,A); stack(1,256); stack(2,C);
+  CHECK(call("setupapi.dll","SetupDiGetDeviceRegistryPropertyW",devs,B,1,0)==1);
+  uint16_t ch=0; guest_read(ctx,A,ch); CHECK(ch=='A');
+  guest_write(ctx,C,(uint32_t)0); stack(0,C);
+  CHECK(call("setupapi.dll","SetupDiGetDeviceInterfaceDetailW",devs,B,0,0)==0);
+  guest_read(ctx,C,req); CHECK(req>8);
+  stack(0,C);
+  CHECK(call("setupapi.dll","SetupDiGetDeviceInterfaceDetailW",devs,B,A,512)==1);
+  guest_read(ctx,A,cbs); CHECK(cbs==8);
+  guest_read(ctx,A+4,ch); CHECK(ch=='\\');
   CHECK(call("iphlpapi.dll","GetAdaptersAddresses",2,0,0,A)==232);
   guest_write(ctx,B,(uint64_t)0xdead);
   CHECK(call("mfplat.dll","MFCreateMediaType",B)==0x80004001ull);

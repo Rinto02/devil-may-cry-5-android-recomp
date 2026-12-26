@@ -429,19 +429,58 @@ void s_type_info_compare(GuestCtx& c) {
 void s_hid_false(GuestCtx& c) { ret(c, 0); }
 void s_hid_true(GuestCtx& c) { ret(c, 1); }  // FreePreparsedData(NULL-safe)
 void s_hidp_get_caps(GuestCtx& c) { ret(c, 0xC0110001ull); }
-void s_setup_false(GuestCtx& c) { set_last_error(259); ret(c, 0); }
+// One synthetic display adapter: returning no device made the guest
+// compute path length from a 0 required-size, underflow rbx negative
+// and fault at mov [rsp+rbx+0x20] (dispatch 5343, rip 0x142533534).
+constexpr uint64_t kDevList = 0x5E7000;
+const char* kDevPath = "\\\\?\\PCI#VEN_5143&DEV_8250#5&1#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}";
+void write_wide(GuestCtx& c, uint64_t at, const char* t) {
+  for (size_t i = 0;; i++) { guest_write(c, at + i * 2, (uint16_t)(uint8_t)t[i]); if (!t[i]) break; }
+}
+void s_setup_get_class_devs(GuestCtx& c) { ret(c, kDevList); }
+void s_setup_enum_interfaces(GuestCtx& c) {  // (list, devinfo, guid, index, iface*)
+  if (c.gpr[9] != 0 || !sarg(c, 0)) { set_last_error(259); ret(c, 0); return; }
+  uint64_t at = sarg(c, 0);  // SP_DEVICE_INTERFACE_DATA: cbSize, GUID, Flags, Reserved
+  guest_write(c, at, (uint32_t)32);
+  for (int i = 0; i < 16; i++) { uint8_t b = 0; if (c.gpr[8]) guest_read(c, c.gpr[8] + i, b); guest_write(c, at + 4 + i, b); }
+  guest_write(c, at + 20, (uint32_t)1);  // SPINT_ACTIVE
+  guest_write(c, at + 24, (uint64_t)0);
+  ret(c, 1);
+}
+void s_setup_enum_info(GuestCtx& c) {  // (list, index, devinfo*)
+  if (c.gpr[RDX] != 0 || !c.gpr[8]) { set_last_error(259); ret(c, 0); return; }
+  uint64_t at = c.gpr[8];  // SP_DEVINFO_DATA: cbSize, GUID, DevInst, Reserved
+  guest_write(c, at, (uint32_t)32);
+  const uint8_t guid[16] = {0x78,0x8e,0x36,0x4d,0x25,0xe3,0xce,0x11,0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18};  // display class
+  for (int i = 0; i < 16; i++) guest_write(c, at + 4 + i, guid[i]);
+  guest_write(c, at + 20, (uint32_t)1);
+  guest_write(c, at + 24, (uint64_t)0);
+  ret(c, 1);
+}
 void s_setup_registry_property(GuestCtx& c) {
   // (list, devinfo, property, regType*, buffer, bufSize, requiredSize*)
-  // No devices enumerated: property absent, required size 0 so the
-  // caller's follow-up copy is a zero-count no-op, not garbage-sized.
-  if (sarg(c, 2)) guest_write(c, sarg(c, 2), (uint32_t)0);
-  set_last_error(13);  // ERROR_INVALID_DATA
-  ret(c, 0);
+  const char* val = "Adreno 825";
+  uint32_t need = (uint32_t)(std::strlen(val) + 1) * 2;
+  if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)1);  // REG_SZ
+  if (sarg(c, 2)) guest_write(c, sarg(c, 2), need);
+  if (!sarg(c, 0) || sarg(c, 1) < need) { set_last_error(122); ret(c, 0); return; }
+  write_wide(c, sarg(c, 0), val); ret(c, 1);
 }
 void s_setup_detail(GuestCtx& c) {
   // (list, iface, detail, detailSize, requiredSize*, devinfo)
-  if (sarg(c, 0)) guest_write(c, sarg(c, 0), (uint32_t)0);
-  set_last_error(259); ret(c, 0);
+  uint32_t need = 8 + (uint32_t)(std::strlen(kDevPath) + 1) * 2;
+  if (sarg(c, 0)) guest_write(c, sarg(c, 0), need);
+  if (!c.gpr[8] || c.gpr[9] < need) { set_last_error(122); ret(c, 0); return; }
+  guest_write(c, c.gpr[8], (uint32_t)8);  // cbSize (x64 detail struct)
+  write_wide(c, c.gpr[8] + 4, kDevPath);
+  ret(c, 1);
+}
+void s_setup_instance_id(GuestCtx& c) {  // (list, devinfo, buffer, bufSize, required*)
+  const char* val = "PCI\\VEN_5143&DEV_8250\\5&1";
+  uint32_t need = (uint32_t)std::strlen(val) + 1;
+  if (sarg(c, 0)) guest_write(c, sarg(c, 0), need);
+  if (!c.gpr[8] || c.gpr[9] < need) { set_last_error(122); ret(c, 0); return; }
+  write_wide(c, c.gpr[8], val); ret(c, 1);
 }
 void s_iphlp_no_data(GuestCtx& c) {
   if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)0);
@@ -575,12 +614,14 @@ void register_batch4_shims() {
   register_shim("hid.dll", "HidD_GetPreparsedData", s_hid_false);
   register_shim("hid.dll", "HidD_FreePreparsedData", s_hid_true);
   register_shim("hid.dll", "HidP_GetCaps", s_hidp_get_caps);
-  register_shim("setupapi.dll", "SetupDiEnumDeviceInterfaces", s_setup_false);
-  register_shim("setupapi.dll", "SetupDiEnumDeviceInfo", s_setup_false);
+  register_shim("setupapi.dll", "SetupDiGetClassDevsW", s_setup_get_class_devs);
+  register_shim("setupapi.dll", "SetupDiGetClassDevsA", s_setup_get_class_devs);
+  register_shim("setupapi.dll", "SetupDiEnumDeviceInterfaces", s_setup_enum_interfaces);
+  register_shim("setupapi.dll", "SetupDiEnumDeviceInfo", s_setup_enum_info);
   register_shim("setupapi.dll", "SetupDiGetDeviceInterfaceDetailW", s_setup_detail);
   register_shim("setupapi.dll", "SetupDiGetDeviceInterfaceDetailA", s_setup_detail);
-  register_shim("setupapi.dll", "SetupDiGetDeviceInstanceIdW", s_setup_false);
-  register_shim("setupapi.dll", "SetupDiGetDeviceInstanceIdA", s_setup_false);
+  register_shim("setupapi.dll", "SetupDiGetDeviceInstanceIdW", s_setup_instance_id);
+  register_shim("setupapi.dll", "SetupDiGetDeviceInstanceIdA", s_setup_instance_id);
   register_shim("setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", s_setup_registry_property);
   register_shim("setupapi.dll", "SetupDiGetDeviceRegistryPropertyA", s_setup_registry_property);
   register_shim("iphlpapi.dll", "GetAdaptersAddresses", s_iphlp_no_data);
