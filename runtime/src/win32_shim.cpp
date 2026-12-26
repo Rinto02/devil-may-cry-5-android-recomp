@@ -127,7 +127,13 @@ static void s_sleep(GuestCtx& c) {
 // VirtualAlloc family. Identity mode (device): real mmap, guest VA ==
 // host VA. Returning the bump offset (0x150000000) unmapped faulted at
 // dispatch 966 (write to base+0x28). Registry backs Free/Protect/Query.
-struct VRegion { uint64_t base, size; uint32_t protect; bool committed; };
+struct VRegion { uint64_t base, size; uint32_t protect; bool committed; bool released = false; };
+static uint64_t g_quarantine_bytes;
+static void quarantine_log(uint64_t n) {
+  uint64_t before = g_quarantine_bytes; g_quarantine_bytes += n;
+  if ((before >> 26) != (g_quarantine_bytes >> 26))
+    std::fprintf(stderr, "checkpoint quarantine bytes=%llu (guest free never unmaps)\n", (unsigned long long)g_quarantine_bytes);
+}
 static std::mutex& vregions_m() { static std::mutex m; return m; }
 static std::vector<VRegion>& vregions() { static std::vector<VRegion> v; return v; }
 static int host_prot(uint32_t p) {
@@ -195,12 +201,22 @@ static void s_vfree(GuestCtx& c) {  // (addr,size,freeType)
     if (addr >= it->base && addr < it->base + it->size) {
       if (type & 0x8000) {  // MEM_RELEASE: whole region, addr must be base
         if (addr != it->base) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
-        munmap((void*)(uintptr_t)it->base, (size_t)it->size);
-        vregions().erase(it);
-      } else if (type & 0x4000) {  // MEM_DECOMMIT
+        // Quarantine, never munmap (device 2026-12-26 rip=0x1424cf394):
+        // cleanup loop read [r13+0x3da0] right after deleting an array
+        // element; the r13 object page was already unmapped. Guest
+        // teardown races / use-after-free are benign while Windows heap
+        // pages stay committed, but bionic munmap/free of mmap-backed
+        // allocations makes the next field read fault. Keep VA mapped
+        // RW, return physical pages via MADV_DONTNEED, mark released
+        // so VirtualQuery reports MEM_FREE. Same policy as CRT free().
+        madvise((void*)(uintptr_t)it->base, (size_t)it->size, MADV_DONTNEED);
+        mprotect((void*)(uintptr_t)it->base, (size_t)it->size, PROT_READ | PROT_WRITE);
+        it->committed = false; it->protect = 0x04; it->released = true;
+        quarantine_log(it->size);
+      } else if (type & 0x4000) {  // MEM_DECOMMIT: keep mapped (above)
         uint64_t page = addr & ~0xfffull;
         uint64_t n = c.gpr[RDX] ? ((c.gpr[RDX] + 0xfff) & ~0xfffull) : it->size - (page - it->base);
-        mprotect((void*)(uintptr_t)page, (size_t)n, PROT_NONE);
+        madvise((void*)(uintptr_t)page, (size_t)n, MADV_DONTNEED);
         it->committed = false;
       }
       c.gpr[RAX] = 1; return;
@@ -240,7 +256,7 @@ static void s_vquery(GuestCtx& c) {  // (addr, buffer, length) -> bytes written
     for (auto& r : vregions())
       if (addr >= r.base && addr < r.base + r.size) {
         alloc_base = r.base; region = r.base + r.size - base;
-        state = r.committed ? 0x1000 : 0x2000;
+        state = r.released ? 0x10000 : (r.committed ? 0x1000 : 0x2000);
         protect = r.committed ? r.protect : 1; alloc_protect = r.protect;
         break;
       }
@@ -739,10 +755,14 @@ static void s_heap_alloc(GuestCtx& c) {  // (heap, flags, size)
   c.gpr[RAX] = p;
 }
 static void s_heap_free(GuestCtx& c) {  // (heap, flags, ptr)
+  // Quarantine (see VirtualFree): large calloc is mmap-backed, so
+  // std::free unmaps and a racing teardown field read faults
+  // (rip=0x1424cf394 [r13+0x3da0]). Never return guest heap to OS;
+  // CRT free() already no-ops for the same reason.
   uint64_t p = c.gpr[8];
   if (p && c.identity_mem) {
     std::lock_guard<std::mutex> g(heap_ptrs_m());
-    if (heap_ptrs().erase(p)) std::free((void*)(uintptr_t)p);
+    if (heap_ptrs().erase(p)) quarantine_log(0);
   }
   c.gpr[RAX] = 1;
 }

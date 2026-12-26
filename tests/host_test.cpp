@@ -53,12 +53,19 @@ int main() {
     auto vf = find_shim("kernel32.dll", "VirtualFree"); assert(vf);
     id.gpr[RCX] = base; id.gpr[RDX] = 0; id.gpr[8] = 0x8000; vf(id);
     assert(id.gpr[RAX] == 1);
+    // Quarantine: released VA stays mapped/readable (teardown UAF
+    // rip=0x1424cf394), VirtualQuery reports MEM_FREE.
+    uint64_t after = 1; assert(guest_read(id, base + 0x3da0, after));
+    id.gpr[RCX] = base; id.gpr[RDX] = (uint64_t)(uintptr_t)mbi; id.gpr[8] = 48; vq(id);
+    std::memcpy(&state, mbi + 32, 4); assert(state == 0x10000);
     auto ha = find_shim("kernel32.dll", "HeapAlloc"); assert(ha);
     id.gpr[RCX] = 0x60000; id.gpr[RDX] = 8; id.gpr[8] = 0x100; ha(id);
     assert(id.gpr[RAX]);
     guest_write(id, id.gpr[RAX] + 0x28, (uint64_t)7);
     auto hf = find_shim("kernel32.dll", "HeapFree"); assert(hf);
-    id.gpr[8] = id.gpr[RAX]; hf(id); assert(id.gpr[RAX] == 1);
+    uint64_t heap_ptr = id.gpr[RAX];
+    id.gpr[8] = heap_ptr; hf(id); assert(id.gpr[RAX] == 1);
+    uint64_t hv = 0; assert(guest_read(id, heap_ptr + 0x28, hv) && hv == 7);
   }
   assert(dx11_init(nullptr));
   dx11_present(); dx11_present();
