@@ -385,7 +385,7 @@ int main() {
     uint64_t s0=0,s100=0; std::memcpy(&s0,(void*)(uintptr_t)iv,8);
     std::memcpy(&s100,(void*)(uintptr_t)(iv+100*8),8); CHECK(s100==s0);
     std::memcpy(&s0,(void*)(uintptr_t)(bv+3*8),8);
-    std::memcpy(&s100,(void*)(uintptr_t)(bv+100*8),8); CHECK(s100!=0);
+    std::memcpy(&s100,(void*)(uintptr_t)(bv+100*8),8); CHECK(s100==s0);
     uint64_t cout_=recomp_data_import("msvcp140.dll","?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A");
     uint64_t cerr_=recomp_data_import("msvcp140.dll","?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A");
     CHECK(cerr_-cout_>=0x200);
