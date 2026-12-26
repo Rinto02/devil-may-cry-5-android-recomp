@@ -138,9 +138,14 @@ static std::mutex& vregions_m() { static std::mutex m; return m; }
 static std::vector<VRegion>& vregions() { static std::vector<VRegion> v; return v; }
 static int host_prot(uint32_t p) {
 #if defined(__unix__) || defined(__ANDROID__)
+  // RW floor (device 2026-12-26 rip=0x1424cf394 recurrence):
+  // guest VA must never become inaccessible -- NOACCESS/READONLY
+  // downgrade via VirtualAlloc reserve/commit or VirtualProtect
+  // faults teardown/UAF reads that are benign on Windows
+  // committed heap, and recomp has no SEH delivery to recover.
+  // Requested protect is still stored/reported via VirtualQuery.
   switch (p & 0xff) {
-    case 0x01: return PROT_NONE;
-    case 0x02: return PROT_READ;
+    case 0x01: case 0x02:
     case 0x04: case 0x08: return PROT_READ | PROT_WRITE;
     case 0x10: return PROT_EXEC;
     case 0x20: return PROT_READ | PROT_EXEC;
@@ -176,7 +181,7 @@ static void s_valloc(GuestCtx& c) {  // (addr,size,type,protect)
       }
     set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
   }
-  int prot = commit ? host_prot(protect) : PROT_NONE;
+  int prot = host_prot(protect);  // reserve stays RW-mapped (above)
   void* hint = addr ? (void*)(uintptr_t)(addr & ~0xffffull) : nullptr;
   void* p = mmap(hint, (size_t)size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED && hint)  // requested base taken: any usable base wins
@@ -217,6 +222,8 @@ static void s_vfree(GuestCtx& c) {  // (addr,size,freeType)
         uint64_t page = addr & ~0xfffull;
         uint64_t n = c.gpr[RDX] ? ((c.gpr[RDX] + 0xfff) & ~0xfffull) : it->size - (page - it->base);
         madvise((void*)(uintptr_t)page, (size_t)n, MADV_DONTNEED);
+        mprotect((void*)(uintptr_t)page, (size_t)n, PROT_READ | PROT_WRITE);
+        quarantine_log(n);
         it->committed = false;
       }
       c.gpr[RAX] = 1; return;

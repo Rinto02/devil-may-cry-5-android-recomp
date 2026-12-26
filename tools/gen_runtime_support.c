@@ -62,15 +62,13 @@ static void ensure_tls_slot(void) {
     if (!&recomp_guest_tls || !&recomp_tls_template ||
         !recomp_tls_template)
         return;
+    if (recomp_guest_tls[0]) return; /* never free guest-visible VA */
     uint32_t total = recomp_tls_template_size + recomp_tls_zero_fill;
     if (!total) total = 8;
     uint8_t *block = (uint8_t *)calloc(1, total);
     if (!block) return;
     memcpy(block, recomp_tls_template, recomp_tls_template_size);
-    if (!recomp_guest_tls[0])
-        recomp_guest_tls[0] = (uint64_t)(uintptr_t)block & 0x00FFFFFFFFFFFFFFull; /* untag */
-    else
-        free(block);
+    recomp_guest_tls[0] = (uint64_t)(uintptr_t)block & 0x00FFFFFFFFFFFFFFull; /* untag */
     fprintf(stderr, "checkpoint tls slot0=0x%llx size=%u\n",
             (unsigned long long)recomp_guest_tls[0], total);
 }

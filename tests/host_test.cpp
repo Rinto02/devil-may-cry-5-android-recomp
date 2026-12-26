@@ -66,6 +66,17 @@ int main() {
     uint64_t heap_ptr = id.gpr[RAX];
     id.gpr[8] = heap_ptr; hf(id); assert(id.gpr[RAX] == 1);
     uint64_t hv = 0; assert(guest_read(id, heap_ptr + 0x28, hv) && hv == 7);
+    // RW floor: NOACCESS protect / reserve / decommit never make
+    // guest VA inaccessible (teardown UAF rip=0x1424cf394).
+    id.gpr[RCX] = 0; id.gpr[RDX] = 0x8000; id.gpr[8] = 0x2000; id.gpr[9] = 1; va(id);
+    uint64_t res = id.gpr[RAX]; assert(res);
+    guest_write(id, res + 0x3da0, (uint64_t)9);
+    id.gpr[RCX] = res; id.gpr[RDX] = 0x8000; id.gpr[8] = 1;
+    id.gpr[9] = (uint64_t)(uintptr_t)&oldp; vp(id); assert(id.gpr[RAX] == 1);
+    uint64_t rv = 0; assert(guest_read(id, res + 0x3da0, rv) && rv == 9);
+    id.gpr[RCX] = res; id.gpr[RDX] = 0x8000; id.gpr[8] = 0x4000; vf(id);
+    assert(id.gpr[RAX] == 1);
+    assert(guest_read(id, res + 0x3da0, rv));  // decommit: mapped, zeroed
   }
   assert(dx11_init(nullptr));
   dx11_present(); dx11_present();

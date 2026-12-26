@@ -14,6 +14,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <mutex>
 
 namespace {
 struct Binding { std::string dll, name; dmc5rt::ShimFn fn = nullptr; };
@@ -213,11 +214,33 @@ extern "C" uint64_t recomp_synthetic_import(const char *dll, const char *name) {
  * dispatch() routes guest image / synthetic import / registered VAs. */
 extern "C" void dispatch(void *cpu, uint64_t target);
 namespace {
+// Guest stacks are pooled and NEVER freed (device 2026-12-26,
+ // rip=0x1424cf394 again after HeapFree/VirtualFree quarantine):
+ // 1MB calloc is mmap-backed, so std::free(stack) on thread/WndProc
+ // return munmaps VA guest code may still hold pointers into
+ // (teardown cleanup loop faulted on an unmapped page while
+ // r13+0x3da0 itself was readable). Pooling bounds memory; VA
+ // stays mapped for process life, like Windows committed stacks.
+std::mutex g_stack_pool_m;
+std::vector<uint8_t *> g_stack_pool;
+uint8_t *acquire_guest_stack() {
+  std::lock_guard<std::mutex> g(g_stack_pool_m);
+  if (!g_stack_pool.empty()) {
+    uint8_t *s = g_stack_pool.back(); g_stack_pool.pop_back();
+    std::memset(s, 0, 1 << 20);
+    return s;
+  }
+  return (uint8_t *)std::calloc(1, 1 << 20);
+}
+void release_guest_stack(uint8_t *s) {
+  std::lock_guard<std::mutex> g(g_stack_pool_m);
+  g_stack_pool.push_back(s);  // quarantine: never std::free
+}
 uint64_t call_guest_va(uint64_t va, uint64_t rcx, uint64_t rdx,
                        uint64_t r8, uint64_t r9) {
   // Fresh stack per call: a WndProc dispatch nests inside a guest
   // thread's frames, so a reused buffer would corrupt the outer call.
-  uint8_t *stack = (uint8_t *)std::calloc(1, 1 << 20);
+  uint8_t *stack = acquire_guest_stack();
   if (!stack) return 0;
   GenCpu cpu{};
   uint64_t rsp = ((uint64_t)(uintptr_t)(stack + (1 << 20)) &
@@ -230,7 +253,7 @@ uint64_t call_guest_va(uint64_t va, uint64_t rcx, uint64_t rdx,
   cpu.rip = va;
   dispatch(&cpu, va);
   uint64_t result = cpu.gpr[0];
-  std::free(stack);
+  release_guest_stack(stack);
   return result;
 }
 }  // namespace

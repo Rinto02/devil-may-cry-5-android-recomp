@@ -14,7 +14,10 @@ bool guest_init(GuestCtx& ctx, size_t bytes) {
   return ctx.mem != nullptr;
 }
 void guest_shutdown(GuestCtx& ctx) {
-  std::free(ctx.mem); ctx.mem = nullptr; ctx.mem_size = 0;
+  // Quarantine: never free guest-visible VA (mmap-backed calloc
+  // munmaps on free; teardown UAF fault rip=0x1424cf394). Pages
+  // are reclaimed at process exit.
+  ctx.mem = nullptr; ctx.mem_size = 0;
 }
 static std::unordered_map<std::string, ShimFn>& shims() {
   static std::unordered_map<std::string, ShimFn> m; return m;
