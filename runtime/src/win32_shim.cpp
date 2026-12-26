@@ -101,6 +101,7 @@ static void s_sleep(GuestCtx& c) {
   // Sleep the full duration: capping at 100 ms turns timed waits into
   // busy-spin polling (415 Sleep refs). INFINITE sleeps in slices.
   if (ms == 0xffffffffu) {
+    diag_wait_begin("SleepINFINITE", 0, ms);
     for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
   } else if (ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
@@ -311,11 +312,20 @@ static void s_create_event(GuestCtx& c) {  // (attr, manual, initial, name)
   }
   c.gpr[RAX] = h;
 }
+static std::atomic<int> g_signal_log{0};
+bool signal_event_impl(uint64_t handle) {
+  auto o = sync_at(handle, false);
+  if (!o) return false;
+  { std::lock_guard<std::mutex> g(o->m); o->signaled = true; }
+  o->cv.notify_all();
+  if (g_signal_log.fetch_add(1) < 64)
+    std::fprintf(stderr, "checkpoint signal_event handle=0x%llx\n",
+                 (unsigned long long)handle);
+  return true;
+}
 static void s_set_event(GuestCtx& c) {
-  auto o = sync_at(c.gpr[RCX], false);
-  if (o) { { std::lock_guard<std::mutex> g(o->m); o->signaled = true; } o->cv.notify_all(); }
-  else set_last_error(kErrInvalidHandle);
-  c.gpr[RAX] = o ? 1 : 0;
+  if (!signal_event_impl(c.gpr[RCX])) set_last_error(kErrInvalidHandle);
+  c.gpr[RAX] = sync_at(c.gpr[RCX], false) ? 1 : 0;
 }
 static void s_reset_event(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX], false);
@@ -327,6 +337,7 @@ static void s_wait_single(GuestCtx& c) {  // (handle, timeout_ms)
   auto o = sync_at(c.gpr[RCX], false);
   if (!o) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0xffffffffull; return; }
   uint32_t ms = (uint32_t)c.gpr[RDX];
+  uint64_t tok = diag_wait_begin("WaitForSingleObject", c.gpr[RCX], ms);
   std::unique_lock<std::mutex> lk(o->m);
   bool ok = ms == 0xffffffffu ? (o->cv.wait(lk, [&] { return o->signaled || o->count > 0; }), true)
             : o->cv.wait_for(lk, std::chrono::milliseconds(ms),
@@ -335,6 +346,8 @@ static void s_wait_single(GuestCtx& c) {  // (handle, timeout_ms)
     if (o->count > 0) o->count--;
     else if (o->signaled && !o->manual_reset) o->signaled = false;
   }
+  lk.unlock();
+  diag_wait_end(tok, ok ? "signaled" : "timeout");
   c.gpr[RAX] = ok ? 0 : 0x102;  // WAIT_OBJECT_0 / WAIT_TIMEOUT
 }
 static void s_create_sem(GuestCtx& c) {  // (attr, initial, max, name)
@@ -361,6 +374,10 @@ static void s_release_sem(GuestCtx& c) {  // (handle, release_count, prev_out)
     prev = o->count; o->count += release;
   }
   if (c.gpr[8]) guest_write(c, c.gpr[8], (int32_t)prev);
+  if (g_signal_log.fetch_add(1) < 64)
+    std::fprintf(stderr,
+                 "checkpoint release_semaphore handle=0x%llx prev=%ld now=%ld\n",
+                 (unsigned long long)c.gpr[RCX], prev, prev + release);
   o->cv.notify_all();
   c.gpr[RAX] = 1;
 }
@@ -1047,6 +1064,7 @@ static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)
   uint32_t ms = (uint32_t)c.gpr[8];
   int saved_recursion = 0;
   bool signaled;
+  uint64_t tok = diag_wait_begin("SleepConditionVariableCS", c.gpr[RCX], ms);
   {
     std::unique_lock<std::mutex> lk(cv->m);
     {
@@ -1065,6 +1083,7 @@ static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)
     if (signaled) cv->cv_tokens--;
     cv->cv_waiters--;
   }
+  diag_wait_end(tok, signaled ? "signaled" : "timeout");
   cs_acquire(cs, saved_recursion);  // reacquired on both paths, as Win32
   if (!signaled) set_last_error(kErrTimeout);
   c.gpr[RAX] = signaled ? 1 : 0;
@@ -1103,6 +1122,7 @@ static void launch_thread(uint64_t h) {
     info = it->second;
   }
   auto obj = sync_at(h);
+  diag_thread_delta(1);
   std::thread([h, info, obj]() mutable {
     tls_guest_tid = info.tid;
     uint32_t code = 0;
@@ -1124,6 +1144,10 @@ static void launch_thread(uint64_t h) {
     }
     { std::lock_guard<std::mutex> g(obj->m); obj->signaled = true; }
     obj->cv.notify_all();
+    diag_thread_delta(-1);
+    std::fprintf(stderr,
+                 "checkpoint thread exit handle=0x%llx start=0x%llx code=%u\n",
+                 (unsigned long long)h, (unsigned long long)info.start, code);
   }).detach();
 }
 static void s_create_thread(GuestCtx& c) {
@@ -1207,6 +1231,8 @@ static void s_wait_multiple(GuestCtx& c) {
     objs.push_back(o);
   }
   bool wait_all = c.gpr[8] != 0;
+  uint64_t tok = diag_wait_begin(wait_all ? "WaitMultipleAll" : "WaitMultipleAny",
+                                 count ? 0 : 0, timeout);
   auto deadline = std::chrono::steady_clock::now() +
                   std::chrono::milliseconds(timeout == 0xffffffffu ? 3600000 : timeout);
   while (true) {
@@ -1226,10 +1252,12 @@ static void s_wait_multiple(GuestCtx& c) {
         else if (objs[i]->signaled && !objs[i]->manual_reset)
           objs[i]->signaled = false;
       }
+      diag_wait_end(tok, "signaled");
       c.gpr[RAX] = wait_all ? 0 : (uint64_t)ready;
       return;
     }
     if (std::chrono::steady_clock::now() >= deadline) {
+      diag_wait_end(tok, "timeout");
       c.gpr[RAX] = 0x102; return;  // WAIT_TIMEOUT
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1291,7 +1319,9 @@ static void s_set_process_affinity(GuestCtx& c) {
 static void s_exit_process(GuestCtx& c) { throw GuestExit{(int)(uint32_t)c.gpr[RCX]}; }
 
 
+bool signal_event_handle(uint64_t handle) { return signal_event_impl(handle); }
 void register_win32_shims() {
+  diag_start_heartbeat();
   register_shim("kernel32.dll", "GetTickCount64", s_tick);
   register_shim("kernel32.dll", "GetTickCount", s_tick32);
   register_shim("kernel32.dll", "QueryPerformanceCounter", s_qpc);

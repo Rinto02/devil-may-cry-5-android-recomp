@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <iterator>
 #include <deque>
+#include <thread>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -133,7 +135,7 @@ bool take_message(VirtualMessage& out, uint64_t hwnd, uint32_t min_msg,
       [&](const VirtualMessage& m) { return matches(m, hwnd, min_msg, max_msg); });
   if (it == g_messages.end()) return false;
   out = *it;
-  if (remove) g_messages.erase(it);
+  if (remove) { g_messages.erase(it); diag_msgq(g_messages.size()); }
   return true;
 }
 extern "C" __attribute__((weak)) uint64_t recomp_call_guest_proc(
@@ -168,9 +170,12 @@ void enqueue(const VirtualMessage& m) {
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_messages.push_back(m);
+    diag_msgq(g_messages.size());
   }
   g_message_cv.notify_all();
 }
+std::atomic<int> g_pump_log{0};
+bool pump_log_on() { return g_pump_log.fetch_add(1) < 64; }
 
 void s_register_class(GuestCtx& c) {
   uint32_t cb_size = 0;
@@ -278,17 +283,25 @@ void s_destroy_window(GuestCtx& c) {
   c.gpr[RAX] = 1;
 }
 void s_show_window(GuestCtx& c) {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  auto it = g_windows.find(c.gpr[RCX]);
-  if (it == g_windows.end()) { c.gpr[RAX] = 0; return; }
-  const bool was_visible = it->second.visible;
-  const int32_t command = static_cast<int32_t>(c.gpr[RDX]);
-  it->second.visible = command != 0;
-  c.gpr[RAX] = was_visible ? 1 : 0;
+  bool show = false;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_windows.find(c.gpr[RCX]);
+    if (it == g_windows.end()) { c.gpr[RAX] = 0; return; }
+    const bool was_visible = it->second.visible;
+    const int32_t command = static_cast<int32_t>(c.gpr[RDX]);
+    it->second.visible = command != 0;
+    show = it->second.visible;
+    c.gpr[RAX] = was_visible ? 1 : 0;
+  }
+  if (show) enqueue(VirtualMessage{c.gpr[RCX], 0x000f /*WM_PAINT*/, 0, 0});
 }
 void s_update_window(GuestCtx& c) {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  c.gpr[RAX] = g_windows.count(c.gpr[RCX]) ? 1 : 0;
+  bool known;
+  { std::lock_guard<std::mutex> lock(g_mutex);
+    known = g_windows.count(c.gpr[RCX]) != 0; }
+  if (known) enqueue(VirtualMessage{c.gpr[RCX], 0x000f /*WM_PAINT*/, 0, 0});
+  c.gpr[RAX] = known ? 1 : 0;
 }
 void s_is_window(GuestCtx& c) {
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -331,6 +344,7 @@ void s_get_message(GuestCtx& c) {
   const uint64_t min_value = c.gpr[8];
   const uint64_t max_value = c.gpr[9];
   VirtualMessage message;
+  uint64_t tok = diag_wait_begin("GetMessageW", c.gpr[RDX], 0xffffffffu);
   {
     std::unique_lock<std::mutex> lock(g_mutex);
     g_message_cv.wait(lock, [&] {
@@ -343,6 +357,11 @@ void s_get_message(GuestCtx& c) {
     take_message(message, c.gpr[RDX], static_cast<uint32_t>(min_value),
                  static_cast<uint32_t>(max_value), true);
   }
+  diag_wait_end(tok, "message");
+  if (pump_log_on())
+    std::fprintf(stderr,
+                 "checkpoint pump GetMessageW hwnd=0x%llx msg=0x%x\n",
+                 (unsigned long long)message.hwnd, message.message);
   if (!write_message(c, c.gpr[RCX], message)) {
     c.gpr[RAX] = static_cast<uint64_t>(-1);
   } else {
@@ -363,9 +382,34 @@ void s_dispatch_message(GuestCtx& c) {
     auto it = g_windows.find(message.hwnd);
     if (it != g_windows.end()) proc = it->second.wndproc;
   }
+  if (pump_log_on())
+    std::fprintf(stderr,
+                 "checkpoint pump DispatchMessageW hwnd=0x%llx msg=0x%x proc=0x%llx\n",
+                 (unsigned long long)message.hwnd, message.message,
+                 (unsigned long long)proc);
   c.gpr[RAX] = call_window_proc(c, proc, message);
 }
 void s_def_window_proc(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_invalidate_rect(GuestCtx& c) {  // (hwnd, rect, erase)
+  bool known;
+  { std::lock_guard<std::mutex> lock(g_mutex);
+    known = !c.gpr[RCX] || g_windows.count(c.gpr[RCX]) != 0; }
+  if (known && c.gpr[RCX])
+    enqueue(VirtualMessage{c.gpr[RCX], 0x000f /*WM_PAINT*/, 0, 0});
+  c.gpr[RAX] = known ? 1 : 0;
+}
+void s_set_timer(GuestCtx& c) {  // (hwnd, id, elapse, proc): one WM_TIMER
+  uint64_t id = c.gpr[RDX] ? c.gpr[RDX] : 1;
+  uint32_t elapse = (uint32_t)c.gpr[8];
+  uint64_t hwnd = c.gpr[RCX];
+  std::thread([hwnd, id, elapse] {
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(elapse ? elapse : 1));
+    enqueue(VirtualMessage{hwnd, 0x0113 /*WM_TIMER*/, id, 0});
+  }).detach();
+  c.gpr[RAX] = id;
+}
+void s_kill_timer(GuestCtx& c) { (void)c; c.gpr[RAX] = 1; }
 void s_send_message(GuestCtx& c) {
   uint64_t proc = 0;
   {
@@ -751,6 +795,9 @@ void register_user32_window_shims() {
   register_shim("user32.dll", "TranslateMessage", s_translate_message);
   register_shim("user32.dll", "DispatchMessageW", s_dispatch_message);
   register_shim("user32.dll", "DefWindowProcW", s_def_window_proc);
+  register_shim("user32.dll", "InvalidateRect", s_invalidate_rect);
+  register_shim("user32.dll", "SetTimer", s_set_timer);
+  register_shim("user32.dll", "KillTimer", s_kill_timer);
   register_shim("user32.dll", "SendMessageW", s_send_message);
   register_shim("user32.dll", "GetWindowLongPtrW", s_get_window_long);
   register_shim("user32.dll", "GetWindowLongW", s_get_window_long);

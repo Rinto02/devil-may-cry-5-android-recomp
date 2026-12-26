@@ -20,4 +20,6 @@ bool batch3_close_handle(uint64_t handle);
 // SetLastError). Other runtime code may set it on shim-visible failures.
 void set_last_error(uint32_t error);
 uint32_t last_error();
+// Signal a CreateEvent handle (overlapped-IO completion); false if unknown.
+bool signal_event_handle(uint64_t handle);
 }  // namespace dmc5rt

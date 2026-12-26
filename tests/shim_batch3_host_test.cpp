@@ -261,6 +261,35 @@ int main() {
     uint32_t off=0; guest_read(ctx,G+16,off); CHECK(off==8);
     CHECK(call(K,"CloseHandle",fh2)==1);
   }
+  // Pak-load async category: FILE_FLAG_OVERLAPPED read returns
+  // ERROR_IO_PENDING, completes on worker, signals OVERLAPPED.hEvent,
+  // sets Internal/InternalHigh; GetOverlappedResult reports bytes.
+  // (Before: synchronous TRUE, event never signaled -> loader stall.)
+  {
+    put16(A,"save\\slot1.dat");
+    stack(0,3); stack(1,0x40000080); stack(2,0);  // OPEN_EXISTING|OVERLAPPED
+    uint64_t fh3 = call(K,"CreateFileW",A,0x80000000ull,0,0);
+    CHECK(fh3!=~0ull && fh3!=0);
+    uint64_t ev = call(K,"CreateEventW",0,1,0,0);  // manual-reset
+    CHECK(ev!=0);
+    std::memset(ctx.mem+G,0,32);
+    guest_write(ctx,G+16,(uint32_t)4);       // Offset
+    guest_write(ctx,G+24,ev);                // hEvent
+    stack(0,G);
+    std::memset(ctx.mem+C,0,16);
+    CHECK(call(K,"ReadFile",fh3,C,4,E)==0);  // pending, not TRUE
+    CHECK(call(K,"GetLastError")==997);      // ERROR_IO_PENDING
+    CHECK(call(K,"WaitForSingleObject",ev,5000)==0);  // event signaled
+    CHECK(std::memcmp(ctx.mem+C,"SAVE",4)==0);
+    uint64_t internal=1, ihigh=0;
+    guest_read(ctx,G,internal); guest_read(ctx,G+8,ihigh);
+    CHECK(internal==0 && ihigh==4);
+    std::memset(ctx.mem+E,0,8);
+    CHECK(call(K,"GetOverlappedResult",fh3,G,E,1)==1);
+    uint32_t got=0; guest_read(ctx,E,got); CHECK(got==4);
+    CHECK(call(K,"CancelIo",fh3)==0);  // nothing pending anymore
+    CHECK(call(K,"CloseHandle",fh3)==1);
+  }
   // stdio fopen/fwrite/fread + vsprintf
   const char* S="api-ms-win-crt-stdio-l1-1-0.dll";
   put8(A,"notes.txt"); put8(B,"w");

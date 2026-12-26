@@ -230,9 +230,13 @@ fi
 if [ $LINK_RC -eq 0 ] && [ -x "$LOG/harness" ]; then
   CANDS=$(grep -oiE "[A-Za-z_][A-Za-z0-9_]*$ENTRY_RVA[A-Za-z0-9_]*" "$LOG/defined.txt" | sort -u | head -5)
   echo "entry candidates: ${CANDS:-none}"
-  timeout "${ENTRY_TIMEOUT:-60}" "$LOG/harness" "$OUT/libdmc5gen.so" $CANDS > "$LOG/entry.log" 2>&1
-  HARNESS_RC=$?
-  cat "$LOG/entry.log"
+  # Pak load (33GB) + title path needs minutes, not 60s: default
+  # 300s (ENTRY_TIMEOUT overrides). Stream live so the runtime
+  # heartbeat (dispatch/file/thread/wait state every 10s) is
+  # visible during the run, not only after a silent timeout.
+  echo "checkpoint entry_timeout=${ENTRY_TIMEOUT:-300} heartbeat=${DMC5RT_HEARTBEAT_SEC:-10}"
+  timeout "${ENTRY_TIMEOUT:-300}" "$LOG/harness" "$OUT/libdmc5gen.so" $CANDS 2>&1 | tee "$LOG/entry.log"
+  HARNESS_RC=${PIPESTATUS[0]}
 fi
 python3 - "$OUT" "$LINK_RC" "$HARNESS_RC" "$ENTRY_RVA" "$USED_EXTRA" <<'PY'
 import collections, glob, json, os, re, sys
