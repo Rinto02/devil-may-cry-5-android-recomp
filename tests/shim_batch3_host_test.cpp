@@ -604,6 +604,96 @@ int main() {
   guest_write(ctx,E,(uint64_t)123); guest_write(ctx,F,(uint64_t)456);
   CHECK(call("d3dcompiler_47.dll","D3DCompile",B,4,0,0)==0x80004001u);
   uint64_t zc=1; guest_read(ctx,E,zc); CHECK(zc==0);
+  // Whole QI interface family (device FatalAppExitW after
+  // QI IDXGIDevice1 E_NOINTERFACE): every version answers, extra
+  // slots dispatch, MaximumFrameLatency is a real store.
+  {
+    struct IidCase { uint32_t d1; uint16_t d2, d3; uint8_t d4[8]; };
+    auto qi_ok = [&](uint64_t obj, const IidCase& iid) {
+      put_guid(A, iid.d1, iid.d2, iid.d3, iid.d4);
+      guest_write(ctx, F, (uint64_t)0);
+      uint64_t hr = com_call(obj, 0, A, F);
+      uint64_t out = 0; guest_read(ctx, F, out);
+      return hr == 0 && out != 0;
+    };
+    // IDXGIDevice1-4 from device -> wrapper; latency store roundtrip
+    CHECK(qi_ok(device, {0x77db970f,0x6276,0x48ba,{0xba,0x28,0x07,0x01,0x43,0xb4,0x39,0x2c}}));
+    uint64_t dxdev1 = 0; guest_read(ctx, F, dxdev1);
+    CHECK(dxdev1 != 0 && dxdev1 != device);
+    CHECK(com_call(dxdev1, 13, E) == 0);  // GetMaximumFrameLatency
+    uint32_t lat = 0; guest_read(ctx, E, lat); CHECK(lat == 1);
+    CHECK(com_call(dxdev1, 12, 3) == 0);  // SetMaximumFrameLatency(3)
+    CHECK(com_call(dxdev1, 13, E) == 0);
+    guest_read(ctx, E, lat); CHECK(lat == 3);
+    CHECK(com_call(dxdev1, 17) == 0);     // Trim (Device3)
+    CHECK(qi_ok(device, {0x05008617,0xfbfd,0x4051,{0xa7,0x90,0x14,0x48,0x84,0xb4,0xf6,0xa9}}));
+    CHECK(qi_ok(device, {0x6007896c,0x3244,0x4afd,{0xbf,0x18,0xa6,0xd3,0xbe,0xda,0x50,0x23}}));
+    CHECK(qi_ok(device, {0x95b4f95f,0xd8da,0x4ca4,{0x9e,0xe6,0x3b,0x76,0xd5,0x96,0x8a,0x10}}));
+    // QI back from DXGI wrapper to ID3D11Device5 -> underlying device
+    CHECK(qi_ok(dxdev1, {0x8ffde202,0xa0e7,0x45df,{0x9e,0x01,0xe8,0x37,0x80,0x1b,0x5e,0xa0}}));
+    uint64_t back_dev = 0; guest_read(ctx, F, back_dev);
+    CHECK(back_dev == device);
+    // ID3D11Device1-5 same object; GetImmediateContext1/2/3 real
+    CHECK(qi_ok(device, {0xa04bfb29,0x08ef,0x43d6,{0xa4,0x9c,0xa9,0xbd,0xbd,0xcb,0xe6,0x86}}));
+    CHECK(qi_ok(device, {0x9d06dffa,0xd1e5,0x4d07,{0x83,0xa8,0x1b,0xb1,0x23,0xf2,0xf8,0x41}}));
+    CHECK(qi_ok(device, {0xa05c8c37,0xd2c6,0x4732,{0xb3,0xa0,0x9c,0xe0,0xb0,0xdc,0x9a,0xe6}}));
+    CHECK(qi_ok(device, {0x8992ab71,0x02e6,0x4b8d,{0xba,0x48,0xb0,0x56,0xdc,0xda,0x42,0xc4}}));
+    CHECK(com_call(device, 43, F) == 0);
+    uint64_t ic1 = 0; guest_read(ctx, F, ic1); CHECK(ic1 == context);
+    CHECK(com_call(device, 50, F) == 0);
+    CHECK(com_call(device, 61, F) == 0);
+    CHECK(com_call(device, 68) == 0x80004001u);  // CreateFence honest
+    // ID3D11DeviceContext1-4
+    CHECK(qi_ok(context, {0xbbb2c6fa,0xb5fb,0x4082,{0x8e,0x6b,0x38,0x8b,0x8c,0xfa,0x90,0xe1}}));
+    CHECK(qi_ok(context, {0x420d5b32,0xb90c,0x4da4,{0xbe,0xf0,0x35,0x9f,0x6a,0x24,0xa8,0x3a}}));
+    CHECK(qi_ok(context, {0xb4e3c01d,0xe79e,0x4637,{0x91,0xb2,0x51,0x0e,0x9f,0x4c,0x9b,0x8f}}));
+    CHECK(qi_ok(context, {0x917600da,0xf58c,0x4c33,{0x98,0xd8,0x3e,0x15,0xb3,0x90,0xfa,0x24}}));
+    // ID3D11Multithread wrapper: protected store shared via device
+    CHECK(qi_ok(device, {0x9b7e4e00,0x342c,0x4106,{0xa1,0x9f,0x4f,0x27,0x04,0xf6,0x89,0xf0}}));
+    uint64_t mt = 0; guest_read(ctx, F, mt); CHECK(mt != 0 && mt != device);
+    CHECK(com_call(mt, 5, 1) == 0);       // SetMultithreadProtected(TRUE)
+    CHECK(com_call(mt, 6) == 1);          // GetMultithreadProtected
+    CHECK(com_call(mt, 3) == 0 && com_call(mt, 4) == 0);  // Enter/Leave
+    CHECK(qi_ok(context, {0x9b7e4e00,0x342c,0x4106,{0xa1,0x9f,0x4f,0x27,0x04,0xf6,0x89,0xf0}}));
+    uint64_t mt2 = 0; guest_read(ctx, F, mt2);
+    CHECK(com_call(mt2, 6) == 1);         // same device store
+    // IDXGISwapChain1-4 + latency/index slots
+    CHECK(qi_ok(swap, {0x790a45f7,0x0d42,0x4876,{0x98,0x3a,0x0a,0x55,0xcf,0xe6,0xf4,0xaa}}));
+    CHECK(qi_ok(swap, {0xa8be2ac4,0x199f,0x4946,{0xb3,0x31,0x79,0x59,0x9f,0xb9,0x8d,0xe7}}));
+    CHECK(qi_ok(swap, {0x94d99bdb,0xf1f8,0x4ab0,{0xb2,0x36,0x7d,0xa0,0x17,0x0e,0xda,0xb1}}));
+    CHECK(qi_ok(swap, {0x3d585d5a,0xbd4a,0x489e,{0xb1,0xf4,0x3d,0xbc,0xb6,0x45,0x2f,0xfb}}));
+    CHECK(com_call(swap, 31, 2) == 0);    // SetMaximumFrameLatency
+    CHECK(com_call(swap, 32, E) == 0);
+    guest_read(ctx, E, lat); CHECK(lat == 2);
+    CHECK(com_call(swap, 36) == 0);       // GetCurrentBackBufferIndex
+    // IDXGIFactory1-7 + EnumAdapterByGpuPreference / CheckFeatureSupport
+    CHECK(qi_ok(factory, {0x25483823,0xcd46,0x4c7d,{0x86,0xca,0x47,0xaa,0x95,0xb8,0x37,0xbd}}));
+    CHECK(qi_ok(factory, {0x1bc6ea02,0xef36,0x464f,{0xbf,0x0c,0x21,0xca,0x39,0xe5,0x16,0x8a}}));
+    CHECK(qi_ok(factory, {0x7632e1f5,0xee65,0x4dca,{0x87,0xfd,0x84,0xcd,0x75,0xf8,0x83,0x8d}}));
+    CHECK(qi_ok(factory, {0xc1b6694f,0xff09,0x44a9,{0xb0,0x3c,0x77,0x90,0x0a,0x0a,0x1d,0x17}}));
+    CHECK(qi_ok(factory, {0xa4966eed,0x76db,0x44da,{0x84,0xc1,0xee,0x9a,0x7a,0xfb,0x20,0xa8}}));
+    CHECK(com_call(factory, 25) == 0);    // GetCreationFlags
+    CHECK(com_call(factory, 29, 0, 1, A, F) == 0);  // EnumAdapterByGpuPreference
+    uint64_t ad3 = 0; guest_read(ctx, F, ad3); CHECK(ad3 != 0);
+    std::memset(ctx.mem + E, 0xff, 4);
+    CHECK(com_call(factory, 28, 0, E, 4) == 0);  // tearing FALSE
+    uint32_t tear = 1; guest_read(ctx, E, tear); CHECK(tear == 0);
+    // IDXGIAdapter1-4 + QueryVideoMemoryInfo/GetDesc3
+    CHECK(qi_ok(adapter, {0x29038f61,0x3839,0x4626,{0x91,0xfd,0x08,0x68,0x79,0x01,0x1a,0x05}}));
+    CHECK(qi_ok(adapter, {0x0aa1ae0a,0xfa0e,0x4b84,{0x86,0x44,0xe0,0x5f,0xf8,0xe5,0xac,0xb5}}));
+    CHECK(qi_ok(adapter, {0x645967a4,0x1392,0x4310,{0xa7,0x98,0x80,0x53,0xce,0x3e,0x93,0xfd}}));
+    CHECK(qi_ok(adapter, {0x3c8d99d1,0x4fbf,0x4181,{0xa8,0x2c,0xaf,0x66,0xbf,0x7b,0xd2,0x4e}}));
+    CHECK(com_call(adapter, 14, 0, E) == 0);  // QueryVideoMemoryInfo
+    uint64_t budget = 0; guest_read(ctx, E, budget); CHECK(budget != 0);
+    CHECK(com_call(adapter, 18, G) == 0);        // GetDesc3
+    // DXGIGetDebugInterface1 real debug object (was E_NOTIMPL)
+    put_guid(A, 0xc5a05f0c, 0x16f2, 0x4adf,
+             (const uint8_t[]){0x9f,0x4d,0xa8,0xc4,0xd5,0x8a,0xc5,0x50});
+    CHECK(call("dxgi.dll", "DXGIGetDebugInterface1", 0, A, F) == 0);
+    uint64_t dbg = 0; guest_read(ctx, F, dbg); CHECK(dbg != 0);
+    CHECK(com_call(dbg, 3, 0, 0) == 0);   // ReportLiveObjects
+    CHECK(qi_ok(device, {0x79cf2233,0x7536,0x4948,{0x9d,0x36,0x1e,0x46,0x92,0xdc,0x57,0x60}}));
+  }
   // QueryInterface bad IID -> E_NOINTERFACE, AddRef/Release counts
   std::memset(ctx.mem+A,0,16); guest_write(ctx,A,(uint32_t)0xdeadbeef);
   CHECK(com_call(device,0,A,F)==0x80004002u);

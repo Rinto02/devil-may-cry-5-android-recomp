@@ -32,7 +32,7 @@ namespace {
 constexpr uint32_t kSOk = 0, kEFail = 0x80004005u, kENotImpl = 0x80004001u,
                    kEInvalidArg = 0x80070057u, kENoInterface = 0x80004002u,
                    kDxgiNotFound = 0x887A0002u, kDxgiUnsupported = 0x887A0004u;
-enum Kind : uint32_t { kDead = 0, kFactory, kAdapter, kSwapChain, kDevice, kContext, kChild, kDxgiDevice, kBlob };
+enum Kind : uint32_t { kDead = 0, kFactory, kAdapter, kSwapChain, kDevice, kContext, kChild, kDxgiDevice, kBlob, kMultithread, kDebug };
 constexpr uint64_t kComBase = 0x7FF100000000ull;
 constexpr int kSlots = 160;
 
@@ -93,23 +93,86 @@ const Guid kIidContext{0xc0bfa96c, 0xe089, 0x44fb, {0x8e, 0xaf, 0x26, 0xf8, 0x79
 const Guid kIidDxgiObject{0xaec22fb8, 0x76f3, 0x4639, {0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e}};
 const Guid kIidDxgiDevice{0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
 const Guid kIidFactory2{0x50c83a1c, 0xe072, 0x4c48, {0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0}};
-const Guid kIidAdapter2{0x0aa1ae0a, 0xfa0e, 0x4b84, {0x86, 0x44, 0xe0, 0x5f, 0xb8, 0xd5, 0xac, 0xb5}};
+const Guid kIidAdapter2{0x0aa1ae0a, 0xfa0e, 0x4b84, {0x86, 0x44, 0xe0, 0x5f, 0xf8, 0xe5, 0xac, 0xb5}};
 const Guid kIidSwapChain1{0x790a45f7, 0x0d42, 0x4876, {0x98, 0x3a, 0x0a, 0x55, 0xcf, 0xe6, 0xf4, 0xaa}};
 const Guid kIidDevice1{0xa04bfb29, 0x08ef, 0x43d6, {0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86}};
 const Guid kIidBlob{0x8ba5fb08, 0x5195, 0x40e2, {0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02}};
+// Whole interface families (device QI IDXGIDevice1 77db970f-6276-48ba
+// returned E_NOINTERFACE -> guest FatalAppExitW after d3d11_create OK).
+// Vtables are slot-indexed thunks, so a newer interface is the same
+// object with extra slots dispatched in com_dispatch by kind+slot.
+const Guid kIidDxgiDevice1{0x77db970f, 0x6276, 0x48ba, {0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c}};
+const Guid kIidDxgiDevice2{0x05008617, 0xfbfd, 0x4051, {0xa7, 0x90, 0x14, 0x48, 0x84, 0xb4, 0xf6, 0xa9}};
+const Guid kIidDxgiDevice3{0x6007896c, 0x3244, 0x4afd, {0xbf, 0x18, 0xa6, 0xd3, 0xbe, 0xda, 0x50, 0x23}};
+const Guid kIidDxgiDevice4{0x95b4f95f, 0xd8da, 0x4ca4, {0x9e, 0xe6, 0x3b, 0x76, 0xd5, 0x96, 0x8a, 0x10}};
+const Guid kIidDevice2{0x9d06dffa, 0xd1e5, 0x4d07, {0x83, 0xa8, 0x1b, 0xb1, 0x23, 0xf2, 0xf8, 0x41}};
+const Guid kIidDevice3{0xa05c8c37, 0xd2c6, 0x4732, {0xb3, 0xa0, 0x9c, 0xe0, 0xb0, 0xdc, 0x9a, 0xe6}};
+const Guid kIidDevice4{0x8992ab71, 0x02e6, 0x4b8d, {0xba, 0x48, 0xb0, 0x56, 0xdc, 0xda, 0x42, 0xc4}};
+const Guid kIidDevice5{0x8ffde202, 0xa0e7, 0x45df, {0x9e, 0x01, 0xe8, 0x37, 0x80, 0x1b, 0x5e, 0xa0}};
+const Guid kIidContext1{0xbbb2c6fa, 0xb5fb, 0x4082, {0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1}};
+const Guid kIidContext2{0x420d5b32, 0xb90c, 0x4da4, {0xbe, 0xf0, 0x35, 0x9f, 0x6a, 0x24, 0xa8, 0x3a}};
+const Guid kIidContext3{0xb4e3c01d, 0xe79e, 0x4637, {0x91, 0xb2, 0x51, 0x0e, 0x9f, 0x4c, 0x9b, 0x8f}};
+const Guid kIidContext4{0x917600da, 0xf58c, 0x4c33, {0x98, 0xd8, 0x3e, 0x15, 0xb3, 0x90, 0xfa, 0x24}};
+const Guid kIidSwapChain2{0xa8be2ac4, 0x199f, 0x4946, {0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7}};
+const Guid kIidSwapChain3{0x94d99bdb, 0xf1f8, 0x4ab0, {0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1}};
+const Guid kIidSwapChain4{0x3d585d5a, 0xbd4a, 0x489e, {0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb}};
+const Guid kIidFactory3{0x25483823, 0xcd46, 0x4c7d, {0x86, 0xca, 0x47, 0xaa, 0x95, 0xb8, 0x37, 0xbd}};
+const Guid kIidFactory4{0x1bc6ea02, 0xef36, 0x464f, {0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a}};
+const Guid kIidFactory5{0x7632e1f5, 0xee65, 0x4dca, {0x87, 0xfd, 0x84, 0xcd, 0x75, 0xf8, 0x83, 0x8d}};
+const Guid kIidFactory6{0xc1b6694f, 0xff09, 0x44a9, {0xb0, 0x3c, 0x77, 0x90, 0x0a, 0x0a, 0x1d, 0x17}};
+const Guid kIidFactory7{0xa4966eed, 0x76db, 0x44da, {0x84, 0xc1, 0xee, 0x9a, 0x7a, 0xfb, 0x20, 0xa8}};
+const Guid kIidAdapter3{0x645967a4, 0x1392, 0x4310, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd}};
+const Guid kIidAdapter4{0x3c8d99d1, 0x4fbf, 0x4181, {0xa8, 0x2c, 0xaf, 0x66, 0xbf, 0x7b, 0xd2, 0x4e}};
+const Guid kIidMultithread{0x9b7e4e00, 0x342c, 0x4106, {0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}};
+const Guid kIidDxgiDebug{0x119e7452, 0xde9e, 0x40fe, {0x88, 0x06, 0x88, 0xf9, 0x0c, 0x12, 0xb4, 0x41}};
+const Guid kIidDxgiDebug1{0xc5a05f0c, 0x16f2, 0x4adf, {0x9f, 0x4d, 0xa8, 0xc4, 0xd5, 0x8a, 0xc5, 0x50}};
+const Guid kIidDxgiInfoQueue{0xd67441c7, 0x672a, 0x476f, {0x9e, 0x82, 0xcd, 0x55, 0xb4, 0x49, 0x49, 0xce}};
+const Guid kIidD3d11Debug{0x79cf2233, 0x7536, 0x4948, {0x9d, 0x36, 0x1e, 0x46, 0x92, 0xdc, 0x57, 0x60}};
+const Guid kIidD3d11InfoQueue{0x6543dbb6, 0x1b48, 0x42f5, {0xab, 0x82, 0x97, 0xb0, 0xbb, 0xef, 0xd0, 0x3e}};
+const Guid kIidDxgiDeviceSubObject{0x3d3e0379, 0xf9de, 0x4d58, {0xbb, 0x6c, 0x18, 0xd6, 0x29, 0x92, 0xf1, 0xa6}};
+bool iid_in(const Guid& g, std::initializer_list<Guid> list) {
+  for (const Guid& x : list) if (guid_eq(g, x)) return true;
+  return false;
+}
+bool is_dxgi_device_iid(const Guid& g) {
+  return iid_in(g, {kIidDxgiDevice, kIidDxgiDevice1, kIidDxgiDevice2,
+                    kIidDxgiDevice3, kIidDxgiDevice4});
+}
+bool is_d3d11_device_iid(const Guid& g) {
+  return iid_in(g, {kIidDevice, kIidDevice1, kIidDevice2, kIidDevice3,
+                    kIidDevice4, kIidDevice5});
+}
+void log_iid(const char* what, Kind kind, const Guid& g) {
+  std::fprintf(stderr,
+      "checkpoint d3d11 QI %s kind=%u iid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
+      what, kind, g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3],
+      g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+}
 bool iid_allowed(Kind kind, const Guid& g) {
   if (guid_eq(g, kIidUnknown)) return true;
   switch (kind) {
-    case kFactory: return guid_eq(g, kIidFactory) || guid_eq(g, kIidFactory1) ||
-                          guid_eq(g, kIidFactory2) || guid_eq(g, kIidDxgiObject);
-    case kAdapter: return guid_eq(g, kIidAdapter) || guid_eq(g, kIidAdapter1) ||
-                          guid_eq(g, kIidAdapter2) || guid_eq(g, kIidDxgiObject);
-    case kSwapChain: return guid_eq(g, kIidSwapChain) || guid_eq(g, kIidSwapChain1) ||
-                            guid_eq(g, kIidDxgiObject);
-    case kDevice: return guid_eq(g, kIidDevice) || guid_eq(g, kIidDevice1);
-    case kDxgiDevice: return guid_eq(g, kIidDxgiDevice) || guid_eq(g, kIidDxgiObject);
+    case kFactory:
+      return iid_in(g, {kIidFactory, kIidFactory1, kIidFactory2, kIidFactory3,
+                        kIidFactory4, kIidFactory5, kIidFactory6, kIidFactory7,
+                        kIidDxgiObject});
+    case kAdapter:
+      return iid_in(g, {kIidAdapter, kIidAdapter1, kIidAdapter2, kIidAdapter3,
+                        kIidAdapter4, kIidDxgiObject});
+    case kSwapChain:
+      return iid_in(g, {kIidSwapChain, kIidSwapChain1, kIidSwapChain2,
+                        kIidSwapChain3, kIidSwapChain4, kIidDxgiObject,
+                        kIidDxgiDeviceSubObject});
+    case kDevice: return is_d3d11_device_iid(g);
+    case kDxgiDevice:
+      return is_dxgi_device_iid(g) || guid_eq(g, kIidDxgiObject);
+    case kMultithread: return guid_eq(g, kIidMultithread);
+    case kDebug:
+      return iid_in(g, {kIidDxgiDebug, kIidDxgiDebug1, kIidDxgiInfoQueue,
+                        kIidD3d11Debug, kIidD3d11InfoQueue});
     case kBlob: return guid_eq(g, kIidBlob);
-    case kContext: return guid_eq(g, kIidContext);
+    case kContext:
+      return iid_in(g, {kIidContext, kIidContext1, kIidContext2, kIidContext3,
+                        kIidContext4});
     case kChild: return true;
     default: return false;
   }
@@ -174,33 +237,49 @@ void com_dispatch(GuestCtx& c, int slot) {
     if (!c.gpr[RDX] || !c.gpr[8] || !guest_read(c, c.gpr[RDX], g)) {
       c.gpr[RAX] = kEInvalidArg; return;
     }
-    if (kind == kDevice && guid_eq(g, kIidDxgiDevice)) {
-      // Separate interface object: IDXGIDevice slot 7 (GetAdapter)
-      // collides with ID3D11Device slot 7 (CreateUAV) on one vtable.
-      // Device dispatch 11350769 faulted null right after
-      // D3D11CreateDevice -- this QI returning E_NOINTERFACE with a
-      // null ppv the guest dereferenced is the likely cause.
-      uint64_t wrap = make_object(c, kDxgiDevice);
+    // Cross-interface QI needs a wrapper object (slot layouts collide
+    // on one vtable: IDXGIDevice slot 7 GetAdapter vs ID3D11Device
+    // slot 7 CreateUAV; ID3D11Multithread slot 3 Enter vs CreateBuffer).
+    Kind wrap_kind = kDead;
+    uint64_t wrap_owner = self;
+    if (kind == kDevice && is_dxgi_device_iid(g)) wrap_kind = kDxgiDevice;
+    else if ((kind == kDevice || kind == kContext || kind == kDxgiDevice) &&
+             guid_eq(g, kIidMultithread)) {
+      wrap_kind = kMultithread;
+      if (kind == kContext) { guest_read(c, self + 16, wrap_owner); }
+      if (kind == kDxgiDevice) { guest_read(c, self + 16, wrap_owner); }
+    } else if (kind == kDevice &&
+               iid_in(g, {kIidD3d11Debug, kIidD3d11InfoQueue}))
+      wrap_kind = kDebug;
+    else if (kind == kDxgiDevice && is_d3d11_device_iid(g)) {
+      uint64_t dev = 0; guest_read(c, self + 16, dev);
+      if (!dev) { c.gpr[RAX] = kEFail; return; }
+      add_ref(c, dev);
+      guest_write(c, c.gpr[8], dev);
+      log_iid("OK->device", kind, g);
+      c.gpr[RAX] = kSOk; return;
+    }
+    if (wrap_kind != kDead) {
+      uint64_t wrap = make_object(c, wrap_kind);
       if (!wrap) { c.gpr[RAX] = kEFail; return; }
-      guest_write(c, wrap + 16, self);
-      add_ref(c, self);
+      guest_write(c, wrap + 16, wrap_owner);
+      // IDXGIDevice1 default MaximumFrameLatency is 1.
+      if (wrap_kind == kDxgiDevice) set_field32(c, wrap, 216, 1);
+      add_ref(c, wrap_owner);
       guest_write(c, c.gpr[8], wrap);
-      std::fprintf(stderr, "checkpoint d3d11 QI IDXGIDevice wrap=0x%llx dev=0x%llx\n",
-                   (unsigned long long)wrap, (unsigned long long)self);
+      log_iid(wrap_kind == kDxgiDevice ? "IDXGIDevice-family" :
+              wrap_kind == kMultithread ? "ID3D11Multithread" : "debug",
+              kind, g);
       c.gpr[RAX] = kSOk; return;
     }
     if (!iid_allowed(kind, g)) {
       guest_write(c, c.gpr[8], (uint64_t)0);
-      std::fprintf(stderr,
-                   "checkpoint d3d11 QI E_NOINTERFACE kind=%u iid=%08x-%04x-%04x\n",
-                   kind, g.d1, g.d2, g.d3);
+      log_iid("E_NOINTERFACE", kind, g);
       c.gpr[RAX] = kENoInterface; return;
     }
     add_ref(c, self);
     guest_write(c, c.gpr[8], self);
-    std::fprintf(stderr,
-        "checkpoint d3d11 QI OK kind=%u iid=%08x-%04x-%04x self=0x%llx\n",
-        kind, g.d1, g.d2, g.d3, (unsigned long long)self);
+    log_iid("OK", kind, g);
     c.gpr[RAX] = kSOk; return;
   }
   if (slot == 1) { c.gpr[RAX] = add_ref(c, self); return; }
@@ -268,6 +347,33 @@ void com_dispatch(GuestCtx& c, int slot) {
         c.gpr[RAX] = kSOk; return;
       }
       if (slot >= 16 && slot <= 23) { c.gpr[RAX] = kSOk; return; }
+      // Factory3 25 GetCreationFlags; Factory4 26 EnumAdapterByLuid /
+      // 27 EnumWarpAdapter; Factory5 28 CheckFeatureSupport;
+      // Factory6 29 EnumAdapterByGpuPreference; Factory7 30/31
+      // Register/UnregisterAdaptersChangedEvent.
+      if (slot == 25) { c.gpr[RAX] = 0; return; }
+      if (slot == 26 || slot == 27 || slot == 29) {
+        uint64_t pp = slot == 27 ? c.gpr[8] : c.gpr[9];
+        if (slot == 29) { uint64_t v = 0;
+          guest_read(c, c.gpr[RSP] + 0x28, v); pp = v; }
+        if (!pp) { c.gpr[RAX] = kEInvalidArg; return; }
+        if ((slot == 26 || slot == 29) && c.gpr[RDX] != 0 && slot == 29) {
+          guest_write(c, pp, (uint64_t)0); c.gpr[RAX] = kDxgiNotFound; return;
+        }
+        uint64_t ad = make_adapter(c);
+        guest_write(c, pp, ad);
+        c.gpr[RAX] = ad ? kSOk : kEFail; return;
+      }
+      if (slot == 28) {  // CheckFeatureSupport: tearing honestly FALSE
+        if (c.gpr[8] && guest_range(c, c.gpr[8], (uint32_t)c.gpr[9]))
+          std::memset(c.mem + c.gpr[8], 0, (size_t)(uint32_t)c.gpr[9]);
+        c.gpr[RAX] = c.gpr[8] ? kSOk : kEInvalidArg; return;
+      }
+      if (slot == 30) {
+        if (c.gpr[8]) guest_write(c, c.gpr[8], (uint32_t)1);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 31) { c.gpr[RAX] = kSOk; return; }
       break;
     case kAdapter:
       if (slot == 7) { c.gpr[RAX] = kDxgiNotFound; return; }  // EnumOutputs
@@ -282,6 +388,31 @@ void com_dispatch(GuestCtx& c, int slot) {
         fill_adapter_desc(c, c.gpr[RDX], true);
         if (guest_range(c, c.gpr[RDX], 316))
           guest_write(c, c.gpr[RDX] + 312, (uint32_t)0);
+        c.gpr[RAX] = kSOk; return;
+      }
+      // Adapter3: 12/13 content-protection event, 14
+      // QueryVideoMemoryInfo, 15 SetVideoMemoryReservation, 16/17
+      // budget-change event. Adapter4: 18 GetDesc3.
+      if (slot == 12 || slot == 16) {
+        if (c.gpr[8]) guest_write(c, c.gpr[8], (uint32_t)1);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 13 || slot == 15 || slot == 17) { c.gpr[RAX] = kSOk; return; }
+      if (slot == 14) {  // DXGI_QUERY_VIDEO_MEMORY_INFO (32B)
+        if (!c.gpr[8] || !guest_range(c, c.gpr[8], 32)) {
+          c.gpr[RAX] = kEInvalidArg; return;
+        }
+        std::memset(c.mem + c.gpr[8], 0, 32);
+        guest_write(c, c.gpr[8], (uint64_t)4ull << 30);  // Budget
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 18) {  // GetDesc3 = Desc2 + Flags3
+        if (!c.gpr[RDX]) { c.gpr[RAX] = kEInvalidArg; return; }
+        fill_adapter_desc(c, c.gpr[RDX], true);
+        if (guest_range(c, c.gpr[RDX], 320)) {
+          guest_write(c, c.gpr[RDX] + 312, (uint32_t)0);
+          guest_write(c, c.gpr[RDX] + 316, (uint32_t)0);
+        }
         c.gpr[RAX] = kSOk; return;
       }
       break;
@@ -325,6 +456,47 @@ void com_dispatch(GuestCtx& c, int slot) {
         c.gpr[RAX] = c.gpr[RDX] ? kSOk : kEInvalidArg; return;
       }
       if (slot == 23) { c.gpr[RAX] = 0; return; }  // IsTemporaryMonoSupported
+      // SwapChain2: 29 SetSourceSize 30 GetSourceSize 31
+      // SetMaximumFrameLatency 32 GetMaximumFrameLatency 33
+      // GetFrameLatencyWaitableObject 34/35 matrix. SwapChain3: 36
+      // GetCurrentBackBufferIndex 37 CheckColorSpaceSupport 38
+      // SetColorSpace1 39 ResizeBuffers1. SwapChain4: 40 SetHDRMetaData.
+      if (slot == 29) {
+        guest_write(c, self + 48, (uint32_t)c.gpr[RDX]);
+        guest_write(c, self + 52, (uint32_t)c.gpr[8]);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 30) {
+        uint32_t w = 0, h = 0;
+        guest_read(c, self + 48, w); guest_read(c, self + 52, h);
+        if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], w);
+        if (c.gpr[8]) guest_write(c, c.gpr[8], h);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 31) { set_field32(c, self, 216, (uint32_t)c.gpr[RDX]);
+                        c.gpr[RAX] = kSOk; return; }
+      if (slot == 32) {
+        if (c.gpr[RDX]) guest_write(c, c.gpr[RDX],
+                                     field32(c, self, 216) ? field32(c, self, 216) : 1);
+        c.gpr[RAX] = c.gpr[RDX] ? kSOk : kEInvalidArg; return;
+      }
+      if (slot == 33) { c.gpr[RAX] = 0; return; }  // no waitable object
+      if (slot == 34 || slot == 38 || slot == 40) { c.gpr[RAX] = kSOk; return; }
+      if (slot == 35) {
+        if (c.gpr[RDX] && guest_range(c, c.gpr[RDX], 24))
+          std::memset(c.mem + c.gpr[RDX], 0, 24);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 36) { c.gpr[RAX] = 0; return; }  // back buffer index
+      if (slot == 37) {
+        if (c.gpr[8]) guest_write(c, c.gpr[8], (uint32_t)0);
+        c.gpr[RAX] = c.gpr[8] ? kSOk : kEInvalidArg; return;
+      }
+      if (slot == 39) {  // ResizeBuffers1(count,w,h,format,flags,...)
+        if (c.gpr[8]) guest_write(c, self + 48, (uint32_t)c.gpr[8]);
+        if (c.gpr[9]) guest_write(c, self + 52, (uint32_t)c.gpr[9]);
+        c.gpr[RAX] = kSOk; return;
+      }
       if (slot >= 19 && slot <= 28) { c.gpr[RAX] = kSOk; return; }
       if (slot == 10) { set_field32(c, self, 32, c.gpr[RDX] ? 1 : 0);
                          c.gpr[RAX] = kSOk; return; }
@@ -483,6 +655,40 @@ void com_dispatch(GuestCtx& c, int slot) {
       if (slot == 41) { set_field32(c, self, 36, (uint32_t)c.gpr[RDX]);
                         c.gpr[RAX] = kSOk; return; }
       if (slot == 42) { c.gpr[RAX] = field32(c, self, 36); return; }
+      // Device1: 43 GetImmediateContext1 44 CreateDeferredContext1
+      // 45/46 CreateBlend/RasterizerState1 47 CreateDeviceContextState
+      // 48 OpenSharedResource1 49 OpenSharedResourceByName.
+      // Device2: 50 GetImmediateContext2 51 CreateDeferredContext2
+      // 52 GetResourceTiling 53 CheckMultisampleQualityLevels1.
+      // Device3: 54-60 Create*1/2 61 GetImmediateContext3 62
+      // CreateDeferredContext3 63 WriteToSubresource 64
+      // ReadFromSubresource. Device4: 65/66 device-removed event.
+      // Device5: 67 OpenSharedFence 68 CreateFence.
+      if (slot == 43 || slot == 50 || slot == 61) {
+        if (!c.gpr[RDX] || !device) { c.gpr[RAX] = kEInvalidArg; return; }
+        add_ref(c, device);
+        guest_write(c, c.gpr[RDX], device);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 44 || slot == 51 || slot == 62) {
+        uint64_t pp = slot == 44 ? c.gpr[9] : c.gpr[9];
+        if (!pp) { c.gpr[RAX] = kEInvalidArg; return; }
+        uint64_t ctx = make_object(c, kContext);
+        if (!ctx) { c.gpr[RAX] = kEFail; return; }
+        guest_write(c, ctx + 16, self);
+        guest_write(c, pp, ctx);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot >= 45 && slot <= 49 || slot >= 52 && slot <= 60 ||
+          slot >= 65 && slot <= 68) {
+        std::fprintf(stderr, "checkpoint d3d11 Device slot=%d E_NOTIMPL\n", slot);
+        c.gpr[RAX] = kENotImpl; return;
+      }
+      if (slot == 63 || slot == 64) {  // void subresource copy: logged
+        std::fprintf(stderr, "checkpoint d3d11 Device slot=%d subresource no-op\n",
+                     slot);
+        c.gpr[RAX] = kSOk; return;
+      }
       break;
     }
     case kContext: {
@@ -593,6 +799,32 @@ void com_dispatch(GuestCtx& c, int slot) {
         std::fprintf(stderr, "checkpoint dxgi Device slot=%d E_NOTIMPL\n", slot);
         c.gpr[RAX] = kENotImpl; return;
       }
+      // Device1: 12 SetMaximumFrameLatency 13 GetMaximumFrameLatency
+      // (real store; likely the call after QI IDXGIDevice1).
+      // Device2: 14 OfferResources 15 ReclaimResources 16
+      // EnqueueSetEvent. Device3: 17 Trim. Device4: 18
+      // OfferResources1 19 ReclaimResources1.
+      if (slot == 12) {
+        set_field32(c, self, 216, (uint32_t)c.gpr[RDX]);
+        std::fprintf(stderr, "checkpoint dxgi SetMaximumFrameLatency=%u\n",
+                     (uint32_t)c.gpr[RDX]);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 13) {
+        uint32_t v = field32(c, self, 216);
+        if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], v ? v : 1);
+        c.gpr[RAX] = c.gpr[RDX] ? kSOk : kEInvalidArg; return;
+      }
+      if (slot == 15 || slot == 19) {  // ReclaimResources[1]: all reclaimed
+        uint64_t p = slot == 15 ? c.gpr[9] : 0;
+        if (slot == 19) guest_read(c, c.gpr[RSP] + 0x28, p);
+        if (p && guest_range(c, p, 4))
+          std::memset(c.mem + p, 0, 4 * (size_t)(uint32_t)c.gpr[8]);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 14 || slot == 16 || slot == 17 || slot == 18) {
+        c.gpr[RAX] = kSOk; return;  // Offer/EnqueueSetEvent/Trim void-ish
+      }
       break;  // 3-5 private data below
     }
     case kBlob: {
@@ -604,6 +836,30 @@ void com_dispatch(GuestCtx& c, int slot) {
         uint64_t sz = 0; guest_read(c, self + 200, sz);
         c.gpr[RAX] = sz; return;
       }
+      c.gpr[RAX] = kENotImpl; return;
+    }
+    case kMultithread: {
+      // 3 Enter 4 Leave 5 SetMultithreadProtected 6
+      // GetMultithreadProtected; state stored on the device (+220)
+      // so every wrapper QI sees the same value.
+      if (slot == 3 || slot == 4) { c.gpr[RAX] = kSOk; return; }
+      if (slot == 5) {
+        uint32_t old = device ? field32(c, device, 220) : 0;
+        if (device) set_field32(c, device, 220, c.gpr[RDX] ? 1 : 0);
+        c.gpr[RAX] = old; return;
+      }
+      if (slot == 6) {
+        c.gpr[RAX] = device ? field32(c, device, 220) : 0; return;
+      }
+      c.gpr[RAX] = kENotImpl; return;
+    }
+    case kDebug: {
+      // IDXGIDebug 3 ReportLiveObjects; Debug1 4/5 leak tracking
+      // on/off, 6 IsLeakTrackingEnabled. ID3D11Debug/InfoQueue share
+      // this object; extra slots honest E_NOTIMPL logged.
+      if (slot == 3 || slot == 4 || slot == 5) { c.gpr[RAX] = kSOk; return; }
+      if (slot == 6) { c.gpr[RAX] = 0; return; }
+      std::fprintf(stderr, "checkpoint dxgi Debug slot=%d E_NOTIMPL\n", slot);
       c.gpr[RAX] = kENotImpl; return;
     }
     default: break;
@@ -637,8 +893,7 @@ void s_create_dxgi_factory1(GuestCtx& c) {  // (riid, ppFactory)
   }
   if (!iid_allowed(kFactory, g)) {
     guest_write(c, c.gpr[RDX], (uint64_t)0);
-    std::fprintf(stderr, "checkpoint dxgi CreateDXGIFactory E_NOINTERFACE iid=%08x-%04x-%04x\n",
-                 g.d1, g.d2, g.d3);
+    log_iid("E_NOINTERFACE factory", kFactory, g);
     c.gpr[RAX] = kENoInterface; return;
   }
   uint64_t f = make_object(c, kFactory);
@@ -657,9 +912,22 @@ void s_create_dxgi_factory2(GuestCtx& c) {  // (flags, riid, ppFactory)
                (unsigned long long)flags, (unsigned long long)c.gpr[RAX]);
 }
 void s_dxgi_debug_interface(GuestCtx& c) {  // (flags, riid, ppDebug)
-  if (c.gpr[8]) guest_write(c, c.gpr[8], (uint64_t)0);
-  std::fprintf(stderr, "checkpoint dxgi DXGIGetDebugInterface1 E_NOTIMPL\n");
-  c.gpr[RAX] = kENotImpl;
+  ensure_thunks();
+  Guid g{};
+  if (!c.gpr[RDX] || !c.gpr[8] || !guest_read(c, c.gpr[RDX], g)) {
+    c.gpr[RAX] = kEInvalidArg; return;
+  }
+  if (!iid_allowed(kDebug, g)) {
+    guest_write(c, c.gpr[8], (uint64_t)0);
+    log_iid("E_NOINTERFACE debug", kDebug, g);
+    c.gpr[RAX] = kENoInterface; return;
+  }
+  uint64_t dbg = make_object(c, kDebug);
+  if (!dbg) { c.gpr[RAX] = kEFail; return; }
+  guest_write(c, c.gpr[8], dbg);
+  std::fprintf(stderr, "checkpoint dxgi DXGIGetDebugInterface1 dbg=0x%llx\n",
+               (unsigned long long)dbg);
+  c.gpr[RAX] = kSOk;
 }
 // Shared D3D11CreateDevice / ...AndSwapChain core. Stack layout
 // differs only after sdkVersion (arg7): plain ppDevice/pLevel/ppCtx
