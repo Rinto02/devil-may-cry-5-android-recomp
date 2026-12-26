@@ -303,6 +303,47 @@ int main() {
   stack(0,F); stack(1,H);
   CHECK(call("advapi32.dll","RegQueryValueExW",key,A,0,G)==0);
   CHECK(get16(F).size()>10);
+  // Typed CurrentVersion values (device dispatch 5368): ReleaseID and
+  // CurrentBuild are short REG_SZ fitting cap 64; UBR is REG_DWORD cap 4.
+  // Old shim returned a 114-byte path for all -> MORE_DATA -> empty buffer.
+  {
+    uint32_t ty=0, sz=0, dw=0;
+    put16(A,"ReleaseID"); guest_write(ctx,H,(uint32_t)64);
+    stack(0,F); stack(1,H);
+    CHECK(call("advapi32.dll","RegQueryValueExW",key,A,0,G)==0);
+    guest_read(ctx,G,ty); guest_read(ctx,H,sz);
+    CHECK(ty==1 && sz==10 && get16(F)=="22H2");
+    put16(A,"CurrentBuild"); guest_write(ctx,H,(uint32_t)64);
+    stack(0,F); stack(1,H);
+    CHECK(call("advapi32.dll","RegQueryValueExW",key,A,0,G)==0);
+    guest_read(ctx,G,ty); guest_read(ctx,H,sz);
+    CHECK(ty==1 && sz==12 && get16(F)=="19045");
+    put16(A,"UBR"); guest_write(ctx,H,(uint32_t)4);
+    stack(0,F); stack(1,H);
+    CHECK(call("advapi32.dll","RegQueryValueExW",key,A,0,G)==0);
+    guest_read(ctx,G,ty); guest_read(ctx,H,sz); guest_read(ctx,F,dw);
+    CHECK(ty==4 && sz==4 && dw==3803);
+    // Size-query (data null) and too-small buffer report need, MORE_DATA.
+    put16(A,"UBR"); guest_write(ctx,H,(uint32_t)0);
+    stack(0,0); stack(1,H);
+    CHECK(call("advapi32.dll","RegQueryValueExW",key,A,0,G)==0);
+    guest_read(ctx,H,sz); CHECK(sz==4);
+    guest_write(ctx,H,(uint32_t)2);
+    stack(0,F); stack(1,H);
+    CHECK(call("advapi32.dll","RegQueryValueExW",key,A,0,G)==234);
+    // A variant: ANSI bytes, need without wide doubling.
+    put8(A,"CurrentBuild"); guest_write(ctx,H,(uint32_t)64);
+    stack(0,F); stack(1,H);
+    CHECK(call("advapi32.dll","RegQueryValueExA",key,A,0,G)==0);
+    guest_read(ctx,H,sz);
+    CHECK(sz==6 && std::strcmp((const char*)ctx.mem+F,"19045")==0);
+    // RegGetValueW stack-arg shape.
+    put16(A,"UBR"); guest_write(ctx,H,(uint32_t)4);
+    stack(0,G); stack(1,F); stack(2,H);
+    CHECK(call("advapi32.dll","RegGetValueW",key,0,A,0)==0);
+    guest_read(ctx,G,ty); guest_read(ctx,F,dw);
+    CHECK(ty==4 && dw==3803);
+  }
   CHECK(call("shell32.dll","SHGetKnownFolderPath",A,0,0,G)==0);
   uint64_t kp=0; guest_read(ctx,G,kp); CHECK(kp!=0 && get16(kp).size()>3);
   put8(A,"configs\\runtime.args");

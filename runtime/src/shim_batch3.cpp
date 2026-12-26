@@ -2175,22 +2175,105 @@ void s_reg_open_key_ex_w(GuestCtx& c) {
                wide_to_utf8(read_wide(c, c.gpr[RDX], 256)).c_str());
   c.gpr[RAX] = 0;
 }
-void s_reg_query_value_ex_w(GuestCtx& c) {
-  // (key, valueName, reserved, type*, data stack0, size* stack1)
-  std::string name = wide_to_utf8(read_wide(c, c.gpr[RDX], 256));
-  const char* val = "C:\\Windows\\System32\\DriverStore\\FileRepository\\adreno825";
-  uint32_t need = (uint32_t)(std::strlen(val) + 1) * 2;
-  if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)1);  // REG_SZ
-  uint64_t data = stack_arg(c, 0), size_ptr = stack_arg(c, 1);
+void s_reg_open_key_ex_a(GuestCtx& c) {
+  uint64_t out = stack_arg(c, 0);
+  if (out) guest_write(c, out, (uint64_t)0x52454731);
+  std::fprintf(stderr, "checkpoint path RegOpenKeyExA subkey=\"%s\"\n",
+               read_narrow(c, c.gpr[RDX], 256).c_str());
+  c.gpr[RAX] = 0;
+}
+// Typed registry values. Device dispatch 5368: CurrentVersion key queried
+// ReleaseID (cap 64), CurrentBuild (cap 64), UBR (cap 4 = DWORD). The old
+// shim returned one 114-byte driver-store REG_SZ for every name, so all
+// three got ERROR_MORE_DATA, buffers stayed empty, and the caller's path
+// normalize underflowed. Values must match real types/sizes: version
+// strings short REG_SZ, UBR/major/minor REG_DWORD, paths REG_SZ.
+struct RegVal { uint32_t type; const char* sz; uint32_t dw; };
+RegVal reg_value_for(const std::string& name) {
+  auto has = [&](const char* s) { return name.find(s) != std::string::npos; };
+  // REG_DWORD values (type 4)
+  if (name == "UBR") return {4, nullptr, 3803};  // 19045.3803
+  if (name == "CurrentMajorVersionNumber") return {4, nullptr, 10};
+  if (name == "CurrentMinorVersionNumber") return {4, nullptr, 0};
+  if (name == "InstallDate") return {4, nullptr, 1700000000};
+  if (name == "InstallTime") return {4, nullptr, 1700000000};
+  if (has("Enable") || has("Disable") || has("Allow") || has("Deny"))
+    return {4, nullptr, 1};
+  // CurrentVersion REG_SZ values, consistent with RtlGetVersion 10.0.19045
+  if (name == "ReleaseID" || name == "DisplayVersion") return {1, "22H2", 0};
+  if (name == "CurrentBuild" || name == "CurrentBuildNumber")
+    return {1, "19045", 0};
+  if (name == "CurrentVersion") return {1, "6.3", 0};
+  if (name == "ProductName") return {1, "Windows 10 Pro", 0};
+  if (name == "EditionID") return {1, "Professional", 0};
+  if (name == "InstallationType") return {1, "Client", 0};
+  if (name == "BuildLab" || name == "BuildLabEx")
+    return {1, "19041.1.amd64fre.vb_release.191206-1406", 0};
+  if (name == "RegisteredOwner") return {1, "Player", 0};
+  if (name == "SystemRoot") return {1, "C:\\Windows", 0};
+  if (name == "Path")
+    return {2, "C:\\Windows\\System32;C:\\Windows", 0};  // REG_EXPAND_SZ
+  if (has("Path") || has("Dir") || has("Root") || has("Folder"))
+    return {1, "C:\\Windows\\System32\\DriverStore\\FileRepository\\adreno825", 0};
+  if (has("Version")) return {1, "10.0.19045.3803", 0};
+  if (has("Name")) return {1, "Adreno 825", 0};
+  return {1, "0", 0};  // short, never empty, fits small caps
+}
+void reg_query_common(GuestCtx& c, const std::string& name, bool wide,
+                      uint64_t type_ptr, uint64_t data, uint64_t size_ptr,
+                      const char* api) {
+  RegVal v = reg_value_for(name);
+  uint32_t need = v.type == 4
+                      ? 4
+                      : (uint32_t)(std::strlen(v.sz) + 1) * (wide ? 2 : 1);
+  if (type_ptr) guest_write(c, type_ptr, v.type);
   uint32_t cap = 0;
   if (size_ptr) guest_read(c, size_ptr, cap);
   if (size_ptr) guest_write(c, size_ptr, need);
   std::fprintf(stderr,
-               "checkpoint path RegQueryValueExW name=\"%s\" cap=%u need=%u\n",
-               name.c_str(), cap, need);
-  if (!data || cap < need) { c.gpr[RAX] = 234; return; }  // MORE_DATA
-  write_wide(c, data, utf8_to_wide(val));
+               "checkpoint path %s name=\"%s\" type=%u cap=%u need=%u\n",
+               api, name.c_str(), v.type, cap, need);
+  if (!data) { c.gpr[RAX] = 0; return; }  // size query only
+  if (cap < need) { c.gpr[RAX] = 234; return; }  // ERROR_MORE_DATA
+  if (v.type == 4) {
+    guest_write(c, data, v.dw);
+  } else if (wide) {
+    write_wide(c, data, utf8_to_wide(v.sz));
+  } else {
+    for (size_t i = 0;; i++) {
+      guest_write(c, data + i, (uint8_t)v.sz[i]);
+      if (!v.sz[i]) break;
+    }
+  }
   c.gpr[RAX] = 0;
+}
+void s_reg_query_value_ex_w(GuestCtx& c) {
+  // (key, valueName, reserved, type*, data stack0, size* stack1)
+  reg_query_common(c, wide_to_utf8(read_wide(c, c.gpr[RDX], 256)), true,
+                   c.gpr[9], stack_arg(c, 0), stack_arg(c, 1),
+                   "RegQueryValueExW");
+}
+void s_reg_query_value_ex_a(GuestCtx& c) {
+  reg_query_common(c, read_narrow(c, c.gpr[RDX], 256), false, c.gpr[9],
+                   stack_arg(c, 0), stack_arg(c, 1), "RegQueryValueExA");
+}
+void s_reg_create_key_ex(GuestCtx& c) {
+  // (root, subkey, reserved, class, options, sam, secAttr stack0,
+  //  keyOut stack1, disposition stack2)
+  if (stack_arg(c, 1)) guest_write(c, stack_arg(c, 1), (uint64_t)0x52454731);
+  if (stack_arg(c, 2)) guest_write(c, stack_arg(c, 2), (uint32_t)2);
+  c.gpr[RAX] = 0;
+}
+void s_reg_get_value_w(GuestCtx& c) {
+  // (key, subkey, valueName r8, flags r9, type* stack0, data stack1,
+  //  size* stack2)
+  reg_query_common(c, wide_to_utf8(read_wide(c, c.gpr[8], 256)), true,
+                   stack_arg(c, 0), stack_arg(c, 1), stack_arg(c, 2),
+                   "RegGetValueW");
+}
+void s_reg_get_value_a(GuestCtx& c) {
+  reg_query_common(c, read_narrow(c, c.gpr[8], 256), false, stack_arg(c, 0),
+                   stack_arg(c, 1), stack_arg(c, 2), "RegGetValueA");
 }
 const char* env_value_for(const std::string& n) {
   if (n == "SystemRoot" || n == "windir") return "C:\\Windows";
@@ -2492,7 +2575,13 @@ void register_batch3_shims() {
   register_shim("shell32.dll", "DragAcceptFiles", s_drag_accept_files);
   register_shim("advapi32.dll", "GetUserNameW", s_get_user_name_w);
   register_shim("advapi32.dll", "RegOpenKeyExW", s_reg_open_key_ex_w);
+  register_shim("advapi32.dll", "RegOpenKeyExA", s_reg_open_key_ex_a);
+  register_shim("advapi32.dll", "RegCreateKeyExW", s_reg_create_key_ex);
+  register_shim("advapi32.dll", "RegCreateKeyExA", s_reg_create_key_ex);
   register_shim("advapi32.dll", "RegQueryValueExW", s_reg_query_value_ex_w);
+  register_shim("advapi32.dll", "RegQueryValueExA", s_reg_query_value_ex_a);
+  register_shim("advapi32.dll", "RegGetValueW", s_reg_get_value_w);
+  register_shim("advapi32.dll", "RegGetValueA", s_reg_get_value_a);
   register_shim("advapi32.dll", "RegCloseKey", s_reg_close_key);
   register_shim("winmm.dll", "timeBeginPeriod", s_time_period);
   register_shim("winmm.dll", "timeEndPeriod", s_time_period);
