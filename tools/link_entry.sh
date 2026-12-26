@@ -123,6 +123,55 @@ cat > "$LOG/harness.c" <<'EOF'
 #include <sys/syscall.h>
 static unsigned char *g_cpu;
 static void *g_lib;
+/* Dump entry points resolved ONCE after dlopen: dlsym() inside a
+ * signal handler can malloc/lock and crash the handler itself --
+ * device 2026-12-26 harness_rc=139 (SIGSEGV) with NO FATAL/
+ * fault_summary line at all after the pump batch. */
+static uint64_t (*p_last_disp)(void);
+static unsigned long (*p_last_no)(void);
+static const char *(*p_last_imp)(void);
+static void (*p_dump[10])(void);
+static void (*p_dump_forensics)(long, uint64_t);
+static volatile sig_atomic_t g_in_fault;
+/* Async-signal-safe line writer (write(2) only, own hex fmt): the
+ * first fault line must land even if the faulting thread died
+ * holding the stderr/malloc lock or overflowed its stack. */
+static char *put_str(char *o, const char *t) { while (*t) *o++ = *t++; return o; }
+static char *put_hex(char *o, uint64_t v) {
+    o = put_str(o, "0x");
+    if (!v) { *o++ = '0'; return o; }
+    char tmp[16]; int n = 0;
+    while (v) { tmp[n++] = "0123456789abcdef"[v & 15]; v >>= 4; }
+    while (n) *o++ = tmp[--n];
+    return o;
+}
+static char *put_dec(char *o, long v) {
+    if (v < 0) { *o++ = '-'; v = -v; }
+    char tmp[20]; int n = 0;
+    if (!v) tmp[n++] = '0';
+    while (v) { tmp[n++] = (char)('0' + v % 10); v /= 10; }
+    while (n) *o++ = tmp[--n];
+    return o;
+}
+static void host_fault_line(int sig, siginfo_t *si, uint64_t pc,
+                            uint64_t lr, long tid) {
+    char buf[320]; char *o = buf;
+    o = put_str(o, "checkpoint host_fault sig="); o = put_dec(o, sig);
+    o = put_str(o, " si_code="); o = put_dec(o, si ? si->si_code : 0);
+    o = put_str(o, " fault_addr=");
+    o = put_hex(o, (uint64_t)(uintptr_t)(si ? si->si_addr : 0));
+    o = put_str(o, " host_pc="); o = put_hex(o, pc);
+    o = put_str(o, " host_lr="); o = put_hex(o, lr);
+    o = put_str(o, " tid="); o = put_dec(o, tid);
+    o = put_str(o, "\ncheckpoint fault_summary host=1 sig=");
+    o = put_dec(o, sig);
+    o = put_str(o, " fault_addr=");
+    o = put_hex(o, (uint64_t)(uintptr_t)(si ? si->si_addr : 0));
+    o = put_str(o, " host_pc="); o = put_hex(o, pc);
+    o = put_str(o, " tid="); o = put_dec(o, tid);
+    *o++ = '\n';
+    ssize_t w = write(2, buf, (size_t)(o - buf)); (void)w;
+}
 static void on_fault(int sig, siginfo_t *si, void *uc) {
     /* Host pc + faulting tid: the cpu regs below are the MAIN
      * thread's struct, but the fault can be on the pak-load guest
@@ -136,6 +185,13 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
     if (uc) host_pc = ((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
 #endif
     long fault_tid = (long)syscall(SYS_gettid);
+    if (g_in_fault) {  // handler itself faulted: say so, die 139
+        static const char m[] = "checkpoint host_fault reentry=1\n";
+        ssize_t w = write(2, m, sizeof m - 1); (void)w;
+        _exit(139);
+    }
+    g_in_fault = 1;
+    host_fault_line(sig, si, host_pc, host_lr, fault_tid);
     fprintf(stderr, "checkpoint FATAL host tid=%ld host_pc=0x%llx "
             "host_lr=0x%llx si_code=%d\n", fault_tid,
             (unsigned long long)host_pc, (unsigned long long)host_lr,
@@ -154,60 +210,37 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
             (unsigned long long)g[8],(unsigned long long)g[9],(unsigned long long)g[10],(unsigned long long)g[11],
             (unsigned long long)g[12],(unsigned long long)g[13],(unsigned long long)g[14],(unsigned long long)g[15]);
     if (g_lib) {
-        uint64_t (*last_disp)(void) =
-            (uint64_t (*)(void))dlsym(g_lib, "recomp_last_dispatch");
-        unsigned long (*last_no)(void) =
-            (unsigned long (*)(void))dlsym(g_lib, "recomp_last_dispatch_no");
-        const char *(*last_imp)(void) =
-            (const char *(*)(void))dlsym(g_lib, "recomp_last_import");
         fprintf(stderr, "checkpoint FATAL last_dispatch=#%lu target=0x%llx "
                 "last_import=%s\n",
-                last_no ? last_no() : 0,
-                last_disp ? (unsigned long long)last_disp() : 0,
-                last_imp ? last_imp() : "-");
+                p_last_no ? p_last_no() : 0,
+                p_last_disp ? (unsigned long long)p_last_disp() : 0,
+                p_last_imp ? p_last_imp() : "-");
         /* Ring FIRST, forensics LAST: the user sends only the
          * terminal tail (~40 lines); ring-after-forensics pushed
-         * the FAULTING line out of the tail (2026-12-26), leaving
-         * the faulting thread unnamed again. */
-        void (*dump_ring)(void) =
-            (void (*)(void))dlsym(g_lib, "recomp_dump_dispatch_ring");
-        if (dump_ring) dump_ring();
-        void (*dump_post_rtv)(void) =
-            (void (*)(void))dlsym(g_lib, "recomp_dump_post_rtv");
-        if (dump_post_rtv) dump_post_rtv();
-        void (*dump_audio)(void) =
-            (void (*)(void))dlsym(g_lib, "recomp_dump_audio_attempts");
-        if (dump_audio) dump_audio();
-        void (*dump_opens)(void) =
-            (void (*)(void))dlsym(g_lib, "recomp_dump_opens");
-        if (dump_opens) dump_opens();
-        void (*dump_ww)(void) =
-            (void (*)(void))dlsym(g_lib, "recomp_dump_wwise_dispatch");
-        if (dump_ww) dump_ww();
-        void (*dump_main)(void) =
-            (void (*)(void))dlsym(g_lib, "recomp_dump_main_trace");
-        if (dump_main) dump_main();
-        void (*dump_shutdown)(void) =
-            (void (*)(void))dlsym(g_lib, "recomp_dump_shutdown");
-        if (dump_shutdown) dump_shutdown();
-        void (*dump_waits)(void) =
-            (void (*)(void))dlsym(g_lib, "recomp_dump_waits");
-        if (dump_waits) dump_waits();
-        void (*dump_forensics)(long, uint64_t) =
-            (void (*)(long, uint64_t))dlsym(
-                g_lib, "recomp_dump_fault_forensics");
-        if (dump_forensics)
-            dump_forensics(fault_tid,
-                           (uint64_t)(uintptr_t)(si ? si->si_addr : 0));
+         * the FAULTING line out of the tail (2026-12-26). */
+        for (int i = 0; i < 10; i++) if (p_dump[i]) p_dump[i]();
+        if (p_dump_forensics)
+            p_dump_forensics(fault_tid,
+                             (uint64_t)(uintptr_t)(si ? si->si_addr : 0));
     }
     fflush(stderr);
     _exit(sig == 6 ? 134 : 4);
 }
 int main(int argc, char **argv) {
+    /* Alt signal stack: a stack-overflow fault (deep lifted
+     * recursion on a 1MB bionic thread stack) cannot run the
+     * handler on the dead stack -- kernel kills with SIGSEGV and
+     * zero output, exactly the harness_rc=139/no-fault_summary
+     * device result. SA_ONSTACK + sigaltstack fixes capture. */
+    static unsigned char alt_stack[65536];
+    stack_t ss; ss.ss_sp = alt_stack; ss.ss_size = sizeof alt_stack;
+    ss.ss_flags = 0; sigaltstack(&ss, NULL);
     struct sigaction sa; memset(&sa, 0, sizeof sa);
-    sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO;
+    sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGABRT, &sa, NULL); sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGFPE, &sa, NULL);
     void *h = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);
     g_lib = h;
     printf("checkpoint dlopen=%s err=%s\n", h ? "ok" : "fail",
@@ -219,6 +252,19 @@ int main(int argc, char **argv) {
     void (*set_self)(void *) =
         (void (*)(void *))dlsym(h, "recomp_set_self_handle");
     if (set_self) set_self(h);
+    p_last_disp = (uint64_t (*)(void))dlsym(h, "recomp_last_dispatch");
+    p_last_no = (unsigned long (*)(void))dlsym(h, "recomp_last_dispatch_no");
+    p_last_imp = (const char *(*)(void))dlsym(h, "recomp_last_import");
+    { static const char *names[10] = {
+        "recomp_dump_dispatch_ring", "recomp_dump_post_rtv",
+        "recomp_dump_audio_attempts", "recomp_dump_opens",
+        "recomp_dump_wwise_dispatch", "recomp_dump_main_trace",
+        "recomp_dump_pump_summary", "recomp_dump_shutdown",
+        "recomp_dump_waits", NULL };
+      for (int i = 0; names[i]; i++)
+          p_dump[i] = (void (*)(void))dlsym(h, names[i]); }
+    p_dump_forensics = (void (*)(long, uint64_t))dlsym(
+        h, "recomp_dump_fault_forensics");
     printf("checkpoint self_handle=%s\n", set_self ? "registered" : "unavailable");
     /* Probe the known first dispatch target both ways so the log
      * separates 'not defined/exported' from 'RTLD_DEFAULT blind'. */

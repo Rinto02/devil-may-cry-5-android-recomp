@@ -75,7 +75,7 @@ struct TimerInfo { uint64_t hwnd=0,id=0,proc=0; uint32_t elapse=0,owner_tid=0; u
 std::unordered_map<uint64_t, TimerInfo> g_timers;  // key hwnd^id<<1
 uint64_t g_timer_gen = 0, g_next_timer_id = 0x10000;
 std::atomic<uint64_t> g_pump_post{0}, g_pump_get{0}, g_pump_dispatch{0},
-    g_pump_paint{0}, g_pump_timer{0}, g_pump_post_fail{0};
+    g_pump_paint{0}, g_pump_timer{0}, g_pump_post_fail{0}, g_pump_drop{0};
 uint64_t queue_depth_locked() {
   uint64_t n=0; for (auto& kv: g_queues) n += kv.second.size(); return n;
 }
@@ -199,6 +199,11 @@ void enqueue_to(uint32_t tid, const VirtualMessage& m) {
         if (e.message == m.message && e.hwnd == m.hwnd &&
             (m.message == 0x000f || e.wparam == m.wparam)) return;
     }
+    // Bounded queue: a poster whose owner never pumps (dead/exited
+    // owner tid, teardown) must not grow memory for the whole run
+    // (200s wait + thread exits + host segfault, 2026-12-26).
+    // Win32 post queues are bounded too (default 10000).
+    if (q.size() >= 8192) { g_pump_drop.fetch_add(1); return; }
     q.push_back(m);
     diag_msgq(queue_depth_locked());
   }
@@ -217,15 +222,21 @@ void enqueue(const VirtualMessage& m) {
   enqueue_to(tid, m);
 }
 void pump_summary_log(const char* why) {
+  // try_lock: this also runs from the harness fault dump; if the
+  // faulting thread died holding g_mutex, blocking here would eat
+  // the whole dump (harness_rc=139 with no fault_summary).
+  long long depth = -1;
+  if (g_mutex.try_lock()) { depth = (long long)queue_depth_locked(); g_mutex.unlock(); }
   std::fprintf(stderr,
     "checkpoint pump_summary why=%s post=%llu get=%llu dispatch=%llu "
-    "paint=%llu timer=%llu post_fail=%llu\n", why,
+    "paint=%llu timer=%llu post_fail=%llu drop=%llu depth=%lld\n", why,
     (unsigned long long)g_pump_post.load(),
     (unsigned long long)g_pump_get.load(),
     (unsigned long long)g_pump_dispatch.load(),
     (unsigned long long)g_pump_paint.load(),
     (unsigned long long)g_pump_timer.load(),
-    (unsigned long long)g_pump_post_fail.load());
+    (unsigned long long)g_pump_post_fail.load(),
+    (unsigned long long)g_pump_drop.load(), depth);
 }
 std::atomic<int> g_pump_log{0};
 bool pump_log_on() { return g_pump_log.fetch_add(1) < 64; }
@@ -333,6 +344,17 @@ void s_destroy_window(GuestCtx& c) { milestone_note("destroy_window"); { char d[
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_windows.erase(handle);
+    // Teardown hygiene: timers for a dead hwnd kept posting WM_TIMER
+    // into the owner queue and queued messages for it dispatched to
+    // proc=0; purge both so shutdown cannot resurrect the window.
+    for (auto it = g_timers.begin(); it != g_timers.end();)
+      it = it->second.hwnd == handle ? g_timers.erase(it) : std::next(it);
+    for (auto& kv : g_queues) {
+      auto& q = kv.second;
+      q.erase(std::remove_if(q.begin(), q.end(),
+          [&](const VirtualMessage& m) { return m.hwnd == handle; }),
+          q.end());
+    }
   }
   c.gpr[RAX] = 1;
 }
@@ -378,9 +400,13 @@ void s_post_message(GuestCtx& c) {
     c.gpr[RAX] = 1; return;
   }
   if (hwnd) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_windows.count(hwnd)) {
+    bool known;
+    { std::lock_guard<std::mutex> lock(g_mutex);
+      known = g_windows.count(hwnd) != 0; }
+    if (!known) {
       g_pump_post_fail.fetch_add(1); set_last_error(1400);
+      // Never fprintf under g_mutex: a fault in a logging thread
+      // then wedges every pumper and the fault dump behind it.
       std::fprintf(stderr, "checkpoint pump post_fail hwnd=0x%llx msg=0x%x\n",
                    (unsigned long long)hwnd, m.message);
       c.gpr[RAX] = 0; return;
@@ -401,12 +427,14 @@ void s_peek_message(GuestCtx& c) {
   const uint64_t min_value = c.gpr[8];
   const uint64_t max_value = c.gpr[9];
   VirtualMessage message;
-  std::lock_guard<std::mutex> lock(g_mutex);
-  if (!take_message(guest_current_tid(), message, c.gpr[RDX], static_cast<uint32_t>(min_value),
-                    static_cast<uint32_t>(max_value), (flags & PM_REMOVE) != 0)) {
-    c.gpr[RAX] = 0;
-    return;
-  }
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!take_message(guest_current_tid(), message, c.gpr[RDX], static_cast<uint32_t>(min_value),
+                      static_cast<uint32_t>(max_value), (flags & PM_REMOVE) != 0)) {
+      c.gpr[RAX] = 0;
+      return;
+    }
+  }  // guest_write probes/maps + may log: never under g_mutex
   c.gpr[RAX] = write_message(c, c.gpr[RCX], message) ? 1 : 0;
 }
 void s_get_message(GuestCtx& c) {
@@ -473,7 +501,9 @@ void s_invalidate_rect(GuestCtx& c) {  // (hwnd, rect, erase)
 }
 void s_set_timer(GuestCtx& c) {  // (hwnd,id,elapse,proc): periodic WM_TIMER
   uint64_t hwnd = c.gpr[RCX];
-  uint32_t elapse = (uint32_t)c.gpr[8]; if (!elapse) elapse = 1;
+  uint32_t elapse = (uint32_t)c.gpr[8];
+  if (elapse < 10) elapse = 10;  // USER_TIMER_MINIMUM; 1ms periodic
+  // detached thread + notify_all storm starves the pumper it feeds
   uint64_t proc = c.gpr[9];
   uint32_t owner = guest_current_tid();
   uint64_t id = c.gpr[RDX];
@@ -547,11 +577,14 @@ void s_msg_wait(GuestCtx& c) {  // (count,handles,waitAll,timeout,mask)
   uint64_t timeout=0,mask=0;
   stack_arg(c,0x28,timeout); stack_arg(c,0x30,mask);
   const uint32_t tid=guest_current_tid();
-  std::unique_lock<std::mutex> lock(g_mutex);
-  auto ready=[&]{ return queue_has(tid,0,0,0); };
-  bool got = timeout==0xffffffffull
-      ? (g_message_cv.wait(lock,ready), true)
-      : g_message_cv.wait_for(lock,std::chrono::milliseconds((uint32_t)timeout),ready);
+  bool got;
+  {
+    std::unique_lock<std::mutex> lock(g_mutex);
+    auto ready=[&]{ return queue_has(tid,0,0,0); };
+    got = timeout==0xffffffffull
+        ? (g_message_cv.wait(lock,ready), true)
+        : g_message_cv.wait_for(lock,std::chrono::milliseconds((uint32_t)timeout),ready);
+  }
   // Message wake only; handle waits are not modelled here (logged).
   std::fprintf(stderr,"checkpoint pump MsgWait count=%u timeout=%llu mask=0x%llx got=%d\n",
                count,(unsigned long long)timeout,(unsigned long long)mask,got?1:0);
@@ -913,12 +946,13 @@ bool post_virtual_message(uint64_t hwnd, uint32_t message,
   return true;
 }
 
+extern "C" void recomp_dump_pump_summary() { pump_summary_log("fault"); }
 void reset_virtual_windows_for_test() {
   std::lock_guard<std::mutex> lock(g_mutex);
   g_classes.clear();
   g_windows.clear();
   g_queues.clear(); g_timers.clear(); ++g_timer_gen;
-  g_pump_post=g_pump_get=g_pump_dispatch=g_pump_paint=g_pump_timer=g_pump_post_fail=0;
+  g_pump_post=g_pump_get=g_pump_dispatch=g_pump_paint=g_pump_timer=g_pump_post_fail=g_pump_drop=0;
   g_next_window.store(kFirstWindowHandle);
   g_next_atom.store(kFirstClassAtom);
   g_cursor_x = g_cursor_y = g_cursor_show = 0;

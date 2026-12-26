@@ -22,6 +22,7 @@
 #include <deque>
 #include <vector>
 #if defined(__unix__) || defined(__ANDROID__)
+#include <csignal>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -1511,6 +1512,15 @@ static void launch_thread(uint64_t h) {
   diag_thread_delta(1);
   std::thread([h, info, obj]() mutable {
     tls_guest_tid = info.tid;
+#if defined(__unix__) || defined(__ANDROID__)
+    // Per-thread alt signal stack (sigaltstack does not inherit):
+    // without it a stack-overflow fault on a guest thread cannot
+    // run the harness SA_ONSTACK handler and the process dies
+    // SIGSEGV with no fault_summary (harness_rc=139, 2026-12-26).
+    static thread_local unsigned char alt_stack[65536];
+    stack_t ss{}; ss.ss_sp = alt_stack; ss.ss_size = sizeof alt_stack;
+    sigaltstack(&ss, nullptr);
+#endif
     {
       int ht = self_host_tid();
       uint64_t aff = 0; int32_t prio = 0;

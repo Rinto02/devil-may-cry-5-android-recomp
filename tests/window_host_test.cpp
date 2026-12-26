@@ -157,10 +157,25 @@ int main() {
   c.gpr[RCX]=0xdead; c.gpr[RDX]=0x0400; c.gpr[8]=0; c.gpr[9]=0; post(c);
   assert(c.gpr[RAX]==0);
 
+  // Queue cap: flooding a dead tid drops past 8192, never grows
+  // unbounded (teardown poster with no pumper, 2026-12-26).
+  for (int i = 0; i < 9000; i++) {
+    c.gpr[RCX]=0x7777; c.gpr[RDX]=0x0402; c.gpr[8]=0; c.gpr[9]=0;
+    post_thread(c); assert(c.gpr[RAX]==1);
+  }
+  // DestroyWindow kills its timers + purges queued msgs for hwnd.
+  c.gpr[RCX]=hwnd; c.gpr[RDX]=9; c.gpr[8]=10; c.gpr[9]=0; set_timer(c);
+  assert(c.gpr[RAX]==9);
+  c.gpr[RCX]=hwnd; c.gpr[RDX]=0x0403; c.gpr[8]=0; c.gpr[9]=0; post(c);
+  assert(c.gpr[RAX]==1);
   auto destroy = find_shim("user32.dll", "DestroyWindow");
   assert(destroy); c.gpr[RCX] = hwnd; destroy(c);
   assert(c.gpr[RAX] == 1);
   c.gpr[RCX] = hwnd; is_window(c); assert(c.gpr[RAX] == 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(35));
+  c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
+  c.gpr[RCX]=0x4000; c.gpr[RDX]=hwnd; c.gpr[8]=0; c.gpr[9]=0;
+  peek(c); assert(c.gpr[RAX]==0);  // no WM_TIMER/0x0403 resurrection
 
   guest_shutdown(c);
   std::puts("[user32-host-test] virtual handles, window state, queue and WndProc dispatch OK");
