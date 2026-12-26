@@ -17,6 +17,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#if defined(__unix__) || defined(__ANDROID__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <memory>
 // M2 real shims for the census-pinned surface core. Args rcx,rdx,r8,r9
 // (+ stack at rsp+0x28...), return rax / xmm0 for double. Unbound imports
@@ -93,14 +97,139 @@ static void s_sleep(GuestCtx& c) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms > 100 ? 100 : ms));
   c.gpr[RAX] = 0;
 }
-static void s_valloc(GuestCtx& c) {  // (addr,size,type,protect) bump heap
-  uint64_t size = (c.gpr[RDX] + 0xfff) & ~0xfffull;
-  if (!size || c.bump + size > c.mem_size) { c.gpr[RAX] = 0; return; }
-  if (!c.bump) c.bump = 0x100000;  // keep low guest addrs null-ish
-  if (c.bump + size > c.mem_size) { c.gpr[RAX] = 0; return; }
-  c.gpr[RAX] = c.bump; c.bump += size;
+// VirtualAlloc family. Identity mode (device): real mmap, guest VA ==
+// host VA. Returning the bump offset (0x150000000) unmapped faulted at
+// dispatch 966 (write to base+0x28). Registry backs Free/Protect/Query.
+struct VRegion { uint64_t base, size; uint32_t protect; bool committed; };
+static std::mutex& vregions_m() { static std::mutex m; return m; }
+static std::vector<VRegion>& vregions() { static std::vector<VRegion> v; return v; }
+static int host_prot(uint32_t p) {
+#if defined(__unix__) || defined(__ANDROID__)
+  switch (p & 0xff) {
+    case 0x01: return PROT_NONE;
+    case 0x02: return PROT_READ;
+    case 0x04: case 0x08: return PROT_READ | PROT_WRITE;
+    case 0x10: return PROT_EXEC;
+    case 0x20: return PROT_READ | PROT_EXEC;
+    case 0x40: case 0x80: return PROT_READ | PROT_WRITE | PROT_EXEC;
+    default: return PROT_READ | PROT_WRITE;
+  }
+#else
+  (void)p; return 0;
+#endif
 }
-static void s_vfree(GuestCtx& c) { c.gpr[RAX] = 1; }
+static void s_valloc(GuestCtx& c) {  // (addr,size,type,protect)
+  uint64_t addr = c.gpr[RCX], raw = c.gpr[RDX];
+  uint32_t type = (uint32_t)c.gpr[8], protect = (uint32_t)c.gpr[9];
+  if (!raw || raw > (1ull << 40)) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
+  uint64_t size = (raw + 0xfff) & ~0xfffull;
+  if (!c.identity_mem) {  // flat guest memory: bump heap
+    if (!c.bump) c.bump = 0x100000;
+    if (c.bump + size > c.mem_size || c.bump + size < c.bump) { c.gpr[RAX] = 0; return; }
+    std::memset(c.mem + c.bump, 0, (size_t)size);
+    c.gpr[RAX] = c.bump; c.bump += size; return;
+  }
+#if defined(__unix__) || defined(__ANDROID__)
+  bool commit = (type & 0x1000) != 0, reserve = (type & 0x2000) != 0;
+  if (addr && commit && !reserve) {  // commit inside an existing reservation
+    uint64_t page = addr & ~0xfffull;
+    std::lock_guard<std::mutex> g(vregions_m());
+    for (auto& r : vregions())
+      if (page >= r.base && page + size <= r.base + r.size) {
+        if (mprotect((void*)(uintptr_t)page, (size_t)size, host_prot(protect))) {
+          set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+        }
+        r.committed = true; r.protect = protect; c.gpr[RAX] = page; return;
+      }
+    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  int prot = commit ? host_prot(protect) : PROT_NONE;
+  void* hint = addr ? (void*)(uintptr_t)(addr & ~0xffffull) : nullptr;
+  void* p = mmap(hint, (size_t)size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED && hint)  // requested base taken: any usable base wins
+    p = mmap(nullptr, (size_t)size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) { set_last_error(8); c.gpr[RAX] = 0; return; }  // ERROR_NOT_ENOUGH_MEMORY
+  {
+    std::lock_guard<std::mutex> g(vregions_m());
+    vregions().push_back({(uint64_t)(uintptr_t)p, size, protect, commit});
+  }
+  c.gpr[RAX] = (uint64_t)(uintptr_t)p;
+#else
+  c.gpr[RAX] = alloc_guest(c, size);
+#endif
+}
+static void s_vfree(GuestCtx& c) {  // (addr,size,freeType)
+  uint64_t addr = c.gpr[RCX]; uint32_t type = (uint32_t)c.gpr[8];
+  if (!addr) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
+  if (!c.identity_mem) { c.gpr[RAX] = 1; return; }
+#if defined(__unix__) || defined(__ANDROID__)
+  std::lock_guard<std::mutex> g(vregions_m());
+  for (auto it = vregions().begin(); it != vregions().end(); ++it) {
+    if (addr >= it->base && addr < it->base + it->size) {
+      if (type & 0x8000) {  // MEM_RELEASE: whole region, addr must be base
+        if (addr != it->base) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
+        munmap((void*)(uintptr_t)it->base, (size_t)it->size);
+        vregions().erase(it);
+      } else if (type & 0x4000) {  // MEM_DECOMMIT
+        uint64_t page = addr & ~0xfffull;
+        uint64_t n = c.gpr[RDX] ? ((c.gpr[RDX] + 0xfff) & ~0xfffull) : it->size - (page - it->base);
+        mprotect((void*)(uintptr_t)page, (size_t)n, PROT_NONE);
+        it->committed = false;
+      }
+      c.gpr[RAX] = 1; return;
+    }
+  }
+  set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0;
+#else
+  c.gpr[RAX] = 1;
+#endif
+}
+static void s_vprotect(GuestCtx& c) {  // (addr,size,newProtect,oldOut)
+  uint64_t page = c.gpr[RCX] & ~0xfffull;
+  uint64_t size = ((c.gpr[RCX] + c.gpr[RDX] + 0xfff) & ~0xfffull) - page;
+  if (!c.gpr[RDX]) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
+  uint32_t old = 4;  // PAGE_READWRITE default for image/stack pages
+  if (c.identity_mem) {
+#if defined(__unix__) || defined(__ANDROID__)
+    std::lock_guard<std::mutex> g(vregions_m());
+    bool tracked = false;
+    for (auto& r : vregions())
+      if (page >= r.base && page < r.base + r.size) { old = r.protect; r.protect = (uint32_t)c.gpr[8]; tracked = true; }
+    if (tracked && mprotect((void*)(uintptr_t)page, (size_t)size, host_prot((uint32_t)c.gpr[8]))) {
+      set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+    }
+#endif
+  }
+  if (c.gpr[9]) guest_write(c, c.gpr[9], old);
+  c.gpr[RAX] = 1;
+}
+static void s_vquery(GuestCtx& c) {  // (addr, buffer, length) -> bytes written
+  uint64_t buf = c.gpr[RDX];
+  if (c.gpr[8] < 48 || !guest_range(c, buf, 48)) { c.gpr[RAX] = 0; return; }
+  uint64_t addr = c.gpr[RCX], base = addr & ~0xfffull, alloc_base = base;
+  uint64_t region = 0x10000; uint32_t state = 0x1000, protect = 4, alloc_protect = 4, type = 0x20000;
+  if (c.identity_mem) {
+    std::lock_guard<std::mutex> g(vregions_m());
+    for (auto& r : vregions())
+      if (addr >= r.base && addr < r.base + r.size) {
+        alloc_base = r.base; region = r.base + r.size - base;
+        state = r.committed ? 0x1000 : 0x2000;
+        protect = r.committed ? r.protect : 1; alloc_protect = r.protect;
+        break;
+      }
+  } else if (addr >= c.mem_size) {
+    state = 0x10000; protect = 1; alloc_protect = 0; type = 0;
+  } else region = c.mem_size - base;
+  for (int i = 0; i < 48; i += 8) guest_write(c, buf + i, (uint64_t)0);
+  guest_write(c, buf, base);
+  guest_write(c, buf + 8, alloc_base);
+  guest_write(c, buf + 16, alloc_protect);
+  guest_write(c, buf + 24, region);
+  guest_write(c, buf + 32, state);
+  guest_write(c, buf + 36, protect);
+  guest_write(c, buf + 40, type);
+  c.gpr[RAX] = 48;
+}
 
 // --- M2 batch 2: CRT memory/string + sync + misc (census surface) ---
 static bool gcopy(GuestCtx& c, uint64_t d, uint64_t src, uint64_t n) {
@@ -270,9 +399,21 @@ static void s_filetime(GuestCtx& c) {  // 100ns ticks since 1601, wall clock
 }
 static void s_zero(GuestCtx& c) { c.gpr[RAX] = 0; }
 static void s_heap(GuestCtx& c) { c.gpr[RAX] = 0x60000; }
-static void s_heap_alloc(GuestCtx& c) {  // (heap, flags, size) -> bump
-  GuestCtx& g = c; uint64_t save = g.gpr[RDX]; g.gpr[RDX] = g.gpr[8];
-  s_valloc(g); g.gpr[RDX] = save;
+static std::mutex& heap_ptrs_m() { static std::mutex m; return m; }
+static std::unordered_set<uint64_t>& heap_ptrs() { static std::unordered_set<uint64_t> s; return s; }
+static void s_heap_alloc(GuestCtx& c) {  // (heap, flags, size)
+  uint64_t p = alloc_guest(c, c.gpr[8] ? c.gpr[8] : 16);
+  if (p && c.identity_mem) { std::lock_guard<std::mutex> g(heap_ptrs_m()); heap_ptrs().insert(p); }
+  if (!p && (c.gpr[RDX] & 4)) set_last_error(8);  // HEAP_GENERATE_EXCEPTIONS: still honest null
+  c.gpr[RAX] = p;
+}
+static void s_heap_free(GuestCtx& c) {  // (heap, flags, ptr)
+  uint64_t p = c.gpr[8];
+  if (p && c.identity_mem) {
+    std::lock_guard<std::mutex> g(heap_ptrs_m());
+    if (heap_ptrs().erase(p)) std::free((void*)(uintptr_t)p);
+  }
+  c.gpr[RAX] = 1;
 }
 
 // ================= Phase F batch: CRT string/convert/utility/time ========
@@ -1080,6 +1221,8 @@ void register_win32_shims() {
   register_shim("kernel32.dll", "Sleep", s_sleep);
   register_shim("kernel32.dll", "VirtualAlloc", s_valloc);
   register_shim("kernel32.dll", "VirtualFree", s_vfree);
+  register_shim("kernel32.dll", "VirtualProtect", s_vprotect);
+  register_shim("kernel32.dll", "VirtualQuery", s_vquery);
 
   for (const char* dll : {"vcruntime140.dll", "api-ms-win-crt-string-l1-1-0.dll"}) {
     register_shim(dll, "memcpy", s_memcpy); register_shim(dll, "memmove", s_memcpy);
@@ -1107,7 +1250,7 @@ void register_win32_shims() {
   register_shim("kernel32.dll", "IsDebuggerPresent", s_zero);
   register_shim("kernel32.dll", "GetProcessHeap", s_heap);
   register_shim("kernel32.dll", "HeapAlloc", s_heap_alloc);
-  register_shim("kernel32.dll", "HeapFree", s_vfree);
+  register_shim("kernel32.dll", "HeapFree", s_heap_free);
   // Phase F batch (docs/import-matrix.json missing imports). Literal
   // dll/name pairs so tools/import_matrix.py counts them exactly.
   register_shim("api-ms-win-crt-string-l1-1-0.dll", "wcsncpy_s", s_wcsncpy_s);

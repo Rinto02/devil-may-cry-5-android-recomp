@@ -30,6 +30,36 @@ int main() {
   auto va = find_shim("kernel32.dll", "VirtualAlloc");
   assert(va); ctx.gpr[RCX] = 0; ctx.gpr[RDX] = 0x1234; va(ctx);
   assert(ctx.gpr[RAX] >= 0x100000);
+  {  // Identity VirtualAlloc (dispatch 966): usable host memory, not bump VA
+    GuestCtx id; id.identity_mem = true; id.mem_size = (size_t)(1ull << 48);
+    id.bump = 0x150000000ull;
+    id.gpr[RCX] = 0; id.gpr[RDX] = 0x23f0; id.gpr[8] = 0x3000; id.gpr[9] = 4; va(id);
+    uint64_t base = id.gpr[RAX];
+    assert(base && base != 0x150000000ull && (base & 0xfff) == 0);
+    guest_write(id, base + 0x28, (uint64_t)0x1122334455667788ull);
+    uint64_t back = 0; assert(guest_read(id, base + 0x28, back) && back == 0x1122334455667788ull);
+    auto vq = find_shim("kernel32.dll", "VirtualQuery"); assert(vq);
+    static uint8_t mbi[48];
+    id.gpr[RCX] = base + 0x28; id.gpr[RDX] = (uint64_t)(uintptr_t)mbi; id.gpr[8] = 48; vq(id);
+    uint64_t alloc_base = 0; std::memcpy(&alloc_base, mbi + 8, 8);
+    uint32_t state = 0; std::memcpy(&state, mbi + 32, 4);
+    assert(id.gpr[RAX] == 48 && alloc_base == base && state == 0x1000);
+    auto vp = find_shim("kernel32.dll", "VirtualProtect"); assert(vp);
+    static uint32_t oldp = 0;
+    id.gpr[RCX] = base; id.gpr[RDX] = 0x23f0; id.gpr[8] = 2;
+    id.gpr[9] = (uint64_t)(uintptr_t)&oldp; vp(id);
+    assert(id.gpr[RAX] == 1 && oldp == 4);
+    id.gpr[8] = 4; vp(id); assert(id.gpr[RAX] == 1 && oldp == 2);
+    auto vf = find_shim("kernel32.dll", "VirtualFree"); assert(vf);
+    id.gpr[RCX] = base; id.gpr[RDX] = 0; id.gpr[8] = 0x8000; vf(id);
+    assert(id.gpr[RAX] == 1);
+    auto ha = find_shim("kernel32.dll", "HeapAlloc"); assert(ha);
+    id.gpr[RCX] = 0x60000; id.gpr[RDX] = 8; id.gpr[8] = 0x100; ha(id);
+    assert(id.gpr[RAX]);
+    guest_write(id, id.gpr[RAX] + 0x28, (uint64_t)7);
+    auto hf = find_shim("kernel32.dll", "HeapFree"); assert(hf);
+    id.gpr[8] = id.gpr[RAX]; hf(id); assert(id.gpr[RAX] == 1);
+  }
   assert(dx11_init(nullptr));
   dx11_present(); dx11_present();
   assert(dx11_present_count() == 2);

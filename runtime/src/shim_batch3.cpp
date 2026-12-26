@@ -607,30 +607,8 @@ void s_verify_version_info_w(GuestCtx& c) {  // (info, typeMask, condMask)
   }
   c.gpr[RAX] = 1;
 }
-void s_virtual_query(GuestCtx& c) {  // (addr, buffer, length)
-  if (!guest_range(c, c.gpr[RDX], 48)) { c.gpr[RAX] = 0; return; }
-  std::memset(c.mem + c.gpr[RDX], 0, 48);
-  uint64_t addr = c.gpr[RCX] & ~0xfffull;
-  bool committed = addr < c.mem_size;
-  guest_write(c, c.gpr[RDX], addr);
-  guest_write(c, c.gpr[RDX] + 8, committed ? (uint64_t)0 : addr);
-  guest_write(c, c.gpr[RDX] + 16, (uint32_t)(committed ? 4 : 1));  // RW / NOACCESS
-  guest_write(c, c.gpr[RDX] + 24,
-              committed ? (uint64_t)c.mem_size - addr : (uint64_t)0x10000);
-  guest_write(c, c.gpr[RDX] + 32, (uint32_t)(committed ? 0x1000 : 0x10000));
-  guest_write(c, c.gpr[RDX] + 36, (uint32_t)(committed ? 4 : 1));
-  guest_write(c, c.gpr[RDX] + 40, (uint32_t)(committed ? 0x20000 : 0));
-  c.gpr[RAX] = 48;
-}
-void s_virtual_protect(GuestCtx& c) {  // (addr, size, newProtect, oldOut)
-  // Flat guest memory has no page protection; record the request and
-  // report previous PAGE_READWRITE. Range is validated for real.
-  if (!guest_range(c, c.gpr[RCX], (size_t)std::min<uint64_t>(c.gpr[RDX], 1))) {
-    set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
-  }
-  if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)4);
-  c.gpr[RAX] = 1;
-}
+// VirtualQuery/VirtualProtect live in win32_shim.cpp with the
+// VirtualAlloc region registry (identity mmap on device).
 void s_multi_byte_to_wide_char(GuestCtx& c) {
   // (codePage, flags, src, srcLen, dst, dstLen)
   uint32_t cp = (uint32_t)c.gpr[RCX];
@@ -1828,8 +1806,6 @@ void register_batch3_shims() {
   register_shim("kernel32.dll", "InitializeSListHead", s_initialize_slist_head);
   register_shim("kernel32.dll", "VerSetConditionMask", s_ver_set_condition_mask);
   register_shim("kernel32.dll", "VerifyVersionInfoW", s_verify_version_info_w);
-  register_shim("kernel32.dll", "VirtualQuery", s_virtual_query);
-  register_shim("kernel32.dll", "VirtualProtect", s_virtual_protect);
   register_shim("kernel32.dll", "MultiByteToWideChar", s_multi_byte_to_wide_char);
   register_shim("kernel32.dll", "WideCharToMultiByte", s_wide_char_to_multi_byte);
   register_shim("kernel32.dll", "lstrcmpiA", s_lstrcmpi_a);
