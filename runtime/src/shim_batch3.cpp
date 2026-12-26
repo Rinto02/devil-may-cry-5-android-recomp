@@ -378,8 +378,9 @@ const char* const kKnownModules[] = {
       "dbghelp.dll", "setupapi.dll", "hid.dll", "mfplat.dll",
       "mfreadwrite.dll", "xinput1_3.dll", "dinput8.dll", "imm32.dll",
       "iphlpapi.dll", "amd_ags_x64.dll", "ntdll.dll", "xaudio2_9.dll",
-      "xaudio2_8.dll", "xaudio2_7.dll", "mmdevapi.dll",
-      "dsound.dll", "avrt.dll"};
+      "xaudio2_8.dll", "xaudio2_7.dll", "xaudio2_9redist.dll",
+      "xaudio2redist.dll", "x3daudio1_7.dll", "xapofx1_5.dll",
+      "mmdevapi.dll", "dsound.dll", "avrt.dll"};
 bool known_module(const std::string& lower_name) {
   if (lower_name.rfind("api-ms-win-", 0) == 0 ||
       lower_name.rfind("ext-ms-win-", 0) == 0) return true;
@@ -417,11 +418,13 @@ void load_library_impl(GuestCtx& c, const std::string& raw) {
   if (!known_module(leaf)) {
     std::fprintf(stderr, "checkpoint module LoadLibrary %s NOT_FOUND\n",
                  leaf.c_str());
+    audio_attempt("LoadLibrary", leaf.c_str(), 0);
     diag_fail("loadlibrary", leaf.c_str());
     set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return;
   }
   c.gpr[RAX] = module_base(leaf);
   module_registry()[c.gpr[RAX]] = leaf;
+  audio_attempt("LoadLibrary", leaf.c_str(), c.gpr[RAX]);
   static unsigned long logs = 0;
   bool audio_mod = leaf.find("xaudio") != std::string::npos ||
                    leaf == "dsound.dll" || leaf == "avrt.dll" ||
@@ -474,6 +477,9 @@ void s_get_module_handle_ex_a(GuestCtx& c) {  // (flags, name, outModule)
     module_registry()[base] = leaf;
   }
   guest_write(c, c.gpr[8], base);
+  audio_attempt("GetModuleHandleExA",
+                c.gpr[RDX] ? read_narrow(c, c.gpr[RDX]).c_str() : "(main)",
+                base);
   c.gpr[RAX] = 1;
 }
 void s_get_proc_address(GuestCtx& c) {  // (module, nameOrOrdinal)
@@ -509,6 +515,8 @@ void s_get_proc_address(GuestCtx& c) {  // (module, nameOrOrdinal)
                  module.c_str(), name.c_str(),
                  (unsigned long long)c.gpr[RCX],
                  fn ? "found" : "NOT_FOUND");
+  audio_attempt("GetProcAddress", (module + "!" + name).c_str(),
+                fn ? 1 : 0);
   if (!fn) { diag_fail("getproc", (module + "!" + name).c_str());
              set_last_error(kErrProcNotFound); c.gpr[RAX] = 0; return; }
   static std::mutex m;
@@ -2463,16 +2471,24 @@ void s_conc_finish_clear(GuestCtx& c) {
 void s_conc_throw(GuestCtx& c) { throw GuestExit{3}; }
 
 // ---- OLE / SHELL / misc small DLLs ----
-static int g_co_init_count = 0;
+// Real COM init is per-thread: first CoInitializeEx on a thread is
+// S_OK, repeats on the same thread S_FALSE. The old process-global
+// count handed S_FALSE to every thread after the first (Wwise audio
+// thread included) -- still a success HRESULT, but not Win32.
+thread_local int g_co_init_count = 0;
 void s_co_initialize_ex(GuestCtx& c) {
-  uint32_t n = g_co_init_count++;
-  if (n < 8)
-    std::fprintf(stderr, "checkpoint CoInitializeEx coinit=0x%llx count=%u hr=%u\n",
-                 (unsigned long long)c.gpr[RDX], n, n == 0 ? 0u : 1u);
+  uint32_t n = (uint32_t)g_co_init_count++;
+  char detail[64];
+  std::snprintf(detail, sizeof detail, "coinit=0x%llx count=%u",
+                (unsigned long long)c.gpr[RDX], n);
+  audio_attempt("CoInitializeEx", detail, n == 0 ? 0 : 1);
+  std::fprintf(stderr, "checkpoint CoInitializeEx coinit=0x%llx count=%u hr=%u\n",
+               (unsigned long long)c.gpr[RDX], n, n == 0 ? 0u : 1u);
   c.gpr[RAX] = n == 0 ? 0 : 1;  // S_OK / S_FALSE
 }
 void s_co_uninitialize(GuestCtx& c) {
   if (g_co_init_count > 0) g_co_init_count--;
+  audio_attempt("CoUninitialize", "", (uint64_t)g_co_init_count);
   c.gpr[RAX] = 0;
 }
 void s_co_create_guid(GuestCtx& c) {
@@ -2628,15 +2644,19 @@ void s_reg_open_key_ex_w(GuestCtx& c) {
   // normalize length math underflows (dispatch 5364).
   uint64_t out = stack_arg(c, 0);
   if (out) guest_write(c, out, (uint64_t)0x52454731);  // 'REG1'
-  std::fprintf(stderr, "checkpoint path RegOpenKeyExW subkey=\"%s\"\n",
-               wide_to_utf8(read_wide(c, c.gpr[RDX], 256)).c_str());
+  { std::string sk = wide_to_utf8(read_wide(c, c.gpr[RDX], 256));
+    std::fprintf(stderr, "checkpoint path RegOpenKeyExW subkey=\"%s\"\n",
+                 sk.c_str());
+    audio_attempt("RegOpenKeyExW", sk.c_str(), 0); }
   c.gpr[RAX] = 0;
 }
 void s_reg_open_key_ex_a(GuestCtx& c) {
   uint64_t out = stack_arg(c, 0);
   if (out) guest_write(c, out, (uint64_t)0x52454731);
-  std::fprintf(stderr, "checkpoint path RegOpenKeyExA subkey=\"%s\"\n",
-               read_narrow(c, c.gpr[RDX], 256).c_str());
+  { std::string sk = read_narrow(c, c.gpr[RDX], 256);
+    std::fprintf(stderr, "checkpoint path RegOpenKeyExA subkey=\"%s\"\n",
+                 sk.c_str());
+    audio_attempt("RegOpenKeyExA", sk.c_str(), 0); }
   c.gpr[RAX] = 0;
 }
 // Typed registry values. Device dispatch 5368: CurrentVersion key queried
@@ -2656,6 +2676,14 @@ RegVal reg_value_for(const std::string& name) {
   if (name == "InstallTime") return {4, nullptr, 1700000000};
   if (has("Enable") || has("Disable") || has("Allow") || has("Deny"))
     return {4, nullptr, 1};
+  // MMDevices audio endpoint values (WASAPI registry surface): an
+  // active render endpoint, not the generic "0"/Adreno fallbacks.
+  if (name == "DeviceState") return {4, nullptr, 1};  // ACTIVE
+  if (has("FriendlyName") || has("DeviceDesc"))
+    return {1, "Speakers (dmc5rt)", 0};
+  if (has("FormFactor")) return {4, nullptr, 1};  // Speakers
+  if (has("Endpoint") || has("Audio") || has("Render"))
+    return {1, "Speakers (dmc5rt)", 0};
   // CurrentVersion REG_SZ values, consistent with RtlGetVersion 10.0.19045
   if (name == "ReleaseID" || name == "DisplayVersion") return {1, "22H2", 0};
   if (name == "CurrentBuild" || name == "CurrentBuildNumber")
@@ -2690,6 +2718,7 @@ void reg_query_common(GuestCtx& c, const std::string& name, bool wide,
   std::fprintf(stderr,
                "checkpoint path %s name=\"%s\" type=%u cap=%u need=%u\n",
                api, name.c_str(), v.type, cap, need);
+  audio_attempt(api, name.c_str(), v.type);
   if (!data) { c.gpr[RAX] = 0; return; }  // size query only
   if (cap < need) { c.gpr[RAX] = 234; return; }  // ERROR_MORE_DATA
   if (v.type == 4) {

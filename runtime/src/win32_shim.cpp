@@ -1049,14 +1049,17 @@ static void module_handle(GuestCtx& c) {
       "dbghelp.dll", "setupapi.dll", "hid.dll", "mfplat.dll",
       "mfreadwrite.dll", "xinput1_3.dll", "dinput8.dll", "imm32.dll",
       "iphlpapi.dll", "amd_ags_x64.dll", "ntdll.dll", "xaudio2_9.dll",
-      "xaudio2_8.dll", "xaudio2_7.dll", "mmdevapi.dll",
-      "dsound.dll", "avrt.dll"};  // ntdll: RtlGetVersion module=0 at 5341
+      "xaudio2_8.dll", "xaudio2_7.dll", "xaudio2_9redist.dll",
+      "xaudio2redist.dll", "x3daudio1_7.dll", "xapofx1_5.dll",
+      "mmdevapi.dll", "dsound.dll", "avrt.dll"};  // ntdll at 5341
   bool ok = name.rfind("api-ms-win-", 0) == 0 || name.rfind("ext-ms-win-", 0) == 0;
   for (const char* k : known) ok = ok || name == k;
-  if (!ok) { set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return; }
+  if (!ok) { audio_attempt("GetModuleHandle", name.c_str(), 0);
+             set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return; }
   uint64_t hash = 1469598103934665603ull;  // stable pseudo-base per module
   for (char ch : name) { hash ^= (uint8_t)ch; hash *= 1099511628211ull; }
   c.gpr[RAX] = 0x7FF000000000ull | (hash & 0xFFFFF000ull);
+  audio_attempt("GetModuleHandle", name.c_str(), c.gpr[RAX]);
 }
 static void s_module_handle_w(GuestCtx& c) { module_handle<uint16_t>(c); }
 static void s_module_handle_a(GuestCtx& c) { module_handle<uint8_t>(c); }

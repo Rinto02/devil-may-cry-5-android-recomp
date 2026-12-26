@@ -16,5 +16,16 @@ void diag_wait_end(uint64_t token, const char* result);
 // Deduped failure ring: every distinct failed open/module/proc/registry
 // name prints once uncapped (file log cap hid bank/config failures).
 void diag_fail(const char* kind, const char* name);
+// Audio-attempt trace ring: device proof flag=1 (Wwise init ran,
+// dispatch 11916968) yet xaudio2=0 endpoint=0 term_field68=0 and no
+// loadlibrary/getproc fails -- the device-creation attempt (or its
+// absence) was invisible because module/proc success lines sit
+// outside the audio grep and CoCreate only ever showed WbemLocator.
+// Every LoadLibrary/GetModuleHandle/GetProcAddress/CoCreateInstance/
+// CoInitializeEx/registry-open/XAudio2Create/DirectSoundCreate is
+// recorded with dispatch+result; audio-relevant or failed attempts
+// print live as checkpoint audio_attempt, full ring dumps at fault
+// via recomp_dump_audio_attempts (harness dlsym).
+void audio_attempt(const char* what, const char* detail, uint64_t result);
 }  // namespace dmc5rt
 #define DMC5RT_LOG(tag, msg) ::dmc5rt::log_line(tag, msg)

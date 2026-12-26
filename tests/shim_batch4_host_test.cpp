@@ -386,6 +386,14 @@ int main() {
   guest_write(ctx,PP,(uint64_t)0);
   CHECK(call("dsound.dll","DirectSoundCreate8",0,PP,0)==0);
   uint64_t ds2=0; guest_read(ctx,PP,ds2); CHECK(ds2!=0);
+  // Audio-attempt category (flag=1, xaudio2=0, endpoint=0): redist
+  // XAudio2 module names resolve to the same create path.
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(call("xaudio2_9redist.dll","XAudio2Create",PP,0,0)==0);
+  uint64_t xa2=0; guest_read(ctx,PP,xa2); CHECK(xa2!=0);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(call("xaudio2redist.dll","XAudio2Create",PP,0,0)==0);
+  guest_read(ctx,PP,xa2); CHECK(xa2!=0);
   // WMI WbemLocator (device grep: only CoCreateInstance was
   // 4590f811/IWbemLocator, failing REGDB_E_CLASSNOTREG):
   // locator -> ConnectServer -> ExecQuery -> Next -> Get(Name).

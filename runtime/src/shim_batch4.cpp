@@ -1,6 +1,7 @@
 #include "dmc5rt/win32_shim.h"
 #include "dmc5rt/audio.h"
 #include "dmc5rt/dx11_vulkan.h"
+#include "dmc5rt/log.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -2091,6 +2092,15 @@ void s_co_create_instance(GuestCtx& c) {
       cls.d1, cls.d2, cls.d3, cls.d4[0], cls.d4[1], cls.d4[2], cls.d4[3],
       cls.d4[4], cls.d4[5], cls.d4[6], cls.d4[7], iid.d1, iid.d2, iid.d3,
       (unsigned long long)c.gpr[8], kind);
+  { char detail[160];
+    std::snprintf(detail, sizeof detail,
+        "clsid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x "
+        "iid=%08x-%04x-%04x ctx=0x%llx kind=%u",
+        cls.d1, cls.d2, cls.d3, cls.d4[0], cls.d4[1], cls.d4[2],
+        cls.d4[3], cls.d4[4], cls.d4[5], cls.d4[6], cls.d4[7],
+        iid.d1, iid.d2, iid.d3, (unsigned long long)c.gpr[8], kind);
+    audio_attempt("CoCreateInstance", detail,
+                  kind == kADead ? 0x80040154ull : 0); }
   if (kind == kADead || !pp) {
     audio_summary("cocreate_fail");
     ret(c, 0x80040154ull); return;  // REGDB_E_CLASSNOTREG
@@ -2113,6 +2123,7 @@ void s_dsound_create(GuestCtx& c) {  // DirectSoundCreate8(guid, pp, unk)
   g_ac.dsound_create++;
   if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint64_t)0);
   uint64_t o = amake(c, kADSound);
+  audio_attempt("DirectSoundCreate", "", o);
   std::fprintf(stderr, "checkpoint DirectSoundCreate obj=0x%llx\n",
                (unsigned long long)o);
   audio_summary("dsound_create");
@@ -2157,6 +2168,7 @@ void s_xaudio2_create(GuestCtx& c) {  // (ppXAudio2, flags, processor)
   g_ac.xaudio2_create++;
   if (c.gpr[RCX]) guest_write(c, c.gpr[RCX], (uint64_t)0);
   uint64_t o = amake(c, kAXAudio2);
+  audio_attempt("XAudio2Create", "", o);
   std::fprintf(stderr, "checkpoint XAudio2Create flags=0x%llx obj=0x%llx\n",
                (unsigned long long)c.gpr[RDX], (unsigned long long)o);
   if (!o || !c.gpr[RCX]) { ret(c, 0x80004005ull); return; }
@@ -2370,6 +2382,8 @@ void register_batch4_shims() {
   register_shim("xaudio2_9.dll", "XAudio2Create", s_xaudio2_create);
   register_shim("xaudio2_8.dll", "XAudio2Create", s_xaudio2_create);
   register_shim("xaudio2_7.dll", "XAudio2Create", s_xaudio2_create);
+  register_shim("xaudio2_9redist.dll", "XAudio2Create", s_xaudio2_create);
+  register_shim("xaudio2redist.dll", "XAudio2Create", s_xaudio2_create);
   register_shim("dsound.dll", "DirectSoundCreate8", s_dsound_create);
   register_shim("dsound.dll", "DirectSoundCreate", s_dsound_create);
   register_shim("dsound.dll", "DirectSoundEnumerateW", s_dsound_enumerate);

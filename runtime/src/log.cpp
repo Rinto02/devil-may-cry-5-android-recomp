@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <cstring>
+#include <cctype>
 #include "dmc5rt/guest.h"
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -67,6 +68,53 @@ void diag_fail(const char* kind, const char* name) {
       kind, name, recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0ul);
   std::fflush(stderr);
 }
+struct AudioAttempt { uint64_t seq, dispatch, result; char what[32]; char detail[128]; };
+AudioAttempt g_audio_attempts[128];
+std::atomic<uint64_t> g_audio_attempt_n{0};
+bool audio_relevant(const char* what, const char* detail, uint64_t result) {
+  std::string d = detail ? detail : "";
+  for (char& ch : d) ch = (char)std::tolower((uint8_t)ch);
+  static const char* keys[] = {"audio","xaudio","mmdevice","mmdevices",
+    "dsound","directsound","avrt","wasapi","endpoint","render","capture",
+    "bcde0395","5a508685","3901cc3f","coinitialize","cocreate","clsid"};
+  for (const char* k : keys) if (d.find(k) != std::string::npos) return true;
+  std::string w = what ? what : "";
+  if (w.find("CoCreate") != std::string::npos ||
+      w.find("CoInitialize") != std::string::npos ||
+      w.find("XAudio") != std::string::npos ||
+      w.find("DirectSound") != std::string::npos) return true;
+  return result == 0 && (w.find("LoadLibrary") != std::string::npos ||
+                         w.find("GetProc") != std::string::npos ||
+                         w.find("GetModuleHandle") != std::string::npos);
+}
+void audio_attempt(const char* what, const char* detail, uint64_t result) {
+  uint64_t n = g_audio_attempt_n++;
+  AudioAttempt& e = g_audio_attempts[n % 128];
+  e.seq = n; e.result = result;
+  e.dispatch = recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0;
+  std::snprintf(e.what, sizeof e.what, "%s", what ? what : "?");
+  std::snprintf(e.detail, sizeof e.detail, "%s", detail ? detail : "");
+  if (audio_relevant(what, detail, result)) {
+    std::fprintf(stderr,
+        "checkpoint audio_attempt seq=%llu dispatch=%llu what=%s detail=%s result=0x%llx\n",
+        (unsigned long long)n, (unsigned long long)e.dispatch, e.what,
+        e.detail, (unsigned long long)result);
+    std::fflush(stderr);
+  }
+}
+}  // namespace dmc5rt
+extern "C" void recomp_dump_audio_attempts() {
+  uint64_t n = dmc5rt::g_audio_attempt_n.load(); if (!n) return;
+  uint64_t from = n > 128 ? n - 128 : 0;
+  for (uint64_t i = from; i < n; i++) {
+    const auto& e = dmc5rt::g_audio_attempts[i % 128];
+    std::fprintf(stderr,
+        "checkpoint audio_attempt_dump seq=%llu dispatch=%llu what=%s detail=%s result=0x%llx\n",
+        (unsigned long long)e.seq, (unsigned long long)e.dispatch, e.what,
+        e.detail, (unsigned long long)e.result);
+  }
+}
+namespace dmc5rt {
 // Wwise init watchpoint: objdump 0x1427f8380 checks byte
 // [*(0x147d7c8c0)+0x3cd]; 0 -> Term 0x1427f8500 -> null [rdi+0x68]
 // fault. Poll flag + Term object field, log every transition with
