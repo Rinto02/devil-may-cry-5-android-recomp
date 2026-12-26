@@ -297,6 +297,29 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
             }
             fprintf(stderr, "\"\n");
         }
+        /* Device #1001: empty configs/runtime.args found (size 0),
+         * yet slot 0 stayed null: caller copies argv[1..] only when
+         * argc>1 and embedded defaults start at slot 1, so the scan
+         * derefs null before any option. A null entry can never
+         * match the "-..." option being searched; point it at an
+         * empty wide string instead of faulting. */
+        {
+            static const uint16_t empty_wide = 0;
+            unsigned fixed = 0;
+            for (uint64_t p = begin; p + 8 <= end && p < begin + 0x10000;
+                 p += 8) {
+                uint64_t v = 0;
+                memcpy(&v, (void *)(uintptr_t)p, 8);
+                if (!v) {
+                    v = (uint64_t)(uintptr_t)&empty_wide;
+                    memcpy((void *)(uintptr_t)p, &v, 8);
+                    fixed++;
+                }
+            }
+            if (fixed)
+                fprintf(stderr,
+                        "checkpoint argv_scan_null_fix count=%u\n", fixed);
+        }
         fflush(stderr);
     }
     if (dispatch_no < 256)

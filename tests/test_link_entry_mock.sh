@@ -22,6 +22,13 @@ void L_000144494c60(void *cpu) {
   unsigned long long *g = (unsigned long long *)cpu;
   g[7] = 0x40;
 }
+/* Option scan callee: derefs every entry (device #1001 slot0 null). */
+void L_0001424a3f00(void *cpu) {
+  unsigned long long *g = (unsigned long long *)cpu;
+  for (unsigned long long p = g[1]; p < g[2]; p += 8)
+    if (*(unsigned short *)*(unsigned long long *)p == '-') g[0] = 1;
+  g[4] += 8;
+}
 void sub_144492134(void *cpu) {
   RECOMP_TODO(div);
   {
@@ -55,6 +62,16 @@ void sub_144492134(void *cpu) {
   }
   /* streambuf vtable underflow slot: synthetic VA must name underflow,
    * not whichever IAT binding overwrote its index (device dispatch #22) */
+  {
+    unsigned long long *g = (unsigned long long *)cpu;
+    static unsigned short opt[] = {'-', 'x', 0};
+    unsigned long long entries[2] = {0, (unsigned long long)opt};
+    g[1] = (unsigned long long)entries;
+    g[2] = (unsigned long long)(entries + 2);
+    g[4] -= 8; *(unsigned long long *)g[4] = 0x144492220ULL;
+    dispatch(cpu, 0x1424a3f00ULL);
+    if (!entries[0] || g[0] != 1) __builtin_trap();
+  }
   dispatch(cpu, ((unsigned long long *)recomp_data_import(
       "MSVCP140.dll",
       "??_7?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@6B@"))[6]);
@@ -131,5 +148,6 @@ PY
 grep -q 'callee_saved_restore dispatch #0 target=0x144494c50 rbx 0x40->0x1111' "$TMP/out.txt"
 grep -q 'fallthrough_return dispatch #1 target=0x144494c60' "$TMP/out.txt"
 grep -q 'dispatch_regs dispatch #0 target=0x144494c50 rcx=' "$TMP/out.txt"
+grep -q 'argv_scan_null_fix count=1' "$TMP/out.txt"
 grep -q 'VERDICT link_rc=0' "$TMP/out.txt"
 grep -q 'entry trace tail' "$TMP/out.txt"
