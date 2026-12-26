@@ -147,6 +147,13 @@ int main() {
   CHECK(call("hid.dll","HidD_GetAttributes",0,A)==0);
   CHECK(call("hid.dll","HidP_GetCaps",0,A)==0xC0110001ull);
   CHECK(call("setupapi.dll","SetupDiEnumDeviceInterfaces")==0);
+  CHECK(call("setupapi.dll","SetupDiEnumDeviceInfo")==0);
+  guest_write(ctx,C,(uint32_t)0xdead); stack(2,C);
+  CHECK(call("setupapi.dll","SetupDiGetDeviceRegistryPropertyW",1,A,1,B)==0);
+  uint32_t req=1; guest_read(ctx,C,req); CHECK(req==0 && last_error()==13);
+  guest_write(ctx,C,(uint32_t)0xdead); stack(0,C);
+  CHECK(call("setupapi.dll","SetupDiGetDeviceInterfaceDetailW",1,A,B,0)==0);
+  guest_read(ctx,C,req); CHECK(req==0);
   CHECK(call("iphlpapi.dll","GetAdaptersAddresses",2,0,0,A)==232);
   guest_write(ctx,B,(uint64_t)0xdead);
   CHECK(call("mfplat.dll","MFCreateMediaType",B)==0x80004001ull);

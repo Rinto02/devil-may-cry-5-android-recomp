@@ -607,6 +607,48 @@ bool ver_compare(uint32_t have, uint32_t want, uint32_t cond) {
     default: return true;
   }
 }
+// Reported OS matches VerifyVersionInfoW: Windows 10.0 build 19045.
+bool fill_os_version(GuestCtx& c, bool wide) {
+  uint32_t size = 0;
+  if (!guest_read(c, c.gpr[RCX], size) || size < 20 ||
+      !guest_range(c, c.gpr[RCX], size < 284 ? size : 284)) return false;
+  uint64_t at = c.gpr[RCX];
+  guest_write(c, at + 4, (uint32_t)10);     // major
+  guest_write(c, at + 8, (uint32_t)0);      // minor
+  guest_write(c, at + 12, (uint32_t)19045); // build
+  guest_write(c, at + 16, (uint32_t)2);     // VER_PLATFORM_WIN32_NT
+  uint64_t csd = at + 20, csd_bytes = wide ? 256 : 128;
+  if (size >= 20 + csd_bytes)
+    for (uint64_t i = 0; i < csd_bytes; i++) guest_write(c, csd + i, (uint8_t)0);
+  if (size >= 284) {  // OSVERSIONINFOEX tail
+    guest_write(c, at + 276, (uint16_t)0);  // service pack major/minor
+    guest_write(c, at + 278, (uint16_t)0);
+    guest_write(c, at + 280, (uint16_t)0);  // suite mask
+    guest_write(c, at + 282, (uint8_t)1);   // workstation
+    guest_write(c, at + 283, (uint8_t)0);
+  }
+  return true;
+}
+void s_rtl_get_version(GuestCtx& c) {  // NTSTATUS, wide struct
+  c.gpr[RAX] = fill_os_version(c, true) ? 0 : 0xC000000Dull;  // STATUS_INVALID_PARAMETER
+}
+void s_get_version_ex_w(GuestCtx& c) {
+  bool ok = fill_os_version(c, true);
+  if (!ok) set_last_error(kErrInvalidParameter);
+  c.gpr[RAX] = ok ? 1 : 0;
+}
+void s_get_version_ex_a(GuestCtx& c) {
+  bool ok = fill_os_version(c, false);
+  if (!ok) set_last_error(kErrInvalidParameter);
+  c.gpr[RAX] = ok ? 1 : 0;
+}
+void s_get_version(GuestCtx& c) { c.gpr[RAX] = (19045ull << 16) | 10; }
+void s_d3dkmt_not_supported(GuestCtx& c) {
+  // No WDDM kernel adapter on Android: honest NTSTATUS failure, so the
+  // dynamic-load probe resolves and the caller takes its fallback path
+  // instead of a null proc pointer (dispatch 5341 area).
+  c.gpr[RAX] = 0xC00000BBull;  // STATUS_NOT_SUPPORTED
+}
 void s_verify_version_info_w(GuestCtx& c) {  // (info, typeMask, condMask)
   uint32_t type_mask = (uint32_t)c.gpr[RDX];
   uint64_t cond_mask = c.gpr[8];
@@ -2107,6 +2149,10 @@ void register_batch3_shims() {
   register_shim("kernel32.dll", "InitializeSListHead", s_initialize_slist_head);
   register_shim("kernel32.dll", "VerSetConditionMask", s_ver_set_condition_mask);
   register_shim("kernel32.dll", "VerifyVersionInfoW", s_verify_version_info_w);
+  register_shim("kernel32.dll", "GetVersionExW", s_get_version_ex_w);
+  register_shim("kernel32.dll", "GetVersionExA", s_get_version_ex_a);
+  register_shim("kernel32.dll", "GetVersion", s_get_version);
+  register_shim("ntdll.dll", "RtlGetVersion", s_rtl_get_version);
   register_shim("kernel32.dll", "MultiByteToWideChar", s_multi_byte_to_wide_char);
   register_shim("kernel32.dll", "WideCharToMultiByte", s_wide_char_to_multi_byte);
   register_shim("kernel32.dll", "lstrcmpiA", s_lstrcmpi_a);
@@ -2259,6 +2305,12 @@ void register_batch3_shims() {
   register_shim("winmm.dll", "timeBeginPeriod", s_time_period);
   register_shim("winmm.dll", "timeEndPeriod", s_time_period);
   register_shim("gdi32.dll", "GetStockObject", s_get_stock_object);
+  for (const char* n : {"D3DKMTOpenAdapterFromDeviceName",
+                        "D3DKMTOpenAdapterFromHdc", "D3DKMTCloseAdapter",
+                        "D3DKMTQueryStatistics", "D3DKMTQueryAdapterInfo",
+                        "D3DKMTCreateDevice", "D3DKMTDestroyDevice",
+                        "D3DKMTEscape", "D3DKMTGetContextSchedulingPriority"})
+    register_shim("gdi32.dll", n, s_d3dkmt_not_supported);
   register_shim("imm32.dll", "ImmAssociateContext", s_imm_associate_context);
   register_shim("imm32.dll", "ImmGetDefaultIMEWnd", s_imm_get_default_ime_wnd);
   register_shim("xinput1_3.dll", "ordinal:2", s_xinput_not_connected);

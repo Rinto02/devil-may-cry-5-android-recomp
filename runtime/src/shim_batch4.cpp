@@ -366,10 +366,10 @@ void s_terminate_process(GuestCtx& c) {
 void s_write_process_memory(GuestCtx& c) {
   // Self guest memory only.
   uint64_t dst = c.gpr[RDX], src = c.gpr[8], n = sarg(c, 0);
-  if (!guest_range(c, dst, (size_t)n) || !guest_range(c, src, (size_t)n)) {
+  if (n && (!guest_range(c, dst, (size_t)n) || !guest_range(c, src, (size_t)n))) {
     set_last_error(299); return ret(c, 0);
   }
-  std::memmove(c.mem + dst, c.mem + src, (size_t)n);
+  if (n) std::memmove(c.mem + dst, c.mem + src, (size_t)n);
   if (sarg(c, 1)) guest_write(c, sarg(c, 1), n);
   ret(c, 1);
 }
@@ -430,6 +430,19 @@ void s_hid_false(GuestCtx& c) { ret(c, 0); }
 void s_hid_true(GuestCtx& c) { ret(c, 1); }  // FreePreparsedData(NULL-safe)
 void s_hidp_get_caps(GuestCtx& c) { ret(c, 0xC0110001ull); }
 void s_setup_false(GuestCtx& c) { set_last_error(259); ret(c, 0); }
+void s_setup_registry_property(GuestCtx& c) {
+  // (list, devinfo, property, regType*, buffer, bufSize, requiredSize*)
+  // No devices enumerated: property absent, required size 0 so the
+  // caller's follow-up copy is a zero-count no-op, not garbage-sized.
+  if (sarg(c, 2)) guest_write(c, sarg(c, 2), (uint32_t)0);
+  set_last_error(13);  // ERROR_INVALID_DATA
+  ret(c, 0);
+}
+void s_setup_detail(GuestCtx& c) {
+  // (list, iface, detail, detailSize, requiredSize*, devinfo)
+  if (sarg(c, 0)) guest_write(c, sarg(c, 0), (uint32_t)0);
+  set_last_error(259); ret(c, 0);
+}
 void s_iphlp_no_data(GuestCtx& c) {
   if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)0);
   ret(c, 232);  // ERROR_NO_DATA
@@ -563,8 +576,13 @@ void register_batch4_shims() {
   register_shim("hid.dll", "HidD_FreePreparsedData", s_hid_true);
   register_shim("hid.dll", "HidP_GetCaps", s_hidp_get_caps);
   register_shim("setupapi.dll", "SetupDiEnumDeviceInterfaces", s_setup_false);
-  register_shim("setupapi.dll", "SetupDiGetDeviceInterfaceDetailW", s_setup_false);
+  register_shim("setupapi.dll", "SetupDiEnumDeviceInfo", s_setup_false);
+  register_shim("setupapi.dll", "SetupDiGetDeviceInterfaceDetailW", s_setup_detail);
+  register_shim("setupapi.dll", "SetupDiGetDeviceInterfaceDetailA", s_setup_detail);
   register_shim("setupapi.dll", "SetupDiGetDeviceInstanceIdW", s_setup_false);
+  register_shim("setupapi.dll", "SetupDiGetDeviceInstanceIdA", s_setup_false);
+  register_shim("setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", s_setup_registry_property);
+  register_shim("setupapi.dll", "SetupDiGetDeviceRegistryPropertyA", s_setup_registry_property);
   register_shim("iphlpapi.dll", "GetAdaptersAddresses", s_iphlp_no_data);
   register_shim("iphlpapi.dll", "GetAdaptersInfo", s_iphlp_no_data);
   register_shim("iphlpapi.dll", "GetIfEntry", s_get_if_entry);

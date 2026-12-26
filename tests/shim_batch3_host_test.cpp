@@ -114,6 +114,19 @@ int main() {
   CHECK(call(K,"VerifyVersionInfoW",E,2,mask)==1);
   guest_write(ctx,E+4,(uint32_t)11);
   CHECK(call(K,"VerifyVersionInfoW",E,2,mask)==0);
+  // RtlGetVersion via ntdll (dispatch 5341: module was 0, proc NOT_FOUND)
+  std::memset(ctx.mem+E,0xff,284); guest_write(ctx,E,(uint32_t)284);
+  CHECK(call("ntdll.dll","RtlGetVersion",E)==0);
+  uint32_t vmaj=0,vbuild=0; guest_read(ctx,E+4,vmaj); guest_read(ctx,E+12,vbuild);
+  CHECK(vmaj==10 && vbuild==19045 && ctx.mem[E+20]==0);
+  guest_write(ctx,E,(uint32_t)276);
+  CHECK(call(K,"GetVersionExW",E)==1);
+  CHECK(call(K,"GetVersion")==((19045ull<<16)|10));
+  // D3DKMT dynamic probe resolves, honest NTSTATUS failure
+  put8(A,"gdi32.dll"); uint64_t gmod=call(K,"LoadLibraryA",A); CHECK(gmod!=0);
+  put8(B,"D3DKMTOpenAdapterFromDeviceName");
+  uint64_t dproc=call(K,"GetProcAddress",gmod,B); CHECK(dproc!=0);
+  CHECK(call("gdi32.dll","D3DKMTQueryStatistics",E)==0xC00000BBull);
   // File round trip through guest root
   put16(A,"save\\slot1.dat");
   stack(0,2); stack(1,0x80); stack(2,0);  // CREATE_ALWAYS

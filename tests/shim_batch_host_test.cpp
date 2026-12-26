@@ -316,6 +316,14 @@ int main() {
   CHECK(umod != 0 && umod != kmod);
   put8(A, "api-ms-win-crt-string-l1-1-0.dll");
   CHECK(call(K32, "GetModuleHandleA", A) != 0);
+  put16(A, u"ntdll.dll");  // RtlGetVersion lookup (dispatch 5341)
+  CHECK(call(K32, "GetModuleHandleW", A) != 0);
+  put16(A, u"setupapi.dll");
+  CHECK(call(K32, "GetModuleHandleW", A) != 0);
+  // Zero-count copies with null dst are no-ops (dispatch 5341 memmove)
+  CHECK(call("vcruntime140.dll", "memmove", 0, A, 0) == 0);
+  CHECK(call("vcruntime140.dll", "memcpy", 0, 0, 0) == 0);
+  CHECK(call("vcruntime140.dll", "memset", 0, 0x41, 0) == 0);
   put16(A, u"no-such-module.dll");
   CHECK(call(K32, "GetModuleHandleW", A) == 0 &&
         call(K32, "GetLastError") == 126);

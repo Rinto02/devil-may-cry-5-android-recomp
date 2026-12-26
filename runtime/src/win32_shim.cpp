@@ -233,11 +233,13 @@ static void s_vquery(GuestCtx& c) {  // (addr, buffer, length) -> bytes written
 
 // --- M2 batch 2: CRT memory/string + sync + misc (census surface) ---
 static bool gcopy(GuestCtx& c, uint64_t d, uint64_t src, uint64_t n) {
+  if (!n) return true;  // memmove(NULL, src, 0): dispatch 5341, bionic faults on null
   if (!guest_range(c, d, (size_t)n) || !guest_range(c, src, (size_t)n)) return false;
   std::memmove(c.mem + d, c.mem + src, (size_t)n); return true;
 }
 static void s_memcpy(GuestCtx& c) { c.gpr[RAX] = gcopy(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8]) ? c.gpr[RCX] : 0; }
 static void s_memset(GuestCtx& c) {
+  if (!c.gpr[8]) { c.gpr[RAX] = c.gpr[RCX]; return; }  // memset(NULL, v, 0) no-op
   if (!guest_range(c, c.gpr[RCX], (size_t)c.gpr[8])) { c.gpr[RAX] = 0; return; }
   std::memset(c.mem + c.gpr[RCX], (int)c.gpr[RDX], (size_t)c.gpr[8]);
   c.gpr[RAX] = c.gpr[RCX];
@@ -984,7 +986,10 @@ static void module_handle(GuestCtx& c) {
       "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "ole32.dll",
       "oleaut32.dll", "shell32.dll", "winmm.dll", "ws2_32.dll", "winhttp.dll",
       "d3d11.dll", "d3d12.dll", "dxgi.dll", "vcruntime140.dll",
-      "msvcp140.dll", "concrt140.dll", "ucrtbase.dll"};
+      "msvcp140.dll", "concrt140.dll", "ucrtbase.dll", "steam_api64.dll",
+      "dbghelp.dll", "setupapi.dll", "hid.dll", "mfplat.dll",
+      "mfreadwrite.dll", "xinput1_3.dll", "dinput8.dll", "imm32.dll",
+      "iphlpapi.dll", "amd_ags_x64.dll", "ntdll.dll"};  // ntdll: RtlGetVersion module=0 at 5341
   bool ok = name.rfind("api-ms-win-", 0) == 0 || name.rfind("ext-ms-win-", 0) == 0;
   for (const char* k : known) ok = ok || name == k;
   if (!ok) { set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return; }
