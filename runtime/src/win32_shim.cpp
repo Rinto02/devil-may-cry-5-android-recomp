@@ -252,7 +252,7 @@ static void s_vquery(GuestCtx& c) {  // (addr, buffer, length) -> bytes written
 // --- M2 batch 2: CRT memory/string + sync + misc (census surface) ---
 static bool gcopy(GuestCtx& c, uint64_t d, uint64_t src, uint64_t n) {
   if (!n) return true;  // memmove(NULL, src, 0): dispatch 5341, bionic faults on null
-  if (!guest_range(c, d, (size_t)n) || !guest_range(c, src, (size_t)n)) return false;
+  if (!guest_span_ok(c, d, n, true) || !guest_span_ok(c, src, n, false)) return false;
   std::memmove(c.mem + d, c.mem + src, (size_t)n); return true;
 }
 static void s_memcpy(GuestCtx& c) {
@@ -263,7 +263,7 @@ static void s_memcpy(GuestCtx& c) {
 }
 static void s_memset(GuestCtx& c) {
   if (!c.gpr[8]) { c.gpr[RAX] = c.gpr[RCX] ? c.gpr[RCX] : alloc_guest(c, 64); return; }
-  if (!guest_range(c, c.gpr[RCX], (size_t)c.gpr[8])) { c.gpr[RAX] = 0; return; }
+  if (!guest_span_ok(c, c.gpr[RCX], c.gpr[8], true)) { c.gpr[RAX] = 0; return; }
   std::memset(c.mem + c.gpr[RCX], (int)c.gpr[RDX], (size_t)c.gpr[8]);
   c.gpr[RAX] = c.gpr[RCX];
 }

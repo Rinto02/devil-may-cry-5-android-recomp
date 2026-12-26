@@ -67,9 +67,7 @@ uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
 bool guest_buf_ok(GuestCtx& c, uint64_t at, uint64_t n) {
   if (!n) return true;
   if (!guest_range(c, at, (size_t)n)) return false;
-  if (c.identity_mem &&
-      (!guest_page_mapped(at) || !guest_page_mapped(at + n - 1)))
-    return false;
+  if (!guest_span_ok(c, at, n, true)) return false;
   return true;
 }
 std::string read_narrow(GuestCtx& c, uint64_t at, size_t max = 4096) {
@@ -152,9 +150,12 @@ bool write_wide(GuestCtx& c, uint64_t at, const std::u16string& w, bool nul = tr
   return true;
 }
 bool write_narrow(GuestCtx& c, uint64_t at, const std::string& s, bool nul = true) {
+  // Per-byte guest_write: direct memcpy(c.mem+at) bypassed the page
+  // probe and host-faulted at a guard page (printf family audit).
   if (!guest_range(c, at, s.size() + (nul ? 1 : 0))) return false;
-  std::memcpy(c.mem + at, s.data(), s.size());
-  if (nul) c.mem[at + s.size()] = 0;
+  for (size_t i = 0; i < s.size(); i++)
+    if (!guest_write(c, at + i, (uint8_t)s[i])) return false;
+  if (nul) guest_write(c, at + s.size(), (uint8_t)0);
   return true;
 }
 // String-returning Win32 API helper: (buffer, sizeChars) in rcx/rdx style
@@ -303,8 +304,7 @@ void s_memchr(GuestCtx& c) {
   uint8_t want = (uint8_t)c.gpr[RDX];
   uint64_t n = c.gpr[8];
   if (n > (64ull << 20) || !guest_range(c, c.gpr[RCX], (size_t)n) ||
-      (c.identity_mem && n && (!guest_page_mapped(c.gpr[RCX]) ||
-                               !guest_page_mapped(c.gpr[RCX] + n - 1)))) {
+      (c.identity_mem && n && !guest_span_ok(c, c.gpr[RCX], n, false))) {
     str_scan_stop("memchr", c.gpr[RCX], n); c.gpr[RAX] = 0; return;
   }
   const void* p = std::memchr(guest_ptr(c, c.gpr[RCX]), want, (size_t)n);
@@ -314,10 +314,8 @@ void s_memcmp(GuestCtx& c) {
   uint64_t n = c.gpr[8];
   if (n > (64ull << 20) || !guest_range(c, c.gpr[RCX], (size_t)n) ||
       !guest_range(c, c.gpr[RDX], (size_t)n) ||
-      (c.identity_mem && n && (!guest_page_mapped(c.gpr[RCX]) ||
-          !guest_page_mapped(c.gpr[RCX] + n - 1) ||
-          !guest_page_mapped(c.gpr[RDX]) ||
-          !guest_page_mapped(c.gpr[RDX] + n - 1)))) {
+      (c.identity_mem && n && (!guest_span_ok(c, c.gpr[RCX], n, false) ||
+          !guest_span_ok(c, c.gpr[RDX], n, false)))) {
     str_scan_stop("memcmp", c.gpr[RCX], n); c.gpr[RAX] = 0; return;
   }
   int r = std::memcmp(guest_ptr(c, c.gpr[RCX]), guest_ptr(c, c.gpr[RDX]), (size_t)n);
@@ -893,7 +891,10 @@ void s_multi_byte_to_wide_char(GuestCtx& c) {
     if (!guest_range(c, c.gpr[8], (size_t)src_len)) {
       set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
     }
-    src.assign((const char*)c.mem + c.gpr[8], (size_t)src_len);
+    src.resize((size_t)src_len);
+    for (int32_t i = 0; i < src_len; i++) {
+      uint8_t b = 0; guest_read(c, c.gpr[8] + i, b); src[i] = (char)b;
+    }
   }
   std::u16string w;
   if (cp == 65001) w = utf8_to_wide(src);
@@ -940,7 +941,7 @@ void s_wide_char_to_multi_byte(GuestCtx& c) {
   if ((size_t)dst_len < out.size()) {
     set_last_error(kErrInsufficientBuffer); c.gpr[RAX] = 0; return;
   }
-  std::memcpy(c.mem + dst, out.data(), out.size());
+  write_narrow(c, dst, out, false);
   c.gpr[RAX] = out.size();
   // Path forensics (dispatch 5364 normalize underflow on empty/short
   // input): name every wide->narrow conversion result, bounded.
@@ -2050,7 +2051,9 @@ std::string format_core(GuestCtx& c, const std::string& fmt, uint64_t va,
                         bool wide) {
   VaArgs args{c, va};
   std::string out;
+  out.reserve(256);
   for (size_t i = 0; i < fmt.size(); i++) {
+    if (out.size() >= (1u << 20)) break;  // printf output cap
     if (fmt[i] != '%') { out.push_back(fmt[i]); continue; }
     size_t start = i;
     i++;
@@ -2059,15 +2062,28 @@ std::string format_core(GuestCtx& c, const std::string& fmt, uint64_t va,
     std::string spec = "%";
     while (i < fmt.size() && std::strchr("-+ #0'", fmt[i])) spec.push_back(fmt[i++]);
     if (i < fmt.size() && fmt[i] == '*') {
-      spec += std::to_string((int32_t)args.next());
+      int32_t w = (int32_t)args.next();
+      spec += std::to_string(std::max(-4096, std::min(4096, w)));
       i++;
-    } else while (i < fmt.size() && std::isdigit((uint8_t)fmt[i])) spec.push_back(fmt[i++]);
+    } else {
+      long w = 0;
+      while (i < fmt.size() && std::isdigit((uint8_t)fmt[i]))
+        w = std::min(4096L, w * 10 + (fmt[i++] - '0'));
+      if (w) spec += std::to_string(w);
+    }
     if (i < fmt.size() && fmt[i] == '.') {
       spec.push_back(fmt[i++]);
       if (i < fmt.size() && fmt[i] == '*') {
-        spec += std::to_string((int32_t)args.next());
+        int32_t pr = (int32_t)args.next();
+        spec += std::to_string(std::max(0, std::min(4096, pr)));
         i++;
-      } else while (i < fmt.size() && std::isdigit((uint8_t)fmt[i])) spec.push_back(fmt[i++]);
+      } else {
+        long pr = 0; bool any = false;
+        while (i < fmt.size() && std::isdigit((uint8_t)fmt[i])) {
+          pr = std::min(4096L, pr * 10 + (fmt[i++] - '0')); any = true;
+        }
+        if (any) spec += std::to_string(pr);
+      }
     }
     std::string length;
     while (i < fmt.size() && std::strchr("hlztj", fmt[i])) length.push_back(fmt[i++]);
@@ -2142,6 +2158,9 @@ void s_stdio_vsprintf(GuestCtx& c) {  // (buffer, format, va) via options arg
   std::string fmt = read_narrow(c, c.gpr[9]);
   std::string out = format_core(c, fmt, stack_arg(c, 1), false);
   uint64_t count = c.gpr[8];
+  std::fprintf(stderr, "checkpoint printf fn=vsprintf count=%llu out=%zu buf=0x%llx\n",
+               (unsigned long long)count, out.size(),
+               (unsigned long long)c.gpr[RDX]);
   if (c.gpr[RDX] && count) {
     size_t n = std::min<size_t>(out.size(), count - 1);
     write_narrow(c, c.gpr[RDX], out.substr(0, n));
@@ -2153,6 +2172,9 @@ void s_stdio_vswprintf(GuestCtx& c) {
   std::string out = format_core(c, fmt, stack_arg(c, 1), true);
   std::u16string w = utf8_to_wide(out);
   uint64_t count = c.gpr[8];
+  std::fprintf(stderr, "checkpoint printf fn=vswprintf count=%llu out=%zu buf=0x%llx\n",
+               (unsigned long long)count, w.size(),
+               (unsigned long long)c.gpr[RDX]);
   if (c.gpr[RDX] && count) {
     size_t n = std::min<size_t>(w.size(), count - 1);
     write_wide(c, c.gpr[RDX], w.substr(0, n));
