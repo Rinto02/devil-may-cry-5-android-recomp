@@ -395,6 +395,33 @@ void recomp_dump_fault_forensics(long fault_tid, uint64_t fault_addr) {
             fprintf(stderr, "\n");
         }
     }
+    /* Tail-proof summary (device tail 2026-12-26): the user can
+     * only send the last ~40 lines, and the FAULTING thread line
+     * + rdi/rcx/rax objects printed FIRST were cut off, leaving
+     * fault_obj rbx=0x340000723612ec90 (stack ptr, top tag byte
+     * 0xb4 corrupted to 0x34) + stack rets 0x14172ebb7 /
+     * 0x140a8bac8 + non-faulting tids 10047-10054. Repeat the
+     * faulting thread compactly LAST so one tail names it. */
+    for (int i = 0; i < MAX_THREAD_CPUS; i++) {
+        if (g_thread_cpus[i].tid != fault_tid || !g_thread_cpus[i].cpu)
+            continue;
+        uint64_t *g = (uint64_t *)g_thread_cpus[i].cpu;
+        fprintf(stderr,
+                "checkpoint fault_summary tid=%ld FAULTING "
+                "fault_addr=0x%llx rip=0x%llx last_dispatch=#%lu "
+                "target=0x%llx ret=0x%llx rax=0x%llx rcx=0x%llx "
+                "rdx=0x%llx rbx=0x%llx rsp=0x%llx rdi=0x%llx "
+                "r8=0x%llx r9=0x%llx r14=0x%llx\n",
+                fault_tid, (unsigned long long)fault_addr,
+                (unsigned long long)g[16], g_thread_cpus[i].last_no,
+                (unsigned long long)g_thread_cpus[i].last_target,
+                (unsigned long long)g_thread_cpus[i].last_ret,
+                (unsigned long long)g[0], (unsigned long long)g[1],
+                (unsigned long long)g[2], (unsigned long long)g[3],
+                (unsigned long long)g[4], (unsigned long long)g[7],
+                (unsigned long long)g[8], (unsigned long long)g[9],
+                (unsigned long long)g[14]);
+    }
     fflush(stderr);
 }
 

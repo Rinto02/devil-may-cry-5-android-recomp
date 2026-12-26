@@ -165,15 +165,19 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
                 last_no ? last_no() : 0,
                 last_disp ? (unsigned long long)last_disp() : 0,
                 last_imp ? last_imp() : "-");
+        /* Ring FIRST, forensics LAST: the user sends only the
+         * terminal tail (~40 lines); ring-after-forensics pushed
+         * the FAULTING line out of the tail (2026-12-26), leaving
+         * the faulting thread unnamed again. */
+        void (*dump_ring)(void) =
+            (void (*)(void))dlsym(g_lib, "recomp_dump_dispatch_ring");
+        if (dump_ring) dump_ring();
         void (*dump_forensics)(long, uint64_t) =
             (void (*)(long, uint64_t))dlsym(
                 g_lib, "recomp_dump_fault_forensics");
         if (dump_forensics)
             dump_forensics(fault_tid,
                            (uint64_t)(uintptr_t)(si ? si->si_addr : 0));
-        void (*dump_ring)(void) =
-            (void (*)(void))dlsym(g_lib, "recomp_dump_dispatch_ring");
-        if (dump_ring) dump_ring();
     }
     fflush(stderr);
     _exit(sig == 6 ? 134 : 4);
