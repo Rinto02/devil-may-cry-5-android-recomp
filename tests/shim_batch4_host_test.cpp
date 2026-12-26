@@ -386,6 +386,42 @@ int main() {
   guest_write(ctx,PP,(uint64_t)0);
   CHECK(call("dsound.dll","DirectSoundCreate8",0,PP,0)==0);
   uint64_t ds2=0; guest_read(ctx,PP,ds2); CHECK(ds2!=0);
+  // WMI WbemLocator (device grep: only CoCreateInstance was
+  // 4590f811/IWbemLocator, failing REGDB_E_CLASSNOTREG):
+  // locator -> ConnectServer -> ExecQuery -> Next -> Get(Name).
+  put_guid(G1,0x4590F811,0x1D3A,0x11D0,{0x89,0x1F,0x00,0xAA,0x00,0x4B,0x2E,0x24});
+  put_guid(G2,0xDC12A687,0x737F,0x11CF,{0x88,0x4D,0x00,0xAA,0x00,0x4B,0x2E,0x24});
+  guest_write(ctx,PP,(uint64_t)0); stack(0,PP);
+  CHECK(call("ole32.dll","CoCreateInstance",G1,0,1,G2)==0);
+  uint64_t locator=0; guest_read(ctx,PP,locator); CHECK(locator!=0);
+  put16(A,"ROOT\\CIMV2");
+  guest_write(ctx,PP,(uint64_t)0);
+  stack(0,0); stack(1,0); stack(2,0); stack(3,0); stack(4,PP);
+  CHECK(com_call(locator,3,A,0,0)==0);  // ConnectServer
+  uint64_t svc=0; guest_read(ctx,PP,svc); CHECK(svc!=0);
+  CHECK(call("ole32.dll","CoSetProxyBlanket",svc,10,3,0)==0);
+  put16(A,"WQL"); put16(B,"SELECT * FROM Win32_VideoController");
+  guest_write(ctx,PP,(uint64_t)0); stack(0,0); stack(1,PP);
+  CHECK(com_call(svc,20,A,B,0)==0);  // ExecQuery
+  uint64_t wenum=0; guest_read(ctx,PP,wenum); CHECK(wenum!=0);
+  guest_write(ctx,PP,(uint64_t)0); guest_write(ctx,PP+8,(uint32_t)0);
+  stack(0,PP+8);
+  CHECK(com_call(wenum,4,0xFFFFFFFFull,1,PP)==0);  // Next
+  uint64_t wobj=0; guest_read(ctx,PP,wobj); CHECK(wobj!=0);
+  uint32_t returned=0; guest_read(ctx,PP+8,returned); CHECK(returned==1);
+  put16(A,"Name"); std::memset(ctx.mem+BUF,0,64); stack(0,0); stack(1,0);
+  CHECK(com_call(wobj,4,A,0,BUF)==0);  // Get(Name) -> VT_BSTR
+  guest_read(ctx,BUF,vt); CHECK(vt==8);
+  uint64_t bstr_at=0; guest_read(ctx,BUF+8,bstr_at); CHECK(bstr_at!=0);
+  uint16_t first=0; guest_read(ctx,bstr_at,first); CHECK(first=='A');  // Adreno
+  put16(A,"AdapterRAM"); std::memset(ctx.mem+BUF,0,64);
+  CHECK(com_call(wobj,4,A,0,BUF)==0);
+  guest_read(ctx,BUF,vt); CHECK(vt==19);  // VT_UI4
+  uint32_t ram=0; guest_read(ctx,BUF+8,ram); CHECK(ram==0xFFFFFFFFu);
+  guest_write(ctx,PP,(uint64_t)0xdead); guest_write(ctx,PP+8,(uint32_t)9);
+  stack(0,PP+8);
+  CHECK(com_call(wenum,4,0xFFFFFFFFull,1,PP)==1);  // WBEM_S_FALSE
+  guest_read(ctx,PP+8,returned); CHECK(returned==0);
   std::printf("shim_batch4: %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }

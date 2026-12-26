@@ -943,10 +943,26 @@ AGUID(kIidStreamVolume,0x93014887,0x242D,0x4068,0x8A,0x15,0xCF,0x5E,0x93,0xB9,0x
 AGUID(kIidSessionControl2,0xBFB7FF88,0x7239,0x4FC9,0x8F,0xA2,0x07,0xC9,0x50,0xBE,0x9C,0x6D);
 AGUID(kClsidDirectSound8,0x3901CC3F,0x84B5,0x4FA4,0xBA,0x35,0xAA,0x81,0x72,0xB8,0xA0,0x9B);
 AGUID(kIidDirectSound8,0xC50A7E93,0xF395,0x4834,0x9E,0xFA,0x9D,0x58,0x66,0xB4,0x3D,0x03);
+// WMI: device grep proved the only CoCreateInstance is WbemLocator
+// (4590f811.../IWbemLocator dc12a687...), not audio -- the game
+// queries hardware via WMI (CoSetProxyBlanket is imported too).
+// Failing it REGDB_E_CLASSNOTREG aborted that init path; the Wwise
+// Term fault recurred unchanged. Provide the full locator ->
+// services -> ExecQuery -> enum -> class-object chain with real
+// device values (Adreno 825 / 8 cores / 11 GiB) in VARIANTs.
+AGUID(kClsidWbemLocator,0x4590F811,0x1D3A,0x11D0,0x89,0x1F,0x00,0xAA,0x00,0x4B,0x2E,0x24);
+AGUID(kClsidWbemAdminLocator,0xCB8555CC,0x9128,0x11D1,0xAD,0x9B,0x00,0xC0,0x4F,0xD8,0xFD,0xFF);
+AGUID(kClsidWbemContext,0x674B6698,0xEE92,0x11D0,0xAD,0x71,0x00,0xC0,0x4F,0xD8,0xFD,0xFF);
+AGUID(kIidWbemLocator,0xDC12A687,0x737F,0x11CF,0x88,0x4D,0x00,0xAA,0x00,0x4B,0x2E,0x24);
+AGUID(kIidWbemServices,0x9556DC99,0x828C,0x11CF,0xA3,0x7E,0x00,0xAA,0x00,0x32,0x40,0xC7);
+AGUID(kIidWbemEnum,0x027947E1,0xD731,0x11CE,0xA3,0x57,0x00,0x00,0x00,0x00,0x00,0x01);
+AGUID(kIidWbemObject,0xDC12A681,0x737F,0x11CF,0x88,0x4D,0x00,0xAA,0x00,0x4B,0x2E,0x24);
+AGUID(kIidWbemContext,0x44ACA674,0xE8FC,0x11D0,0xA0,0x7C,0x00,0xC0,0x4F,0xB6,0x88,0x20);
 #undef AGUID
 enum AKind : uint32_t { kADead=0, kAEnum, kAColl, kADevice, kAClient,
   kARender, kACapture, kAPropStore, kAClock, kASimpleVol, kASession,
-  kAEndpointVol, kAXAudio2, kAXSource, kAXMaster, kAXSubmix, kADSound, kADSBuffer };
+  kAEndpointVol, kAXAudio2, kAXSource, kAXMaster, kAXSubmix, kADSound, kADSBuffer,
+  kAWbemLocator, kAWbemServices, kAWbemEnum, kAWbemObject, kAWbemContext };
 constexpr uint64_t kAudioComBase = 0x7FF180000000ull;  // in 7FF1..7FF3 routable range, clear of DX slots
 constexpr int kASlots = 64;
 std::atomic<uint64_t> g_audio_frames_submitted{0};
@@ -959,21 +975,24 @@ struct AudioCounters {
   std::atomic<uint32_t> cocreate{0}, cocreate_ok{0}, endpoint{0},
       activate_ok{0}, activate_fail{0}, mix_format{0}, is_format{0},
       initialize{0}, get_service_ok{0}, get_service_fail{0},
-      xaudio2_create{0}, dsound_create{0}, avrt{0}, prop_value{0};
+      xaudio2_create{0}, dsound_create{0}, avrt{0}, prop_value{0},
+      wbem_connect{0}, wbem_query{0}, wbem_next{0}, wbem_get{0};
 };
 AudioCounters g_ac;
 void audio_summary(const char* why) {
   std::fprintf(stderr,
     "checkpoint audio_summary why=%s cocreate=%u ok=%u endpoint=%u "
     "activate_ok=%u activate_fail=%u mix=%u isfmt=%u init=%u "
-    "svc_ok=%u svc_fail=%u xaudio2=%u dsound=%u avrt=%u prop=%u\n",
+    "svc_ok=%u svc_fail=%u xaudio2=%u dsound=%u avrt=%u prop=%u "
+    "wbem_connect=%u wbem_query=%u wbem_next=%u wbem_get=%u\n",
     why, g_ac.cocreate.load(), g_ac.cocreate_ok.load(),
     g_ac.endpoint.load(), g_ac.activate_ok.load(),
     g_ac.activate_fail.load(), g_ac.mix_format.load(),
     g_ac.is_format.load(), g_ac.initialize.load(),
     g_ac.get_service_ok.load(), g_ac.get_service_fail.load(),
     g_ac.xaudio2_create.load(), g_ac.dsound_create.load(),
-    g_ac.avrt.load(), g_ac.prop_value.load());
+    g_ac.avrt.load(), g_ac.prop_value.load(), g_ac.wbem_connect.load(),
+    g_ac.wbem_query.load(), g_ac.wbem_next.load(), g_ac.wbem_get.load());
 }
 void log_guid(const char* what, const AGuid& g) {
   std::fprintf(stderr,
@@ -1046,6 +1065,11 @@ const AGuid* akind_iid(AKind k) {
     case kAEndpointVol: return &kIidEndpointVolume;
     case kAXAudio2: return &kIidXAudio2;
     case kADSound: return &kIidDirectSound8;
+    case kAWbemLocator: return &kIidWbemLocator;
+    case kAWbemServices: return &kIidWbemServices;
+    case kAWbemEnum: return &kIidWbemEnum;
+    case kAWbemObject: return &kIidWbemObject;
+    case kAWbemContext: return &kIidWbemContext;
     default: return &kIidUnknownA;
   }
 }
@@ -1154,6 +1178,124 @@ void audio_pump_stop(uint64_t obj) {
   std::lock_guard<std::mutex> l(g_mu);
   auto it = audio_pumps().find(obj);
   if (it != audio_pumps().end()) { it->second->store(false); audio_pumps().erase(it); }
+}
+// ---- WMI helpers ----
+std::string upper_of(std::string s) {
+  for (auto& ch : s) if (ch >= 'a' && ch <= 'z') ch -= 32;
+  return s;
+}
+uint32_t wbem_class_code(const std::string& q) {
+  std::string u = upper_of(q);
+  auto has = [&](const char* k) { return u.find(k) != std::string::npos; };
+  if (has("VIDEOCONTROLLER")) return 1;
+  if (has("SOUNDDEVICE")) return 2;
+  if (has("PROCESSOR")) return 3;
+  if (has("COMPUTERSYSTEM")) return 4;
+  if (has("OPERATINGSYSTEM")) return 5;
+  if (has("PHYSICALMEMORY")) return 6;
+  if (has("DISKDRIVE") || has("LOGICALDISK")) return 7;
+  if (has("NETWORKADAPTER")) return 8;
+  if (has("BIOS")) return 9;
+  if (has("BASEBOARD") || has("MOTHERBOARD")) return 10;
+  if (has("BATTERY")) return 11;
+  if (has("PNPENTITY") || has("PLUGANDPLAY")) return 12;
+  return 0;
+}
+const char* wbem_class_name(uint32_t code) {
+  static const char* names[] = {"Win32_ComputerSystem",
+    "Win32_VideoController", "Win32_SoundDevice", "Win32_Processor",
+    "Win32_ComputerSystem", "Win32_OperatingSystem",
+    "Win32_PhysicalMemory", "Win32_DiskDrive", "Win32_NetworkAdapter",
+    "Win32_BIOS", "Win32_BaseBoard", "Win32_Battery", "Win32_PnPEntity"};
+  return names[code < 13 ? code : 0];
+}
+uint64_t wbem_bstr(GuestCtx& c, const char* t) {
+  size_t n = std::strlen(t);
+  uint64_t at = alloc_g(c, (n + 1) * 2 + 4);
+  if (!at) return 0;
+  guest_write(c, at, (uint32_t)(n * 2));
+  for (size_t i = 0; i < n; i++)
+    guest_write(c, at + 4 + i * 2, (uint16_t)t[i]);
+  return at + 4;
+}
+void wbem_variant_bstr(GuestCtx& c, uint64_t at, const char* t) {
+  std::memset(guest_ptr(c, at), 0, 24);
+  guest_write(c, at, (uint16_t)8);  // VT_BSTR
+  guest_write(c, at + 8, wbem_bstr(c, t));
+}
+void wbem_variant_u32(GuestCtx& c, uint64_t at, uint32_t v, uint16_t vt = 19) {
+  std::memset(guest_ptr(c, at), 0, 24);
+  guest_write(c, at, vt); guest_write(c, at + 8, v);
+}
+void wbem_variant_u64(GuestCtx& c, uint64_t at, uint64_t v) {
+  std::memset(guest_ptr(c, at), 0, 24);
+  guest_write(c, at, (uint16_t)21); guest_write(c, at + 8, v);  // VT_UI8
+}
+// IWbemClassObject::Get(name, flags, pVal, pType, pFlavor)
+void wbem_get(GuestCtx& c, uint64_t self) {
+  uint32_t code = afield(c, self, 36);
+  std::string prop = rw(c, c.gpr[RDX]);
+  std::string u = upper_of(prop);
+  uint64_t val = c.gpr[9];
+  g_ac.wbem_get++;
+  std::fprintf(stderr, "checkpoint wbem Get class=%s prop=%s\n",
+               wbem_class_name(code), prop.c_str());
+  if (!val || !guest_range(c, val, 24)) { ret(c, 0x80070057ull); return; }
+  auto is = [&](const char* k) { return u == k; };
+  const char* dev_name = code == 1 ? "Adreno 825" :
+      code == 2 ? "Speakers (dmc5rt)" :
+      code == 3 ? "Snapdragon 8s Gen 4" :
+      code == 5 ? "Microsoft Windows 11" : "dmc5rt";
+  if (is("NAME") || is("CAPTION") || is("DESCRIPTION") ||
+      is("VIDEOPROCESSOR") || is("PRODUCTNAME"))
+    wbem_variant_bstr(c, val, dev_name);
+  else if (is("__CLASS") || is("CLASSNAME"))
+    wbem_variant_bstr(c, val, wbem_class_name(code));
+  else if (is("MANUFACTURER"))
+    wbem_variant_bstr(c, val, code == 1 ? "Qualcomm" : "dmc5rt");
+  else if (is("DRIVERVERSION") || is("VERSION"))
+    wbem_variant_bstr(c, val, code == 5 ? "10.0.22631" : "1.0.0.0");
+  else if (is("PNPDEVICEID") || is("DEVICEID") || is("SERIALNUMBER") ||
+           is("UUID") || is("MACADDRESS"))
+    wbem_variant_bstr(c, val, "DMCRT\\DEVICE\\0");
+  else if (is("STATUS"))
+    wbem_variant_bstr(c, val, "OK");
+  else if (is("ADAPTERRAM"))
+    wbem_variant_u32(c, val, 0xFFFFFFFFu);
+  else if (is("CURRENTHORIZONTALRESOLUTION"))
+    wbem_variant_u32(c, val, 1922);
+  else if (is("CURRENTVERTICALRESOLUTION"))
+    wbem_variant_u32(c, val, 1114);
+  else if (is("CURRENTREFRESHRATE") || is("MAXREFRESHRATE"))
+    wbem_variant_u32(c, val, 120);
+  else if (is("NUMBEROFCORES") || is("NUMBEROFLOGICALPROCESSORS") ||
+           is("THREADCOUNT"))
+    wbem_variant_u32(c, val, 8);
+  else if (is("MAXCLOCKSPEED") || is("CURRENTCLOCKSPEED"))
+    wbem_variant_u32(c, val, 3000);
+  else if (is("TOTALPHYSICALMEMORY") || is("CAPACITY") || is("SIZE") ||
+           is("TOTALVISIBLEMEMORYSIZE"))
+    wbem_variant_u64(c, val, 11233000000ull);
+  else if (is("FREEPHYSICALMEMORY") || is("FREESPACE"))
+    wbem_variant_u64(c, val, 6000000000ull);
+  else if (is("AVAILABILITY") || is("CONFIGMANAGERERRORCODE") ||
+           is("ERRORCODE") || is("ADDRESSWIDTH") || is("DATAWIDTH"))
+    wbem_variant_u32(c, val, is("AVAILABILITY") ? 3 :
+                     (is("ADDRESSWIDTH") || is("DATAWIDTH")) ? 64 : 0);
+  else if (is("ESTIMATEDCHARGEREMAINING"))
+    wbem_variant_u32(c, val, 100, 18);  // VT_UI2-ish value in u32 slot
+  else {
+    // Unknown property: VT_EMPTY + S_OK keeps init flowing; the log
+    // line above names it for the next grep.
+    std::memset(guest_ptr(c, val), 0, 24);
+  }
+  uint64_t ptype = sarg(c, 0);
+  if (ptype && guest_range(c, ptype, 4)) {
+    uint16_t vt = 0; guest_read(c, val, vt);
+    guest_write(c, ptype, (uint32_t)vt);
+  }
+  audio_summary("wbem_get");
+  ret(c, 0);
 }
 void audio_com_dispatch(GuestCtx& c, int slot) {
   uint64_t self = c.gpr[RCX];
@@ -1572,6 +1714,127 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
       }
       if (slot >= 3 && slot <= 20) { ret(c, 0); return; }  // play/stop/unlock/vol
       break;
+    case kAWbemLocator:
+      if (slot == 3) {  // ConnectServer(ns,user,pw,locale,flags,auth,ctx,pp)
+        std::string ns = rw(c, c.gpr[RDX]);
+        g_ac.wbem_connect++;
+        std::fprintf(stderr, "checkpoint wbem ConnectServer ns=%s\n", ns.c_str());
+        uint64_t o = amake(c, kAWbemServices);
+        if (!o) { ret(c, 0x80004005ull); return; }
+        if (!awrite_out(c, sarg(c, 4), o, "ConnectServer pp")) {
+          ret(c, 0x80070057ull); return;
+        }
+        audio_summary("wbem_connect");
+        ret(c, 0); return;
+      }
+      break;
+    case kAWbemServices:
+      if (slot == 20 || slot == 22) {  // ExecQuery(lang,query,flags,ctx,ppEnum)
+        std::string q = rw(c, c.gpr[8]);
+        g_ac.wbem_query++;
+        std::fprintf(stderr, "checkpoint wbem ExecQuery q=%s\n", q.c_str());
+        uint64_t o = amake(c, kAWbemEnum);
+        if (!o) { ret(c, 0x80004005ull); return; }
+        aset(c, o, 36, wbem_class_code(q)); aset(c, o, 40, 0);
+        if (!awrite_out(c, sarg(c, 1), o, "ExecQuery pp")) {
+          ret(c, 0x80070057ull); return;
+        }
+        audio_summary("wbem_query");
+        ret(c, 0); return;
+      }
+      if (slot == 18 || slot == 12) {  // CreateInstance/ClassEnum(class,flags,ctx,pp)
+        std::string q = rw(c, c.gpr[RDX]);
+        g_ac.wbem_query++;
+        std::fprintf(stderr, "checkpoint wbem CreateEnum class=%s\n", q.c_str());
+        uint64_t o = amake(c, kAWbemEnum);
+        if (!o) { ret(c, 0x80004005ull); return; }
+        aset(c, o, 36, wbem_class_code(q)); aset(c, o, 40, 0);
+        if (!awrite_out(c, sarg(c, 0), o, "CreateEnum pp")) {
+          ret(c, 0x80070057ull); return;
+        }
+        audio_summary("wbem_query");
+        ret(c, 0); return;
+      }
+      if (slot == 6) {  // GetObject(path,flags,ctx,ppObj,ppResult)
+        std::string q = rw(c, c.gpr[RDX]);
+        g_ac.wbem_query++;
+        std::fprintf(stderr, "checkpoint wbem GetObject path=%s\n", q.c_str());
+        uint64_t o = amake(c, kAWbemObject);
+        if (!o) { ret(c, 0x80004005ull); return; }
+        aset(c, o, 36, wbem_class_code(q));
+        if (!awrite_out(c, sarg(c, 0), o, "GetObject pp")) {
+          ret(c, 0x80070057ull); return;
+        }
+        if (sarg(c, 1)) guest_write(c, sarg(c, 1), (uint64_t)0);
+        audio_summary("wbem_query");
+        ret(c, 0); return;
+      }
+      if (slot == 3) {  // OpenNamespace(ns,flags,ctx,ppSvc,ppResult)
+        uint64_t o = amake(c, kAWbemServices);
+        if (!o) { ret(c, 0x80004005ull); return; }
+        if (!awrite_out(c, sarg(c, 0), o, "OpenNamespace pp")) {
+          ret(c, 0x80070057ull); return;
+        }
+        ret(c, 0); return;
+      }
+      if (slot >= 4 && slot <= 25) { ret(c, 0); return; }  // async/put/delete
+      break;
+    case kAWbemEnum:
+      if (slot == 3) { aset(c, self, 40, 0); ret(c, 0); return; }  // Reset
+      if (slot == 4) {  // Next(timeout,count,ppObjects,puReturned)
+        uint64_t pu = sarg(c, 0);
+        uint32_t idx = afield(c, self, 40);
+        if (idx >= 1 || !c.gpr[8]) {  // one instance per class
+          if (pu && guest_range(c, pu, 4)) guest_write(c, pu, (uint32_t)0);
+          std::fprintf(stderr, "checkpoint wbem Next done class=%s\n",
+                       wbem_class_name(afield(c, self, 36)));
+          ret(c, 1); return;  // WBEM_S_FALSE
+        }
+        uint64_t o = amake(c, kAWbemObject);
+        if (!o) { ret(c, 0x80004005ull); return; }
+        aset(c, o, 36, afield(c, self, 36));
+        aset(c, self, 40, idx + 1);
+        if (!awrite_out(c, c.gpr[9], o, "Next pp")) {
+          ret(c, 0x80070057ull); return;
+        }
+        if (pu && guest_range(c, pu, 4)) guest_write(c, pu, (uint32_t)1);
+        g_ac.wbem_next++;
+        std::fprintf(stderr, "checkpoint wbem Next class=%s returned=1\n",
+                     wbem_class_name(afield(c, self, 36)));
+        audio_summary("wbem_next");
+        ret(c, 0); return;
+      }
+      if (slot == 6) return make_out(kAWbemEnum, c.gpr[RDX], "Clone pp");
+      if (slot == 7) { ret(c, 1); return; }  // Skip -> WBEM_S_FALSE
+      if (slot == 5) { ret(c, 0); return; }  // NextAsync
+      break;
+    case kAWbemObject:
+      if (slot == 4) { wbem_get(c, self); return; }  // Get
+      if (slot == 12 || slot == 15) {  // Clone/SpawnInstance(pp)
+        uint64_t o = amake(c, kAWbemObject);
+        if (!o) { ret(c, 0x80004005ull); return; }
+        aset(c, o, 36, afield(c, self, 36));
+        if (!awrite_out(c, c.gpr[RDX], o, "Clone pp")) {
+          ret(c, 0x80070057ull); return;
+        }
+        ret(c, 0); return;
+      }
+      if (slot == 13) {  // GetObjectText(flags,ppText)
+        if (!awrite_out(c, c.gpr[8],
+                        wbem_bstr(c, wbem_class_name(afield(c, self, 36))),
+                        "GetObjectText pp")) {
+          ret(c, 0x80070057ull); return;
+        }
+        ret(c, 0); return;
+      }
+      if (slot == 18) {  // InheritsFrom(name) -> WBEM_S_FALSE
+        ret(c, 1); return;
+      }
+      if (slot >= 3 && slot <= 27) { ret(c, 0); return; }
+      break;
+    case kAWbemContext:
+      if (slot >= 3 && slot <= 10) { ret(c, 0); return; }  // Set/Get/DeleteValue
+      break;
     default: break;
   }
   std::fprintf(stderr, "checkpoint audio com E_NOTIMPL kind=%u slot=%d\n", kind, slot);
@@ -1588,6 +1851,10 @@ void s_co_create_instance(GuestCtx& c) {
   if (have_cls && aguid_eq(cls, kClsidMMDeviceEnum)) kind = kAEnum;
   else if (have_cls && aguid_eq(cls, kClsidXAudio2)) kind = kAXAudio2;
   else if (have_cls && aguid_eq(cls, kClsidDirectSound8)) kind = kADSound;
+  else if (have_cls && (aguid_eq(cls, kClsidWbemLocator) ||
+                        aguid_eq(cls, kClsidWbemAdminLocator)))
+    kind = kAWbemLocator;
+  else if (have_cls && aguid_eq(cls, kClsidWbemContext)) kind = kAWbemContext;
   g_ac.cocreate++;
   std::fprintf(stderr,
       "checkpoint CoCreateInstance clsid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x iid=%08x-%04x-%04x ctx=0x%llx kind=%u\n",
@@ -1866,6 +2133,10 @@ void register_batch4_shims() {
   register_shim("ole32.dll", "CoSetProxyBlanket", s_s_ok);
   register_shim("oleaut32.dll", "ordinal:2", s_sys_alloc_string);
   register_shim("oleaut32.dll", "ordinal:6", s_sys_free_string);
+  register_shim("oleaut32.dll", "VariantClear", s_prop_variant_clear);
+  register_shim("oleaut32.dll", "VariantInit", s_prop_variant_clear);
+  register_shim("oleaut32.dll", "SysAllocString", s_sys_alloc_string);
+  register_shim("oleaut32.dll", "SysFreeString", s_sys_free_string);
   register_shim("msvcp140.dll", "?id@?$ctype@D@std@@2V0locale@2@A", s_ctype_id<1>);
   register_shim("msvcp140.dll", "?id@?$ctype@_W@std@@2V0locale@2@A", s_ctype_id<2>);
 }
