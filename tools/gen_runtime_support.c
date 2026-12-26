@@ -280,6 +280,23 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
             fprintf(stderr, " [%d]=0x%llx", i, (unsigned long long)v);
         }
         fprintf(stderr, "\n");
+        /* Name what the entries point at: first wide chars of the
+         * first few entries settle file-line vs environ vs argv. */
+        for (int i = 0; i < 4 && begin + i * 8 < end; i++) {
+            uint64_t v = 0;
+            memcpy(&v, (void *)(uintptr_t)(begin + i * 8), 8);
+            fprintf(stderr, "checkpoint argv_scan_str [%d]=0x%llx \"",
+                    i, (unsigned long long)v);
+            if (v > 0x10000 && v < 0x800000000000ULL) {
+                for (int k = 0; k < 32; k++) {
+                    uint16_t ch = 0;
+                    memcpy(&ch, (void *)(uintptr_t)(v + k * 2), 2);
+                    if (!ch) break;
+                    fputc(ch >= 0x20 && ch < 0x7f ? (int)ch : '.', stderr);
+                }
+            }
+            fprintf(stderr, "\"\n");
+        }
         fflush(stderr);
     }
     if (dispatch_no < 256)

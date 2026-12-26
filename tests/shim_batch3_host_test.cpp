@@ -146,6 +146,54 @@ int main() {
   put16(C,"Low"); stack(0,64); stack(1,D);
   uint64_t n = call(K,"GetPrivateProfileStringW",A,B,C,E);
   CHECK(n==4 && get16(E)=="High");
+  // INI UTF-16LE BOM + case-insensitive + enumeration (null key /
+  // null section double-NUL lists), truncation ret size-1/size-2.
+  {
+    std::FILE* bf = std::fopen("/tmp/dmc5rt-batch3-test/bom.ini","wb");
+    const char* txt = "[Video]\r\n Width = 1920 \r\nHeight=1080\r\n"
+                      "; comment\r\n[Audio]\r\nVolume=80\r\n";
+    std::fputc(0xFF,bf); std::fputc(0xFE,bf);
+    for (const char* q=txt; *q; q++) { std::fputc(*q,bf); std::fputc(0,bf); }
+    std::fclose(bf);
+    put16(A,"video"); put16(B,"WIDTH"); put16(C,"0"); put16(D,"bom.ini");
+    stack(0,64); stack(1,D);
+    CHECK(call(K,"GetPrivateProfileStringW",A,B,C,E)==4 && get16(E)=="1920");
+    // null key: key names of [Video]
+    stack(0,64); stack(1,D);
+    uint64_t ln = call(K,"GetPrivateProfileStringW",A,0,C,E);
+    CHECK(ln==13 && get16(E)=="Width" && get16(E+12)=="Height");
+    uint16_t term=1; guest_read(ctx,E+26,term); CHECK(term==0);
+    // null section: section names
+    stack(0,64); stack(1,D);
+    ln = call(K,"GetPrivateProfileStringW",0,B,C,E);
+    CHECK(ln==12 && get16(E)=="Video" && get16(E+12)=="Audio");
+    // truncation: single ret size-1, list ret size-2, double NUL kept
+    stack(0,3); stack(1,D);
+    CHECK(call(K,"GetPrivateProfileStringW",A,B,C,E)==2);
+    stack(0,4); stack(1,D);
+    CHECK(call(K,"GetPrivateProfileStringW",0,B,C,E)==2);
+    guest_read(ctx,E+4,term); CHECK(term==0);
+    guest_read(ctx,E+6,term); CHECK(term==0);
+    // missing file: default returned
+    put16(D,"missing.ini"); stack(0,64); stack(1,D);
+    put16(C,"Def");
+    CHECK(call(K,"GetPrivateProfileStringW",A,B,C,E)==3 && get16(E)=="Def");
+  }
+  // ReadFile OVERLAPPED offset seek + update
+  {
+    put16(A,"save\\slot1.dat");
+    stack(0,3); stack(1,0x80); stack(2,0);  // OPEN_EXISTING
+    uint64_t fh2 = call(K,"CreateFileW",A,0x80000000ull,0,0);
+    CHECK(fh2!=~0ull);
+    std::memset(ctx.mem+G,0,32);
+    guest_write(ctx,G+16,(uint32_t)4); guest_write(ctx,G+20,(uint32_t)0);
+    stack(0,G);
+    std::memset(ctx.mem+C,0,16);
+    CHECK(call(K,"ReadFile",fh2,C,4,E)==1);
+    CHECK(std::memcmp(ctx.mem+C,"SAVE",4)==0);
+    uint32_t off=0; guest_read(ctx,G+16,off); CHECK(off==8);
+    CHECK(call(K,"CloseHandle",fh2)==1);
+  }
   // stdio fopen/fwrite/fread + vsprintf
   const char* S="api-ms-win-crt-stdio-l1-1-0.dll";
   put8(A,"notes.txt"); put8(B,"w");

@@ -799,8 +799,26 @@ std::filesystem::path translate_path(const std::string& raw) {
   }
   return guest_root() / rel;
 }
+// Bounded file forensics: device #994 scan ran over 103 wide-string
+// entries (first null) split from a buffer whose source was unknown.
+// Log the first file ops with path/bytes/head so one run names the
+// file, its size and whether a BOM led the buffer.
+std::atomic<int> g_file_log{0};
+bool file_log_on() { return g_file_log.fetch_add(1) < 96; }
+std::string head_hex(GuestCtx& c, uint64_t at, size_t n) {
+  std::string out;
+  char tmp[4];
+  for (size_t i = 0; i < std::min<size_t>(n, 16); i++) {
+    uint8_t b = 0;
+    if (!guest_read(c, at + i, b)) break;
+    std::snprintf(tmp, sizeof tmp, "%02x", b);
+    out += tmp;
+  }
+  return out;
+}
 struct FileObj {
   std::FILE* f = nullptr;
+  std::string path;
   bool closable = true;
   bool error = false;
   // FindFirstFile state
@@ -840,6 +858,11 @@ void s_create_file_w(GuestCtx& c) {
   bool is_dir = exists && std::filesystem::is_directory(path, ec);
   auto fail = [&](uint32_t err) {
     set_last_error(err); c.gpr[RAX] = ~0ull;  // INVALID_HANDLE_VALUE
+    if (file_log_on())
+      std::fprintf(stderr,
+                   "checkpoint file op=CreateFileW path=%s access=0x%x "
+                   "disp=%u result=INVALID err=%u exists=%d\n",
+                   name.c_str(), access, disposition, err, (int)exists);
   };
   if (name.empty()) { fail(kErrInvalidParameter); return; }
   if (is_dir) { fail(5); return; }  // ERROR_ACCESS_DENIED
@@ -859,8 +882,18 @@ void s_create_file_w(GuestCtx& c) {
   if (!f) { fail(errno == ENOENT ? kErrFileNotFound : 5); return; }
   auto o = std::make_shared<FileObj>();
   o->f = f;
+  o->path = name;
+  if ((access & 0x0004u) && !(access & 0x40000000u))
+    std::fseek(f, 0, SEEK_END);  // FILE_APPEND_DATA
   if (exists && (disposition == 4)) set_last_error(kErrAlreadyExists);
   c.gpr[RAX] = next_file_handle(o);
+  if (file_log_on())
+    std::fprintf(stderr,
+                 "checkpoint file op=CreateFileW path=%s access=0x%x "
+                 "disp=%u result=0x%llx size=%llu\n",
+                 name.c_str(), access, disposition,
+                 (unsigned long long)c.gpr[RAX],
+                 (unsigned long long)file_size_of(f));
 }
 void s_read_file(GuestCtx& c) {  // (handle, buffer, bytes, readOut, overlapped)
   auto o = file_at(c.gpr[RCX]);
@@ -869,8 +902,27 @@ void s_read_file(GuestCtx& c) {  // (handle, buffer, bytes, readOut, overlapped)
   if (want && !guest_range(c, c.gpr[RDX], want)) {
     set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
   }
+  uint64_t overlapped = stack_arg(c, 0);
+  if (overlapped) {  // OVERLAPPED.Offset/OffsetHigh at +16/+20
+    uint32_t lo = 0, hi = 0;
+    guest_read(c, overlapped + 16, lo);
+    guest_read(c, overlapped + 20, hi);
+    std::fseek(o->f, (long)(((uint64_t)hi << 32) | lo), SEEK_SET);
+  }
   size_t got = want ? std::fread(c.mem + c.gpr[RDX], 1, want, o->f) : 0;
   if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)got);
+  if (overlapped) {
+    int64_t pos = std::ftell(o->f);
+    guest_write(c, overlapped + 16, (uint32_t)pos);
+    guest_write(c, overlapped + 20, (uint32_t)((uint64_t)pos >> 32));
+  }
+  if (file_log_on())
+    std::fprintf(stderr,
+                 "checkpoint file op=ReadFile path=%s want=%u got=%zu "
+                 "buf=0x%llx head=%s\n",
+                 o->path.c_str(), want, got,
+                 (unsigned long long)c.gpr[RDX],
+                 head_hex(c, c.gpr[RDX], got).c_str());
   c.gpr[RAX] = 1;  // EOF is success with 0 bytes, per Win32
 }
 void s_write_file(GuestCtx& c) {
@@ -879,6 +931,13 @@ void s_write_file(GuestCtx& c) {
   uint32_t want = (uint32_t)c.gpr[8];
   if (want && !guest_range(c, c.gpr[RDX], want)) {
     set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  uint64_t overlapped = stack_arg(c, 0);
+  if (overlapped) {
+    uint32_t lo = 0, hi = 0;
+    guest_read(c, overlapped + 16, lo);
+    guest_read(c, overlapped + 20, hi);
+    std::fseek(o->f, (long)(((uint64_t)hi << 32) | lo), SEEK_SET);
   }
   size_t put = want ? std::fwrite(c.mem + c.gpr[RDX], 1, want, o->f) : 0;
   std::fflush(o->f);
@@ -1100,61 +1159,207 @@ void s_get_full_path_name_w(GuestCtx& c) {  // (name, size, buffer, filePart)
   }
   c.gpr[RAX] = w.size();
 }
-// INI profile strings (simple section/key parse + rewrite).
-using IniMap = std::map<std::string, std::map<std::string, std::string>>;
-IniMap read_ini(const std::filesystem::path& path) {
-  IniMap ini;
-  std::ifstream in(path);
-  std::string line, section;
-  while (std::getline(in, line)) {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
+// INI profile strings. Windows profile files are commonly UTF-16LE
+// with BOM (WritePrivateProfileStringW output) or ANSI/UTF-8; decode
+// all, trim space, skip ;/# comments, match section/key ASCII
+// case-insensitively, preserve order/case for enumeration. Null
+// section lists section names, null key lists key names, both as
+// double-NUL-terminated wide lists (guest line-split source).
+struct IniFile {
+  bool found = false;
+  std::vector<std::pair<std::string,
+                        std::vector<std::pair<std::string, std::string>>>>
+      sections;
+};
+std::string ini_trim(const std::string& v) {
+  size_t a = v.find_first_not_of(" \t\r\n");
+  if (a == std::string::npos) return "";
+  size_t b = v.find_last_not_of(" \t\r\n");
+  return v.substr(a, b - a + 1);
+}
+std::string ini_lower(std::string v) {
+  for (char& ch : v) ch = (char)std::tolower((uint8_t)ch);
+  return v;
+}
+const std::vector<std::pair<std::string, std::string>>* ini_section(
+    const IniFile& ini, const std::string& section);
+IniFile read_ini(const std::filesystem::path& path) {
+  IniFile ini;
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return ini;
+  ini.found = true;
+  std::string raw((std::istreambuf_iterator<char>(in)),
+                  std::istreambuf_iterator<char>());
+  std::string text;
+  auto decode16 = [&](bool big_endian, size_t skip) {
+    std::u16string w;
+    for (size_t i = skip; i + 1 < raw.size(); i += 2) {
+      uint16_t v = big_endian
+          ? (uint16_t)(((uint8_t)raw[i] << 8) | (uint8_t)raw[i + 1])
+          : (uint16_t)((uint8_t)raw[i] | ((uint8_t)raw[i + 1] << 8));
+      if (v != 0xFEFF) w.push_back((char16_t)v);
+    }
+    return wide_to_utf8(w);
+  };
+  if (raw.size() >= 2 && (uint8_t)raw[0] == 0xFF && (uint8_t)raw[1] == 0xFE)
+    text = decode16(false, 2);                     // UTF-16LE BOM
+  else if (raw.size() >= 2 && (uint8_t)raw[0] == 0xFE &&
+           (uint8_t)raw[1] == 0xFF)
+    text = decode16(true, 2);                      // UTF-16BE BOM
+  else if (raw.size() >= 3 && (uint8_t)raw[0] == 0xEF &&
+           (uint8_t)raw[1] == 0xBB && (uint8_t)raw[2] == 0xBF)
+    text = raw.substr(3);                          // UTF-8 BOM
+  else if (raw.size() >= 4 && raw[1] == 0 && raw[3] == 0 && raw[0] != 0)
+    text = decode16(false, 0);                     // UTF-16LE, no BOM
+  else
+    text = raw;
+  std::string section;
+  size_t pos = 0;
+  while (pos <= text.size()) {
+    size_t nl = text.find('\n', pos);
+    std::string line = ini_trim(text.substr(
+        pos, nl == std::string::npos ? std::string::npos : nl - pos));
+    pos = nl == std::string::npos ? text.size() + 1 : nl + 1;
+    if (line.empty() || line[0] == ';' || line[0] == '#') continue;
     if (line.size() >= 2 && line.front() == '[' && line.back() == ']') {
-      section = line.substr(1, line.size() - 2);
-    } else {
-      size_t eq = line.find('=');
-      if (eq != std::string::npos)
-        ini[section][line.substr(0, eq)] = line.substr(eq + 1);
+      section = ini_trim(line.substr(1, line.size() - 2));
+      bool exists = false;
+      for (auto& sec : ini.sections)
+        if (ini_lower(sec.first) == ini_lower(section)) exists = true;
+      if (!exists) ini.sections.push_back({section, {}});
+      continue;
+    }
+    size_t eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    std::string key = ini_trim(line.substr(0, eq));
+    std::string value = ini_trim(line.substr(eq + 1));
+    if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+      value = value.substr(1, value.size() - 2);
+    if (!ini_section(ini, section)) ini.sections.push_back({section, {}});
+    for (auto& sec : ini.sections) {
+      if (ini_lower(sec.first) != ini_lower(section)) continue;
+      bool replaced = false;
+      for (auto& kv : sec.second)
+        if (ini_lower(kv.first) == ini_lower(key)) {
+          kv.second = value; replaced = true;
+        }
+      if (!replaced) sec.second.push_back({key, value});
     }
   }
   return ini;
 }
+const std::vector<std::pair<std::string, std::string>>* ini_section(
+    const IniFile& ini, const std::string& section) {
+  for (auto& sec : ini.sections)
+    if (ini_lower(sec.first) == ini_lower(section)) return &sec.second;
+  return nullptr;
+}
 void s_get_private_profile_string_w(GuestCtx& c) {
-  // (section, key, default, buffer, size, file)
-  std::string section = wide_to_utf8(read_wide(c, c.gpr[RCX]));
-  std::string key = wide_to_utf8(read_wide(c, c.gpr[RDX]));
-  std::string def = wide_to_utf8(read_wide(c, c.gpr[8]));
+  // (section, key, default, buffer, size, file); null section/key
+  // enumerates names as a double-NUL wide list.
+  bool has_section = c.gpr[RCX] != 0, has_key = c.gpr[RDX] != 0;
+  std::string section = has_section ? wide_to_utf8(read_wide(c, c.gpr[RCX])) : "";
+  std::string key = has_key ? wide_to_utf8(read_wide(c, c.gpr[RDX])) : "";
+  std::string def = c.gpr[8] ? wide_to_utf8(read_wide(c, c.gpr[8])) : "";
   uint64_t buf = c.gpr[9];
   uint32_t size = (uint32_t)stack_arg(c, 0);
-  auto ini = read_ini(translate_path(wide_to_utf8(read_wide(c, stack_arg(c, 1)))));
-  std::string value = def;
-  auto si = ini.find(section);
-  if (si != ini.end()) {
-    auto ki = si->second.find(key);
-    if (ki != si->second.end()) value = ki->second;
-  }
-  std::u16string w = utf8_to_wide(value);
+  std::string file = wide_to_utf8(read_wide(c, stack_arg(c, 1)));
+  auto ini = read_ini(translate_path(file));
+  if (!ini.found) set_last_error(kErrFileNotFound);
   if (!buf || !size) { c.gpr[RAX] = 0; return; }
+  if (!has_section || !has_key) {
+    std::vector<std::string> names;
+    if (!has_section) {
+      for (auto& sec : ini.sections)
+        if (!sec.first.empty()) names.push_back(sec.first);
+    } else if (auto* keys = ini_section(ini, section)) {
+      for (auto& kv : *keys) names.push_back(kv.first);
+    }
+    // Write names each NUL-terminated plus a final extra NUL; on
+    // truncation return size-2 with the double NUL intact.
+    size_t written = 0;
+    bool truncated = false;
+    for (auto& name : names) {
+      std::u16string w = utf8_to_wide(name);
+      if (written + w.size() + 2 > size) { truncated = true; break; }
+      write_wide(c, buf + written * 2, w);
+      written += w.size() + 1;
+    }
+    if (size >= 2) {
+      guest_write(c, buf + (size - 2) * 2, (uint16_t)0);
+      guest_write(c, buf + (size - 1) * 2, (uint16_t)0);
+    }
+    if (!truncated && written + 1 <= size)
+      guest_write(c, buf + written * 2, (uint16_t)0);
+    c.gpr[RAX] = truncated ? (size >= 2 ? size - 2 : 0) : written;
+    if (file_log_on())
+      std::fprintf(stderr,
+                   "checkpoint file op=GetPrivateProfileStringW file=%s "
+                   "section=%s key=%s list=%zu found=%d ret=%llu\n",
+                   file.c_str(), has_section ? section.c_str() : "(null)",
+                   has_key ? key.c_str() : "(null)", names.size(),
+                   (int)ini.found, (unsigned long long)c.gpr[RAX]);
+    return;
+  }
+  std::string value = def;
+  if (auto* keys = ini_section(ini, section))
+    for (auto& kv : *keys)
+      if (ini_lower(kv.first) == ini_lower(key)) value = kv.second;
+  std::u16string w = utf8_to_wide(value);
   size_t n = std::min<size_t>(w.size(), size - 1);
   write_wide(c, buf, w.substr(0, n));
-  c.gpr[RAX] = n;
+  c.gpr[RAX] = n;  // == size-1 exactly when truncated
+  if (file_log_on())
+    std::fprintf(stderr,
+                 "checkpoint file op=GetPrivateProfileStringW file=%s "
+                 "section=%s key=%s found=%d ret=%llu\n",
+                 file.c_str(), section.c_str(), key.c_str(),
+                 (int)ini.found, (unsigned long long)c.gpr[RAX]);
 }
 void s_write_private_profile_string_w(GuestCtx& c) {
-  // (section, key, string, file); null string deletes the key
+  // (section, key, string, file); null key deletes the section,
+  // null string deletes the key. Written UTF-16LE with BOM.
+  if (!c.gpr[RCX]) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
   std::string section = wide_to_utf8(read_wide(c, c.gpr[RCX]));
-  std::string key = wide_to_utf8(read_wide(c, c.gpr[RDX]));
   auto path = translate_path(wide_to_utf8(read_wide(c, c.gpr[9])));
   auto ini = read_ini(path);
-  if (c.gpr[8]) ini[section][key] = wide_to_utf8(read_wide(c, c.gpr[8]));
-  else ini[section].erase(key);
+  auto find_sec = [&]() -> size_t {
+    for (size_t i = 0; i < ini.sections.size(); i++)
+      if (ini_lower(ini.sections[i].first) == ini_lower(section)) return i;
+    ini.sections.push_back({section, {}});
+    return ini.sections.size() - 1;
+  };
+  if (!c.gpr[RDX]) {  // delete whole section
+    size_t i = find_sec();
+    ini.sections.erase(ini.sections.begin() + (long)i);
+  } else {
+    std::string key = wide_to_utf8(read_wide(c, c.gpr[RDX]));
+    auto& keys = ini.sections[find_sec()].second;
+    keys.erase(std::remove_if(keys.begin(), keys.end(),
+                              [&](const std::pair<std::string, std::string>& kv) {
+                                return ini_lower(kv.first) == ini_lower(key);
+                              }),
+               keys.end());
+    if (c.gpr[8])
+      keys.push_back({key, wide_to_utf8(read_wide(c, c.gpr[8]))});
+  }
   std::error_code ec;
   std::filesystem::create_directories(path.parent_path(), ec);
-  std::ofstream out(path, std::ios::trunc);
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
   if (!out) { set_last_error(5); c.gpr[RAX] = 0; return; }
-  for (auto& sec_kv : ini) {
-    out << "[" << sec_kv.first << "]\n";
-    for (auto& kv : sec_kv.second) out << kv.first << "=" << kv.second << "\n";
+  std::string text;
+  for (auto& sec : ini.sections) {
+    if (!sec.first.empty()) text += "[" + sec.first + "]\r\n";
+    for (auto& kv : sec.second) text += kv.first + "=" + kv.second + "\r\n";
   }
-  c.gpr[RAX] = 1;
+  std::u16string w = utf8_to_wide(text);
+  const uint8_t bom[2] = {0xFF, 0xFE};
+  out.write((const char*)bom, 2);
+  for (char16_t ch : w) {
+    uint8_t b[2] = {(uint8_t)(ch & 0xFF), (uint8_t)(ch >> 8)};
+    out.write((const char*)b, 2);
+  }
+  c.gpr[RAX] = out ? 1 : 0;
 }
 
 // ---- CRT stdio ----
@@ -1188,10 +1393,23 @@ void s_fopen(GuestCtx& c) {  // (path, mode) narrow, guest-root relative
   std::string m = mode;
   if (m.find('b') == std::string::npos) m += 'b';
   std::FILE* f = std::fopen(host.string().c_str(), m.c_str());
-  if (!f) { c.gpr[RAX] = 0; return; }
+  if (!f) {
+    if (file_log_on())
+      std::fprintf(stderr,
+                   "checkpoint file op=fopen path=%s mode=%s result=NULL "
+                   "errno=%d\n", path.c_str(), mode.c_str(), errno);
+    c.gpr[RAX] = 0; return;
+  }
   auto o = std::make_shared<FileObj>();
   o->f = f;
+  o->path = path;
   c.gpr[RAX] = next_file_handle(o);
+  if (file_log_on())
+    std::fprintf(stderr,
+                 "checkpoint file op=fopen path=%s mode=%s result=0x%llx "
+                 "size=%llu\n", path.c_str(), mode.c_str(),
+                 (unsigned long long)c.gpr[RAX],
+                 (unsigned long long)file_size_of(f));
 }
 void s_fclose(GuestCtx& c) {
   auto o = file_at(c.gpr[RCX]);
@@ -1215,6 +1433,16 @@ void s_fread(GuestCtx& c) {  // (ptr, size, count, stream)
   if (bytes && !guest_range(c, c.gpr[RCX], (size_t)bytes)) { c.gpr[RAX] = 0; return; }
   c.gpr[RAX] = std::fread(c.mem + c.gpr[RCX], (size_t)c.gpr[RDX],
                           (size_t)c.gpr[8], o->f);
+  if (file_log_on())
+    std::fprintf(stderr,
+                 "checkpoint file op=fread path=%s size=%llu count=%llu "
+                 "got=%llu buf=0x%llx head=%s\n",
+                 o->path.c_str(), (unsigned long long)c.gpr[RDX],
+                 (unsigned long long)c.gpr[8],
+                 (unsigned long long)c.gpr[RAX],
+                 (unsigned long long)c.gpr[RCX],
+                 head_hex(c, c.gpr[RCX],
+                          (size_t)(c.gpr[RAX] * c.gpr[RDX])).c_str());
 }
 void s_fwrite(GuestCtx& c) {
   auto o = file_at(c.gpr[9]);
