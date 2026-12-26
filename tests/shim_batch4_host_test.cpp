@@ -422,6 +422,36 @@ int main() {
   stack(0,PP+8);
   CHECK(com_call(wenum,4,0xFFFFFFFFull,1,PP)==1);  // WBEM_S_FALSE
   guest_read(ctx,PP+8,returned); CHECK(returned==0);
+  // CreateInstanceEnum Win32_PnPEntity (device: enum created,
+  // Next never reached): ppEnum stack arg, multi-instance Next,
+  // PNPClass/DeviceID/Present values.
+  put16(A,"Win32_PnPEntity");
+  guest_write(ctx,PP,(uint64_t)0); stack(0,PP);
+  CHECK(com_call(svc,18,A,0x10,0)==0);  // CreateInstanceEnum
+  uint64_t penum=0; guest_read(ctx,PP,penum); CHECK(penum!=0);
+  CHECK(call("ole32.dll","CoSetProxyBlanket",penum,10,3,0)==0);
+  guest_write(ctx,PP,(uint64_t)0); guest_write(ctx,PP+8,(uint64_t)0);
+  guest_write(ctx,PP+16,(uint64_t)0); guest_write(ctx,PP+24,(uint32_t)0);
+  stack(0,PP+24);
+  CHECK(com_call(penum,4,0xFFFFFFFFull,2,PP)==0);  // Next count=2
+  guest_read(ctx,PP+24,returned); CHECK(returned==2);
+  uint64_t pobj=0; guest_read(ctx,PP,pobj); CHECK(pobj!=0);
+  put16(A,"PNPClass"); std::memset(ctx.mem+BUF,0,64); stack(0,0); stack(1,0);
+  CHECK(com_call(pobj,4,A,0,BUF)==0);
+  guest_read(ctx,BUF,vt); CHECK(vt==8);
+  guest_read(ctx,BUF+8,bstr_at); guest_read(ctx,bstr_at,first);
+  CHECK(first=='D');  // Display
+  uint64_t pobj2=0; guest_read(ctx,PP+8,pobj2); CHECK(pobj2!=0);
+  put16(A,"Name"); std::memset(ctx.mem+BUF,0,64);
+  CHECK(com_call(pobj2,4,A,0,BUF)==0);
+  guest_read(ctx,BUF+8,bstr_at); guest_read(ctx,bstr_at,first);
+  CHECK(first=='S');  // Speakers
+  put16(A,"Present"); std::memset(ctx.mem+BUF,0,64);
+  CHECK(com_call(pobj2,4,A,0,BUF)==0);
+  guest_read(ctx,BUF,vt); CHECK(vt==11);  // VT_BOOL
+  guest_write(ctx,PP+24,(uint32_t)0); stack(0,PP+24);
+  CHECK(com_call(penum,4,0xFFFFFFFFull,4,PP)==1);  // short -> S_FALSE
+  guest_read(ctx,PP+24,returned); CHECK(returned==2);
   std::printf("shim_batch4: %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }

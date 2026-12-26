@@ -1246,6 +1246,43 @@ void wbem_get(GuestCtx& c, uint64_t self) {
       code == 2 ? "Speakers (dmc5rt)" :
       code == 3 ? "Snapdragon 8s Gen 4" :
       code == 5 ? "Microsoft Windows 11" : "dmc5rt";
+  uint32_t inst = afield(c, self, 44);
+  if (code == 12) {  // Win32_PnPEntity instances: GPU/audio/HID/net
+    static const char* names[] = {"Adreno 825", "Speakers (dmc5rt)",
+      "HID-compliant game controller", "dmc5rt Network Adapter"};
+    static const char* classes[] = {"Display", "MEDIA", "HIDClass", "Net"};
+    static const char* ids[] = {"PCI\\VEN_5143&DEV_8250\\0",
+      "HDAUDIO\\FUNC_01&VEN_5143\\0", "HID\\VID_045E&PID_028E\\0",
+      "PCI\\VEN_5143&DEV_0001\\0"};
+    uint32_t i = inst < 4 ? inst : 0;
+    if (is("NAME") || is("CAPTION") || is("DESCRIPTION"))
+      wbem_variant_bstr(c, val, names[i]);
+    else if (is("PNPCLASS") || is("CLASS"))
+      wbem_variant_bstr(c, val, classes[i]);
+    else if (is("DEVICEID") || is("PNPDEVICEID"))
+      wbem_variant_bstr(c, val, ids[i]);
+    else if (is("CLASSGUID"))
+      wbem_variant_bstr(c, val, "{4d36e968-e325-11ce-bfc1-08002be10318}");
+    else if (is("MANUFACTURER"))
+      wbem_variant_bstr(c, val, i == 2 ? "Microsoft" : "Qualcomm");
+    else if (is("SERVICE"))
+      wbem_variant_bstr(c, val, i == 1 ? "HDAudBus" : "dmc5rt");
+    else if (is("PRESENT")) {  // VT_BOOL true (-1)
+      std::memset(guest_ptr(c, val), 0, 24);
+      guest_write(c, val, (uint16_t)11);
+      guest_write(c, val + 8, (uint16_t)0xFFFF);
+    }
+    else if (is("STATUS")) wbem_variant_bstr(c, val, "OK");
+    else if (is("CONFIGMANAGERERRORCODE") || is("ERRORCODE"))
+      wbem_variant_u32(c, val, 0);
+    else std::memset(guest_ptr(c, val), 0, 24);
+    uint64_t pt = sarg(c, 0);
+    if (pt && guest_range(c, pt, 4)) {
+      uint16_t vt = 0; guest_read(c, val, vt);
+      guest_write(c, pt, (uint32_t)vt);
+    }
+    audio_summary("wbem_get"); ret(c, 0); return;
+  }
   if (is("NAME") || is("CAPTION") || is("DESCRIPTION") ||
       is("VIDEOPROCESSOR") || is("PRODUCTNAME"))
     wbem_variant_bstr(c, val, dev_name);
@@ -1308,7 +1345,7 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
   {
     static std::map<uint32_t, int> seen;
     uint32_t key = (kind << 16) | (uint32_t)slot;
-    if (++seen[key] <= 2)
+    if (++seen[key] <= 2 || kind >= kAWbemLocator)
       std::fprintf(stderr, "checkpoint audio com kind=%u slot=%d self=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx\n",
                    kind, slot, (unsigned long long)self,
                    (unsigned long long)c.gpr[RDX],
@@ -1745,13 +1782,20 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
       if (slot == 18 || slot == 12) {  // CreateInstance/ClassEnum(class,flags,ctx,pp)
         std::string q = rw(c, c.gpr[RDX]);
         g_ac.wbem_query++;
-        std::fprintf(stderr, "checkpoint wbem CreateEnum class=%s\n", q.c_str());
+        std::fprintf(stderr, "checkpoint wbem CreateEnum slot=%d class=%s flags=0x%llx ctx=0x%llx pp=0x%llx stack1=0x%llx\n",
+                     slot, q.c_str(), (unsigned long long)c.gpr[8],
+                     (unsigned long long)c.gpr[9],
+                     (unsigned long long)sarg(c, 0),
+                     (unsigned long long)sarg(c, 1));
         uint64_t o = amake(c, kAWbemEnum);
         if (!o) { ret(c, 0x80004005ull); return; }
         aset(c, o, 36, wbem_class_code(q)); aset(c, o, 40, 0);
         if (!awrite_out(c, sarg(c, 0), o, "CreateEnum pp")) {
           ret(c, 0x80070057ull); return;
         }
+        { uint64_t back = 0; guest_read(c, sarg(c, 0), back);
+          std::fprintf(stderr, "checkpoint wbem CreateEnum ok enum=0x%llx readback=0x%llx\n",
+                       (unsigned long long)o, (unsigned long long)back); }
         audio_summary("wbem_query");
         ret(c, 0); return;
       }
@@ -1784,25 +1828,36 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
       if (slot == 4) {  // Next(timeout,count,ppObjects,puReturned)
         uint64_t pu = sarg(c, 0);
         uint32_t idx = afield(c, self, 40);
-        if (idx >= 1 || !c.gpr[8]) {  // one instance per class
+        uint32_t total = afield(c, self, 36) == 12 ? 4 : 1;
+        uint32_t want = (uint32_t)c.gpr[8];
+        std::fprintf(stderr, "checkpoint wbem Next call class=%s timeout=0x%llx count=%u pp=0x%llx pu=0x%llx idx=%u\n",
+                     wbem_class_name(afield(c, self, 36)),
+                     (unsigned long long)c.gpr[RDX], want,
+                     (unsigned long long)c.gpr[9],
+                     (unsigned long long)pu, idx);
+        if (idx >= total || !want || !c.gpr[9]) {
           if (pu && guest_range(c, pu, 4)) guest_write(c, pu, (uint32_t)0);
           std::fprintf(stderr, "checkpoint wbem Next done class=%s\n",
                        wbem_class_name(afield(c, self, 36)));
           ret(c, 1); return;  // WBEM_S_FALSE
         }
-        uint64_t o = amake(c, kAWbemObject);
-        if (!o) { ret(c, 0x80004005ull); return; }
-        aset(c, o, 36, afield(c, self, 36));
-        aset(c, self, 40, idx + 1);
-        if (!awrite_out(c, c.gpr[9], o, "Next pp")) {
-          ret(c, 0x80070057ull); return;
+        uint32_t n = want < total - idx ? want : total - idx;
+        for (uint32_t i = 0; i < n; i++) {
+          uint64_t o = amake(c, kAWbemObject);
+          if (!o) { ret(c, 0x80004005ull); return; }
+          aset(c, o, 36, afield(c, self, 36));
+          aset(c, o, 44, idx + i);
+          if (!awrite_out(c, c.gpr[9] + i * 8, o, "Next pp")) {
+            ret(c, 0x80070057ull); return;
+          }
         }
-        if (pu && guest_range(c, pu, 4)) guest_write(c, pu, (uint32_t)1);
-        g_ac.wbem_next++;
-        std::fprintf(stderr, "checkpoint wbem Next class=%s returned=1\n",
-                     wbem_class_name(afield(c, self, 36)));
+        aset(c, self, 40, idx + n);
+        if (pu && guest_range(c, pu, 4)) guest_write(c, pu, n);
+        g_ac.wbem_next += n;
+        std::fprintf(stderr, "checkpoint wbem Next class=%s returned=%u\n",
+                     wbem_class_name(afield(c, self, 36)), n);
         audio_summary("wbem_next");
-        ret(c, 0); return;
+        ret(c, n < want ? 1 : 0); return;  // WBEM_S_FALSE if short
       }
       if (slot == 6) return make_out(kAWbemEnum, c.gpr[RDX], "Clone pp");
       if (slot == 7) { ret(c, 1); return; }  // Skip -> WBEM_S_FALSE
@@ -1941,6 +1996,20 @@ void s_prop_variant_clear(GuestCtx& c) {
   ret(c, 0);
 }
 void s_s_ok(GuestCtx& c) { ret(c, 0); }
+void s_co_set_proxy_blanket(GuestCtx& c) {
+  uint32_t kind = 0;
+  if (guest_range(c, c.gpr[RCX], 96)) kind = afield(c, c.gpr[RCX], 12);
+  std::fprintf(stderr, "checkpoint CoSetProxyBlanket proxy=0x%llx kind=%u authn=%llu authz=%llu\n",
+               (unsigned long long)c.gpr[RCX], kind,
+               (unsigned long long)c.gpr[RDX],
+               (unsigned long long)c.gpr[8]);
+  ret(c, 0);
+}
+void s_co_init_security(GuestCtx& c) {
+  std::fprintf(stderr, "checkpoint CoInitializeSecurity authn=%llu\n",
+               (unsigned long long)c.gpr[9]);
+  ret(c, 0);
+}
 void s_sys_alloc_string(GuestCtx& c) {  // OLEAUT32 ordinal:2
   std::string s = rw(c, c.gpr[RCX]);
   uint64_t at = alloc_g(c, (s.size() + 1) * 2 + 4);
@@ -2129,8 +2198,8 @@ void register_batch4_shims() {
   register_shim("avrt.dll", "AvRevertMmThreadCharacteristics", s_avrt_revert);
   register_shim("avrt.dll", "AvSetMmThreadPriority", s_avrt_set_priority);
   register_shim("ole32.dll", "PropVariantClear", s_prop_variant_clear);
-  register_shim("ole32.dll", "CoInitializeSecurity", s_s_ok);
-  register_shim("ole32.dll", "CoSetProxyBlanket", s_s_ok);
+  register_shim("ole32.dll", "CoInitializeSecurity", s_co_init_security);
+  register_shim("ole32.dll", "CoSetProxyBlanket", s_co_set_proxy_blanket);
   register_shim("oleaut32.dll", "ordinal:2", s_sys_alloc_string);
   register_shim("oleaut32.dll", "ordinal:6", s_sys_free_string);
   register_shim("oleaut32.dll", "VariantClear", s_prop_variant_clear);
