@@ -958,11 +958,12 @@ AGUID(kIidWbemServices,0x9556DC99,0x828C,0x11CF,0xA3,0x7E,0x00,0xAA,0x00,0x32,0x
 AGUID(kIidWbemEnum,0x027947E1,0xD731,0x11CE,0xA3,0x57,0x00,0x00,0x00,0x00,0x00,0x01);
 AGUID(kIidWbemObject,0xDC12A681,0x737F,0x11CF,0x88,0x4D,0x00,0xAA,0x00,0x4B,0x2E,0x24);
 AGUID(kIidWbemContext,0x44ACA674,0xE8FC,0x11D0,0xA0,0x7C,0x00,0xC0,0x4F,0xB6,0x88,0x20);
+AGUID(kIidWbemSink,0x7C857801,0x7381,0x11CF,0x88,0x4D,0x00,0xAA,0x00,0x4B,0x2E,0x24);
 #undef AGUID
 enum AKind : uint32_t { kADead=0, kAEnum, kAColl, kADevice, kAClient,
   kARender, kACapture, kAPropStore, kAClock, kASimpleVol, kASession,
   kAEndpointVol, kAXAudio2, kAXSource, kAXMaster, kAXSubmix, kADSound, kADSBuffer,
-  kAWbemLocator, kAWbemServices, kAWbemEnum, kAWbemObject, kAWbemContext };
+  kAWbemLocator, kAWbemServices, kAWbemEnum, kAWbemObject, kAWbemContext, kAWbemSink };
 constexpr uint64_t kAudioComBase = 0x7FF180000000ull;  // in 7FF1..7FF3 routable range, clear of DX slots
 constexpr int kASlots = 64;
 std::atomic<uint64_t> g_audio_frames_submitted{0};
@@ -976,7 +977,8 @@ struct AudioCounters {
       activate_ok{0}, activate_fail{0}, mix_format{0}, is_format{0},
       initialize{0}, get_service_ok{0}, get_service_fail{0},
       xaudio2_create{0}, dsound_create{0}, avrt{0}, prop_value{0},
-      wbem_connect{0}, wbem_query{0}, wbem_next{0}, wbem_get{0};
+      wbem_connect{0}, wbem_query{0}, wbem_next{0}, wbem_get{0},
+      wbem_com{0}, wbem_last{0};
 };
 AudioCounters g_ac;
 void audio_summary(const char* why) {
@@ -984,7 +986,8 @@ void audio_summary(const char* why) {
     "checkpoint audio_summary why=%s cocreate=%u ok=%u endpoint=%u "
     "activate_ok=%u activate_fail=%u mix=%u isfmt=%u init=%u "
     "svc_ok=%u svc_fail=%u xaudio2=%u dsound=%u avrt=%u prop=%u "
-    "wbem_connect=%u wbem_query=%u wbem_next=%u wbem_get=%u\n",
+    "wbem_connect=%u wbem_query=%u wbem_next=%u wbem_get=%u "
+    "wbem_com=%u wbem_last=%u\n",
     why, g_ac.cocreate.load(), g_ac.cocreate_ok.load(),
     g_ac.endpoint.load(), g_ac.activate_ok.load(),
     g_ac.activate_fail.load(), g_ac.mix_format.load(),
@@ -992,7 +995,8 @@ void audio_summary(const char* why) {
     g_ac.get_service_ok.load(), g_ac.get_service_fail.load(),
     g_ac.xaudio2_create.load(), g_ac.dsound_create.load(),
     g_ac.avrt.load(), g_ac.prop_value.load(), g_ac.wbem_connect.load(),
-    g_ac.wbem_query.load(), g_ac.wbem_next.load(), g_ac.wbem_get.load());
+    g_ac.wbem_query.load(), g_ac.wbem_next.load(), g_ac.wbem_get.load(),
+    g_ac.wbem_com.load(), g_ac.wbem_last.load());
 }
 void log_guid(const char* what, const AGuid& g) {
   std::fprintf(stderr,
@@ -1070,6 +1074,7 @@ const AGuid* akind_iid(AKind k) {
     case kAWbemEnum: return &kIidWbemEnum;
     case kAWbemObject: return &kIidWbemObject;
     case kAWbemContext: return &kIidWbemContext;
+    case kAWbemSink: return &kIidWbemSink;
     default: return &kIidUnknownA;
   }
 }
@@ -1231,6 +1236,97 @@ void wbem_variant_u64(GuestCtx& c, uint64_t at, uint64_t v) {
   std::memset(guest_ptr(c, at), 0, 24);
   guest_write(c, at, (uint16_t)21); guest_write(c, at + 8, v);  // VT_UI8
 }
+
+const char* wbem_slot_name(AKind kind, int slot) {
+  static const char* kSvc[] = {"QueryInterface","AddRef","Release",
+    "OpenNamespace","CancelAsyncCall","QueryObjectSink","GetObject",
+    "GetObjectAsync","PutClass","PutClassAsync","DeleteClass",
+    "DeleteClassAsync","CreateClassEnum","CreateClassEnumAsync",
+    "PutInstance","PutInstanceAsync","DeleteInstance",
+    "DeleteInstanceAsync","CreateInstanceEnum","CreateInstanceEnumAsync",
+    "ExecQuery","ExecQueryAsync","ExecNotificationQuery",
+    "ExecNotificationQueryAsync","ExecMethod","ExecMethodAsync"};
+  static const char* kEnum[] = {"QueryInterface","AddRef","Release",
+    "Reset","Next","NextAsync","Clone","Skip"};
+  static const char* kObj[] = {"QueryInterface","AddRef","Release",
+    "GetQualifierSet","Get","Put","Delete","GetNames",
+    "BeginEnumeration","Next","EndEnumeration",
+    "GetPropertyQualifierSet","Clone","GetObjectText",
+    "SpawnDerivedClass","SpawnInstance","CompareTo",
+    "GetPropertyOrigin","InheritsFrom","GetMethod","PutMethod",
+    "DeleteMethod","BeginMethodEnumeration","NextMethod",
+    "EndMethodEnumeration","GetMethodQualifierSet","GetMethodOrigin"};
+  static const char* kLoc[] = {"QueryInterface","AddRef","Release",
+    "ConnectServer"};
+  static const char* kSink[] = {"QueryInterface","AddRef","Release",
+    "Indicate","SetStatus"};
+  const char* const* t = nullptr; int n = 0;
+  switch (kind) {
+    case kAWbemServices: t = kSvc; n = 26; break;
+    case kAWbemEnum: t = kEnum; n = 8; break;
+    case kAWbemObject: t = kObj; n = 27; break;
+    case kAWbemLocator: t = kLoc; n = 4; break;
+    case kAWbemSink: t = kSink; n = 5; break;
+    default: break;
+  }
+  return (t && slot >= 0 && slot < n) ? t[slot] : "?";
+}
+extern "C" __attribute__((weak)) uint64_t recomp_call_guest_proc(
+    uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+// Call a guest COM method (vtable slot) e.g. IWbemObjectSink::Indicate.
+// Silent success without this is how async WMI clients wait forever.
+bool call_guest_com(GuestCtx& c, uint64_t obj, int slot,
+                    uint64_t a2, uint64_t a3, uint64_t a4) {
+  uint64_t vt = 0, fn = 0;
+  if (!obj || !guest_read(c, obj, vt) || !vt ||
+      !guest_read(c, vt + (uint64_t)slot * 8, fn) || !fn) {
+    std::fprintf(stderr, "checkpoint wbem sink bad obj=0x%llx slot=%d\n",
+                 (unsigned long long)obj, slot);
+    return false;
+  }
+  std::fprintf(stderr, "checkpoint wbem sink call obj=0x%llx slot=%d fn=0x%llx a2=0x%llx a3=0x%llx\n",
+               (unsigned long long)obj, slot, (unsigned long long)fn,
+               (unsigned long long)a2, (unsigned long long)a3);
+  uint64_t saved[8], rsp = c.gpr[RSP];
+  static const int kSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
+  for (int i = 0; i < 8; i++) saved[i] = c.gpr[kSaved[i]];
+  bool ok = false;
+  if (GuestFn gf = find_guest_fn(fn)) {
+    c.gpr[RCX] = obj; c.gpr[RDX] = a2; c.gpr[8] = a3; c.gpr[9] = a4;
+    gf(c); ok = true;
+  } else if (recomp_call_guest_proc) {
+    recomp_call_guest_proc(fn, obj, a2, a3, a4); ok = true;
+  }
+  for (int i = 0; i < 8; i++) c.gpr[kSaved[i]] = saved[i];
+  c.gpr[RSP] = rsp;
+  return ok;
+}
+// Deliver all instances of a class to an IWbemObjectSink, then
+// SetStatus(WBEM_STATUS_COMPLETE, WBEM_S_NO_ERROR). Returns count.
+uint32_t wbem_deliver_sink(GuestCtx& c, uint64_t sink, uint32_t code,
+                           uint32_t start_idx) {
+  uint32_t total = code == 12 ? 4 : 1;
+  if (start_idx >= total) {
+    call_guest_com(c, sink, 4, 0, 0, 0);
+    return 0;
+  }
+  uint32_t n = total - start_idx;
+  uint64_t arr = alloc_g(c, n * 8);
+  if (!arr) return 0;
+  for (uint32_t i = 0; i < n; i++) {
+    uint64_t o = amake(c, kAWbemObject);
+    if (!o) return 0;
+    aset(c, o, 36, code); aset(c, o, 44, start_idx + i);
+    guest_write(c, arr + i * 8, o);
+  }
+  g_ac.wbem_next += n;
+  bool ok = call_guest_com(c, sink, 3, n, arr, 0);       // Indicate
+  call_guest_com(c, sink, 4, 0, 0, 0);                   // SetStatus
+  std::fprintf(stderr, "checkpoint wbem sink delivered class=%s n=%u ok=%d\n",
+               wbem_class_name(code), n, ok ? 1 : 0);
+  audio_summary("wbem_sink");
+  return n;
+}
 // IWbemClassObject::Get(name, flags, pVal, pType, pFlavor)
 void wbem_get(GuestCtx& c, uint64_t self) {
   uint32_t code = afield(c, self, 36);
@@ -1345,7 +1441,18 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
   {
     static std::map<uint32_t, int> seen;
     uint32_t key = (kind << 16) | (uint32_t)slot;
-    if (++seen[key] <= 2 || kind >= kAWbemLocator)
+    if (kind >= kAWbemLocator) {
+      g_ac.wbem_com++;
+      g_ac.wbem_last = kind * 100 + (uint32_t)slot;
+      std::fprintf(stderr, "checkpoint wbem com kind=%u slot=%d name=%s self=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx s0=0x%llx s1=0x%llx\n",
+                   kind, slot, wbem_slot_name(kind, slot),
+                   (unsigned long long)self,
+                   (unsigned long long)c.gpr[RDX],
+                   (unsigned long long)c.gpr[8],
+                   (unsigned long long)c.gpr[9],
+                   (unsigned long long)sarg(c, 0),
+                   (unsigned long long)sarg(c, 1));
+    } else if (++seen[key] <= 2)
       std::fprintf(stderr, "checkpoint audio com kind=%u slot=%d self=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx\n",
                    kind, slot, (unsigned long long)self,
                    (unsigned long long)c.gpr[RDX],
@@ -1794,7 +1901,7 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
           ret(c, 0x80070057ull); return;
         }
         { uint64_t back = 0; guest_read(c, sarg(c, 0), back);
-          std::fprintf(stderr, "checkpoint wbem CreateEnum ok enum=0x%llx readback=0x%llx\n",
+          std::fprintf(stderr, "checkpoint wbem CreateEnum ok enum=0x%llx readback=0x%llx hr=0x0 flags_note=semisync_ok\n",
                        (unsigned long long)o, (unsigned long long)back); }
         audio_summary("wbem_query");
         ret(c, 0); return;
@@ -1821,7 +1928,29 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
         }
         ret(c, 0); return;
       }
-      if (slot >= 4 && slot <= 25) { ret(c, 0); return; }  // async/put/delete
+      if (slot == 5)  // QueryObjectSink(flags, ppSink)
+        return make_out(kAWbemSink, c.gpr[8], "QueryObjectSink pp");
+      if (slot == 13 || slot == 19 || slot == 21 || slot == 23) {
+        // Async enum/query: (classOrLang, [query,] flags, ctx, sink).
+        // Returning S_OK without Indicate/SetStatus leaves the client
+        // waiting on a sink that never fires.
+        std::string q = rw(c, slot >= 21 ? c.gpr[8] : c.gpr[RDX]);
+        uint64_t sink = slot >= 21 ? sarg(c, 1) : sarg(c, 0);
+        g_ac.wbem_query++;
+        std::fprintf(stderr, "checkpoint wbem AsyncEnum slot=%d q=%s sink=0x%llx hr=0x0\n",
+                     slot, q.c_str(), (unsigned long long)sink);
+        wbem_deliver_sink(c, sink, wbem_class_code(q), 0);
+        ret(c, 0); return;
+      }
+      if (slot == 7) {  // GetObjectAsync(path,flags,ctx,sink)
+        std::string q = rw(c, c.gpr[RDX]);
+        g_ac.wbem_query++;
+        std::fprintf(stderr, "checkpoint wbem GetObjectAsync path=%s sink=0x%llx hr=0x0\n",
+                     q.c_str(), (unsigned long long)sarg(c, 0));
+        wbem_deliver_sink(c, sarg(c, 0), wbem_class_code(q), 0);
+        ret(c, 0); return;
+      }
+      if (slot >= 4 && slot <= 25) { ret(c, 0); return; }  // put/delete/cancel
       break;
     case kAWbemEnum:
       if (slot == 3) { aset(c, self, 40, 0); ret(c, 0); return; }  // Reset
@@ -1859,9 +1988,38 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
         audio_summary("wbem_next");
         ret(c, n < want ? 1 : 0); return;  // WBEM_S_FALSE if short
       }
-      if (slot == 6) return make_out(kAWbemEnum, c.gpr[RDX], "Clone pp");
-      if (slot == 7) { ret(c, 1); return; }  // Skip -> WBEM_S_FALSE
-      if (slot == 5) { ret(c, 0); return; }  // NextAsync
+      if (slot == 6) {  // Clone(ppEnum): copy class + position
+        uint64_t o = amake(c, kAWbemEnum);
+        if (!o) { ret(c, 0x80004005ull); return; }
+        aset(c, o, 36, afield(c, self, 36));
+        aset(c, o, 40, afield(c, self, 40));
+        if (!awrite_out(c, c.gpr[RDX], o, "Clone pp")) {
+          ret(c, 0x80070057ull); return;
+        }
+        ret(c, 0); return;
+      }
+      if (slot == 7) {  // Skip(timeout, count): advance, S_FALSE past end
+        uint32_t idx = afield(c, self, 40);
+        uint32_t total = afield(c, self, 36) == 12 ? 4 : 1;
+        uint32_t want = (uint32_t)c.gpr[8];
+        uint32_t n = want < total - (idx < total ? idx : total)
+                         ? want : total - (idx < total ? idx : total);
+        aset(c, self, 40, idx + n);
+        std::fprintf(stderr, "checkpoint wbem Skip class=%s want=%u skipped=%u hr=0x%x\n",
+                     wbem_class_name(afield(c, self, 36)), want, n,
+                     n < want ? 1 : 0);
+        ret(c, n < want ? 1 : 0); return;
+      }
+      if (slot == 5) {  // NextAsync(sink): deliver rest via Indicate
+        uint32_t idx = afield(c, self, 40);
+        uint32_t total = afield(c, self, 36) == 12 ? 4 : 1;
+        std::fprintf(stderr, "checkpoint wbem NextAsync class=%s sink=0x%llx idx=%u hr=0x0\n",
+                     wbem_class_name(afield(c, self, 36)),
+                     (unsigned long long)c.gpr[RDX], idx);
+        wbem_deliver_sink(c, c.gpr[RDX], afield(c, self, 36), idx);
+        aset(c, self, 40, total);
+        ret(c, 0); return;
+      }
       break;
     case kAWbemObject:
       if (slot == 4) { wbem_get(c, self); return; }  // Get
@@ -1886,6 +2044,15 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
         ret(c, 1); return;
       }
       if (slot >= 3 && slot <= 27) { ret(c, 0); return; }
+      break;
+    case kAWbemSink:
+      if (slot == 3 || slot == 4) {  // Indicate/SetStatus on our sink
+        std::fprintf(stderr, "checkpoint wbem sink %s a2=0x%llx a3=0x%llx hr=0x0\n",
+                     slot == 3 ? "Indicate" : "SetStatus",
+                     (unsigned long long)c.gpr[RDX],
+                     (unsigned long long)c.gpr[8]);
+        ret(c, 0); return;
+      }
       break;
     case kAWbemContext:
       if (slot >= 3 && slot <= 10) { ret(c, 0); return; }  // Set/Get/DeleteValue
@@ -1934,8 +2101,6 @@ void s_co_create_instance(GuestCtx& c) {
   audio_summary("cocreate_ok");
   ret(c, 0);
 }
-extern "C" __attribute__((weak)) uint64_t recomp_call_guest_proc(
-    uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 void s_dsound_create(GuestCtx& c) {  // DirectSoundCreate8(guid, pp, unk)
   g_ac.dsound_create++;
   if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint64_t)0);
@@ -1999,16 +2164,24 @@ void s_s_ok(GuestCtx& c) { ret(c, 0); }
 void s_co_set_proxy_blanket(GuestCtx& c) {
   uint32_t kind = 0;
   if (guest_range(c, c.gpr[RCX], 96)) kind = afield(c, c.gpr[RCX], 12);
-  std::fprintf(stderr, "checkpoint CoSetProxyBlanket proxy=0x%llx kind=%u authn=%llu authz=%llu\n",
+  std::fprintf(stderr, "checkpoint CoSetProxyBlanket proxy=0x%llx kind=%u authn=%llu authz=%llu princ=0x%llx level=%llu imp=%llu hr=0x0\n",
                (unsigned long long)c.gpr[RCX], kind,
                (unsigned long long)c.gpr[RDX],
-               (unsigned long long)c.gpr[8]);
-  ret(c, 0);
+               (unsigned long long)c.gpr[8],
+               (unsigned long long)c.gpr[9],
+               (unsigned long long)sarg(c, 0),
+               (unsigned long long)sarg(c, 1));
+  ret(c, 0);  // S_OK: no proxy security to negotiate in-process
 }
 void s_co_init_security(GuestCtx& c) {
-  std::fprintf(stderr, "checkpoint CoInitializeSecurity authn=%llu\n",
-               (unsigned long long)c.gpr[9]);
-  ret(c, 0);
+  std::fprintf(stderr, "checkpoint CoInitializeSecurity desc=0x%llx entries=%lld authn=%llu level=%llu imp=%llu caps=0x%llx hr=0x0\n",
+               (unsigned long long)c.gpr[RCX],
+               (long long)(int64_t)c.gpr[RDX],
+               (unsigned long long)c.gpr[9],
+               (unsigned long long)sarg(c, 0),
+               (unsigned long long)sarg(c, 1),
+               (unsigned long long)sarg(c, 3));
+  ret(c, 0);  // S_OK (RPC_E_TOO_LATE only if already set; we never set)
 }
 void s_sys_alloc_string(GuestCtx& c) {  // OLEAUT32 ordinal:2
   std::string s = rw(c, c.gpr[RCX]);

@@ -452,6 +452,60 @@ int main() {
   guest_write(ctx,PP+24,(uint32_t)0); stack(0,PP+24);
   CHECK(com_call(penum,4,0xFFFFFFFFull,4,PP)==1);  // short -> S_FALSE
   guest_read(ctx,PP+24,returned); CHECK(returned==2);
+
+  // Enum Skip/Clone/NextAsync (device: CreateEnum ok, Next never
+  // called -- async sink + Skip were silent-success holes).
+  put16(A,"Win32_PnPEntity");
+  guest_write(ctx,PP,(uint64_t)0); stack(0,PP);
+  CHECK(com_call(svc,18,A,0,0)==0);  // flags=0 semisync, as on device
+  uint64_t senum=0; guest_read(ctx,PP,senum); CHECK(senum!=0);
+  CHECK(com_call(senum,7,0xFFFFFFFFull,1)==0);  // Skip 1 -> S_OK
+  guest_write(ctx,PP,(uint64_t)0); stack(0,PP);
+  CHECK(com_call(senum,6,PP)==0);  // Clone keeps position
+  uint64_t cenum=0; guest_read(ctx,PP,cenum); CHECK(cenum!=0 && cenum!=senum);
+  guest_write(ctx,PP,(uint64_t)0); guest_write(ctx,PP+8,(uint32_t)0);
+  stack(0,PP+8);
+  CHECK(com_call(cenum,4,0xFFFFFFFFull,1,PP)==0);  // Next after Skip+Clone
+  uint64_t sobj=0; guest_read(ctx,PP,sobj); CHECK(sobj!=0);
+  put16(A,"Name"); std::memset(ctx.mem+BUF,0,64); stack(0,0); stack(1,0);
+  CHECK(com_call(sobj,4,A,0,BUF)==0);
+  guest_read(ctx,BUF+8,bstr_at); guest_read(ctx,bstr_at,first);
+  CHECK(first=='S');  // second instance: Skip really advanced
+  CHECK(com_call(senum,7,0xFFFFFFFFull,99)==1);  // Skip past end S_FALSE
+  // NextAsync delivers remaining instances to a guest sink.
+  static int indicate_calls=0, setstatus_calls=0;
+  static uint64_t indicate_count=0, indicate_arr=0;
+  register_guest_fn(0x7FF190000000ull, [](GuestCtx& c){
+    indicate_calls++; indicate_count=c.gpr[RDX]; indicate_arr=c.gpr[8];
+    c.gpr[RAX]=0; });
+  register_guest_fn(0x7FF190000010ull, [](GuestCtx& c){
+    setstatus_calls++; c.gpr[RAX]=0; });
+  uint64_t sink_vt=0x9000, sink_obj=0x9100;
+  for (int i=0;i<5;i++) guest_write(ctx,sink_vt+i*8,(uint64_t)0);
+  guest_write(ctx,sink_vt+3*8,0x7FF190000000ull);  // Indicate
+  guest_write(ctx,sink_vt+4*8,0x7FF190000010ull);  // SetStatus
+  guest_write(ctx,sink_obj,sink_vt);
+  put16(A,"Win32_PnPEntity");
+  guest_write(ctx,PP,(uint64_t)0); stack(0,PP);
+  CHECK(com_call(svc,18,A,0,0)==0);
+  uint64_t aenum=0; guest_read(ctx,PP,aenum); CHECK(aenum!=0);
+  CHECK(com_call(aenum,5,sink_obj)==0);  // NextAsync
+  CHECK(indicate_calls==1 && indicate_count==4 && indicate_arr!=0);
+  CHECK(setstatus_calls==1);
+  uint64_t first_obj=0; guest_read(ctx,indicate_arr,first_obj);
+  CHECK(first_obj!=0);
+  // ExecQueryAsync sink delivery + QueryObjectSink.
+  indicate_calls=0; setstatus_calls=0;
+  put16(A,"WQL"); put16(B,"SELECT * FROM Win32_VideoController");
+  stack(0,0); stack(1,sink_obj);
+  CHECK(com_call(svc,21,A,B,0)==0);  // ExecQueryAsync
+  CHECK(indicate_calls==1 && indicate_count==1 && setstatus_calls==1);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(svc,5,0,PP)==0);  // QueryObjectSink
+  uint64_t qsink=0; guest_read(ctx,PP,qsink); CHECK(qsink!=0);
+  CHECK(com_call(qsink,3,1,PP)==0);  // Indicate on our sink
+  CHECK(com_call(qsink,4,0,0)==0);   // SetStatus
+  CHECK(call("ole32.dll","CoInitializeSecurity",0,0xFFFFFFFFull,0,10)==0);
   std::printf("shim_batch4: %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }
