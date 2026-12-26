@@ -523,7 +523,8 @@ int main() {
   CHECK(com_call(device,39)==0);             // GetDeviceRemovedReason
   // CreateBuffer(desc, init, ppBuffer) slot 3 -> real child object
   std::memset(ctx.mem+A,0,64);
-  CHECK(com_call(device,3,A,F)==0);
+  guest_write(ctx,A,(uint32_t)4096);  // ByteWidth
+  CHECK(com_call(device,3,A,0,F)==0);  // ppBuffer is r9, not r8
   uint64_t buffer=0; guest_read(ctx,F,buffer); CHECK(buffer!=0);
   CHECK(com_call(buffer,3,E)==0);            // child GetDevice
   uint64_t dev3=0; guest_read(ctx,E,dev3); CHECK(dev3==device);
@@ -532,7 +533,7 @@ int main() {
   CHECK(com_call(device,29,28,E)==0);
   uint32_t sup=0; guest_read(ctx,E,sup); CHECK(sup!=0);
   std::memset(ctx.mem+E,0xff,32);
-  CHECK(com_call(device,33,0,E,32)==0); CHECK(ctx.mem[E]==0);
+  CHECK(com_call(device,33,0,E,32)==0); CHECK(ctx.mem[E]==1);  // THREADING TRUE
   // Context Map slot 14 fills pData; void draw slot is no-op S_OK
   std::memset(ctx.mem+E,0,24);
   CHECK(com_call(context,14,buffer,0,2,E)==0);
@@ -557,6 +558,52 @@ int main() {
   uint32_t sw=0; guest_read(ctx,G,sw); CHECK(sw==1280);
   CHECK(com_call(swap,9,0,A,F)==0);          // GetBuffer -> child object
   uint64_t back=0; guest_read(ctx,F,back); CHECK(back!=0);
+  // QI IDXGIDevice -> wrapper -> GetAdapter (device fault path)
+  const uint8_t dxdevd4[8]={0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c};
+  put_guid(A,0x54ec77fa,0x1377,0x44e6,dxdevd4);
+  CHECK(com_call(device,0,A,F)==0);
+  uint64_t dxdev=0; guest_read(ctx,F,dxdev); CHECK(dxdev!=0 && dxdev!=device);
+  CHECK(com_call(dxdev,7,G)==0);             // GetAdapter
+  uint64_t ad2=0; guest_read(ctx,G,ad2); CHECK(ad2!=0);
+  put_guid(A,0x770aae78,0xf26f,0x4dba,f1d4);
+  CHECK(com_call(dxdev,6,A,F)==0);           // GetParent -> factory
+  uint64_t fac3=0; guest_read(ctx,F,fac3); CHECK(fac3!=0);
+  // CreateVertexShader pp at stack0; InputLayout pp at stack1
+  std::memset(ctx.mem+B,0xaa,64);
+  CHECK(com_call(device,12,B,64,0,F)==0);
+  uint64_t vs=0; guest_read(ctx,F,vs); CHECK(vs!=0);
+  CHECK(com_call(device,12,0,0,0,F)==0x80070057u);  // null bytecode honest
+  stack(1,F);
+  CHECK(com_call(device,11,B,1,B,64)==0);
+  uint64_t il=0; guest_read(ctx,F,il); CHECK(il!=0);
+  // 11_1-only level list accepted; AndSwapChain outs all written
+  guest_write(ctx,A,(uint32_t)0xb100);
+  std::memset(ctx.mem+B,0,72); guest_write(ctx,B,(uint32_t)1920);
+  guest_write(ctx,B+4,(uint32_t)1080);
+  stack(0,A); stack(1,1); stack(2,7); stack(3,B); stack(4,E);
+  stack(5,F); stack(6,G); stack(7,H);
+  CHECK(call("d3d11.dll","D3D11CreateDeviceAndSwapChain",0,1,0,0x20)==0);
+  uint64_t sc2=0,dev2b=0,ctx2=0; uint32_t lvl2=0;
+  guest_read(ctx,E,sc2); guest_read(ctx,F,dev2b);
+  guest_read(ctx,G,lvl2); guest_read(ctx,H,ctx2);
+  CHECK(sc2!=0 && dev2b!=0 && ctx2!=0 && lvl2==0xb100);
+  CHECK(com_call(sc2,9,0,A,F)==0);           // GetBuffer
+  uint64_t bb=0; guest_read(ctx,F,bb); CHECK(bb!=0);
+  CHECK(com_call(dev2b,40,F)==0);            // GetImmediateContext
+  uint64_t ic=0; guest_read(ctx,F,ic); CHECK(ic==ctx2);
+  // CreateDXGIFactory2 + D3DCreateBlob + D3DCompile honest E_NOTIMPL
+  put_guid(A,0x50c83a1c,0xe072,0x4c48,(const uint8_t[]){0x87,0xb0,0x36,0x30,0xfa,0x36,0xa6,0xd0});
+  CHECK(call("dxgi.dll","CreateDXGIFactory2",0,A,F)==0);
+  uint64_t fac2=0; guest_read(ctx,F,fac2); CHECK(fac2!=0);
+  CHECK(call("d3dcompiler_47.dll","D3DCreateBlob",128,F)==0);
+  uint64_t blob=0; guest_read(ctx,F,blob); CHECK(blob!=0);
+  CHECK(com_call(blob,4)==128);
+  CHECK(com_call(blob,3)!=0);
+  put8(B,"main"); put8(C,"vs_5_0");
+  stack(1,B); stack(2,C); stack(5,E); stack(6,F);
+  guest_write(ctx,E,(uint64_t)123); guest_write(ctx,F,(uint64_t)456);
+  CHECK(call("d3dcompiler_47.dll","D3DCompile",B,4,0,0)==0x80004001u);
+  uint64_t zc=1; guest_read(ctx,E,zc); CHECK(zc==0);
   // QueryInterface bad IID -> E_NOINTERFACE, AddRef/Release counts
   std::memset(ctx.mem+A,0,16); guest_write(ctx,A,(uint32_t)0xdeadbeef);
   CHECK(com_call(device,0,A,F)==0x80004002u);
