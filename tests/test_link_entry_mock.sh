@@ -46,6 +46,37 @@ void L_000144494c80(void *cpu) {
   if (!g[0]) { g[4] += 8; return; }
   g[0]--; dispatch_jmp(cpu, 0x144494c70ULL); return;
 }
+/* Call-loop leak (device dispatch #12194603, rip=0x1424cf223,
+ * 64MB host stack exhausted at r12=0x6b08): loop head CALLS a
+ * callee whose subtree tail-jumps to the loop continuation.
+ * Record-only trampoline executed the continuation in the
+ * callee's run_guest frame, so every iteration leaked a
+ * call_target+run_guest+generated chain. Guest-rsp unwind must
+ * pop back to the loop head's frame: 2M iterations, constant
+ * host depth, inline continuations after dispatch never run. */
+void L_000144494c90(void *cpu) { /* loop head */
+  unsigned long long *g = (unsigned long long *)cpu;
+  if (!g[0]) { g[4] += 8; return; }
+  g[4] -= 8; *(unsigned long long *)g[4] = 0x144494ca0ULL;
+  dispatch(cpu, 0x144494cb0ULL);
+  g[5] = 0xbad; /* inline continuation: B jumped to ca0 instead */
+  return;
+}
+void L_000144494ca0(void *cpu) { /* loop continuation */
+  unsigned long long *g = (unsigned long long *)cpu;
+  g[0]--; dispatch_jmp(cpu, 0x144494c90ULL); return;
+}
+void L_000144494cb0(void *cpu) { /* callee B: calls C */
+  unsigned long long *g = (unsigned long long *)cpu;
+  g[4] -= 8; *(unsigned long long *)g[4] = 0x144494cc0ULL;
+  dispatch(cpu, 0x144494cd0ULL);
+  g[5] = 0xbad; /* C jumped past B entirely */
+  return;
+}
+void L_000144494cd0(void *cpu) { /* callee C: pops B+C, jumps out */
+  unsigned long long *g = (unsigned long long *)cpu;
+  g[4] += 16; dispatch_jmp(cpu, 0x144494ca0ULL); return;
+}
 void sub_144492134(void *cpu) {
   RECOMP_TODO(div);
   {
@@ -135,6 +166,18 @@ void sub_144492134(void *cpu) {
     dispatch(cpu, 0x144494c70ULL);
     if (g[0] || g[4] != rsp0 || g[3] != 0x7777) __builtin_trap();
   }
+  /* Call-loop: 2M iterations of call B -> call C -> tail-jump to
+   * loop continuation. Without guest-rsp unwind this recurses
+   * 2M host call chains and hits the stack guard. */
+  {
+    unsigned long long *g = (unsigned long long *)cpu;
+    unsigned long long rsp0 = g[4];
+    g[0] = 2000000; g[3] = 0x8888; g[5] = 0;
+    g[4] -= 8; *(unsigned long long *)g[4] = 0x144492270ULL;
+    dispatch(cpu, 0x144494c90ULL);
+    if (g[0] || g[4] != rsp0 || g[3] != 0x8888 || g[5] == 0xbad)
+      __builtin_trap();
+  }
   recomp_dump_dispatch_ring();
   dispatch(cpu, 0x7f2000000000ULL); /* exit sentinel */
 }
@@ -213,6 +256,7 @@ grep -q 'argv_scan_null_fix count=1' "$TMP/out.txt"
 grep -q 'checkpoint module GetProcAddress kernel32.dll!GetCurrentProcessId .* found' "$TMP/out.txt"
 grep -q 'normalize_underflow_fix' "$TMP/out.txt"
 grep -q 'normalize_guard' "$TMP/out.txt"
+grep -q 'checkpoint tail_unwind unwinds=1 frames=2 target=0x144494ca0' "$TMP/out.txt"
 grep -q 'dispatch_ring' "$TMP/out.txt"
 grep -q 'VERDICT link_rc=0' "$TMP/out.txt"
 grep -q 'entry trace tail' "$TMP/out.txt"

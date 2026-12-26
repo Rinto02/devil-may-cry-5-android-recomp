@@ -40,7 +40,10 @@ typedef void (*gen_fn)(void *cpu);
 extern void recomp_call_import(void *cpu, int index);
 extern int recomp_call_registered_guest_fn(void *cpu, uint64_t target);
 extern __attribute__((weak)) const char *recomp_import_label(int index);
-static jmp_buf g_entry_jmp; static int g_entry_armed;
+/* Per-thread: guest threads return via the same sentinel while the
+ * main thread is still inside recomp_run_entry; a shared jmp_buf
+ * would longjmp into another thread's stack. */
+static __thread jmp_buf g_entry_jmp; static __thread int g_entry_armed;
 static unsigned long g_dispatch_count;
 static uint64_t g_last_dispatch; static unsigned long g_last_dispatch_no;
 uint64_t recomp_last_dispatch(void) { return g_last_dispatch; }
@@ -577,19 +580,62 @@ static unsigned long g_callee_saved_restores;
  * dispatch_jmp only records the jump and generated code returns
  * immediately, so run_guest performs it in this same host frame.
  * A guest loop split across two lifted functions (cleanup loop at
- * rip=0x1424cf394) no longer adds a host frame per iteration and
- * cannot exhaust the pthread stack. Depth guard: a dispatch_jmp
- * reached outside any run_guest (direct callback entry) executes
- * the old recursive path instead of leaving a stale pending jump
- * for an unrelated later call on this thread. */
+ * rip=0x1424cf394) no longer adds a host frame per iteration.
+ *
+ * Call-loop leak (device 2026-12-27, dispatch #12194603,
+ * rip=0x1424cf223, fault_addr exactly cpu-0x4000298 = the whole
+ * 64MB host stack, r12=0x6b08 iterations): the loop body CALLS a
+ * callee (dispatch) whose subtree exits by tail-jumping to the
+ * caller's continuation. The innermost run_guest executed that
+ * continuation, the next iteration called again from there, and
+ * every iteration leaked the call_target+run_guest+generated
+ * frames below -- they only pop when guest code returns without
+ * a pending jump, which a loop never does. 513k dispatches /
+ * ~27k iterations consumed 64MB (~2.4KB per iteration).
+ *
+ * Fix: each run_guest frame records the guest rsp at its call
+ * boundary (entry_rsp, pointing at the return address). At a
+ * dispatch_jmp, guest rsp R says which guest frames are already
+ * popped: a host frame with entry_rsp < R belongs to a guest
+ * frame that no longer exists, so longjmp-unwind to the
+ * innermost frame with entry_rsp >= R (never past the outermost
+ * frame for this cpu, never across a cpu boundary -- a callback
+ * on a fresh guest stack has an unrelated rsp) and execute the
+ * jump there. Jump within the current guest frame (R <=
+ * entry_rsp) keeps the old record-and-return path. Abandoned
+ * call_target frames skip callee-saved restore: the guest
+ * callee already ran its epilogue before jumping out, so guest
+ * regs are the guest's own (the restore only compensates lifter
+ * bugs on a normal ret, which this path never took).
+ * Depth guard: a dispatch_jmp reached outside any run_guest
+ * (direct callback entry) executes the old recursive path
+ * instead of leaving a stale pending jump for an unrelated
+ * later call on this thread. */
 static __thread uint64_t g_tail_target;
-static __thread unsigned g_trampoline_depth;
 static unsigned long g_tail_hops;
+static unsigned long g_tail_unwinds;
+struct tramp_frame {
+    jmp_buf jb;
+    uint64_t entry_rsp;
+    void *cpu;
+    unsigned depth;
+    struct tramp_frame *prev;
+};
+static __thread struct tramp_frame *g_tramp_top;
 static void call_target(void *cpu, uint64_t target, const char *kind);
-static void run_guest(gen_fn fn, void *cpu, uint64_t *last) {
-    if (!g_trampoline_depth) g_tail_target = 0; /* drop stale */
-    g_trampoline_depth++;
-    fn(cpu);
+static void run_guest(gen_fn fn, void *cpu, uint64_t *last,
+                      uint64_t entry_rsp) {
+    struct tramp_frame frame;
+    frame.entry_rsp = entry_rsp;
+    frame.cpu = cpu;
+    frame.prev = g_tramp_top;
+    frame.depth = frame.prev ? frame.prev->depth + 1 : 1;
+    if (!frame.prev) g_tail_target = 0; /* drop stale */
+    g_tramp_top = &frame;
+    if (setjmp(frame.jb) == 0)
+        fn(cpu);
+    /* Resumed by longjmp from dispatch_jmp: g_tail_target holds
+     * the jump to execute in this frame. */
     while (g_tail_target) {
         uint64_t t = g_tail_target;
         g_tail_target = 0;
@@ -605,7 +651,7 @@ static void run_guest(gen_fn fn, void *cpu, uint64_t *last) {
         if (!route_special(cpu, t))
             resolve(t, "dispatch_jmp")(cpu);
     }
-    g_trampoline_depth--;
+    g_tramp_top = frame.prev;
 }
 static void call_target(void *cpu, uint64_t target, const char *kind) {
     uint64_t *g = (uint64_t *)cpu;
@@ -782,7 +828,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                 (unsigned long long)ret_addr);
     uint64_t last_target = target;
     if (!route_special(cpu, target))
-        run_guest(resolve(target, kind), cpu, &last_target);
+        run_guest(resolve(target, kind), cpu, &last_target, entry_rsp);
     /* Lifted ret is `rsp += 8; return;` -- it does NOT set rip to
      * the popped return address (the caller sets rip=next after
      * dispatch). Requiring rip==ret_addr made this restore dead
@@ -901,15 +947,23 @@ int recomp_run_entry(void *fn, void *cpu) {
     *rsp -= 8;
     *(uint64_t *)(uintptr_t)*rsp = EXIT_SENTINEL;
     g_entry_armed = 1;
-    if (setjmp(g_entry_jmp)) { g_entry_armed = 0; return 1; }
-    run_guest((gen_fn)fn, cpu, 0);
+    if (setjmp(g_entry_jmp)) {
+        /* Sentinel return longjmped over every trampoline frame:
+         * drop their (now dead) stack-allocated links. */
+        g_entry_armed = 0;
+        g_tramp_top = 0;
+        g_tail_target = 0;
+        return 1;
+    }
+    run_guest((gen_fn)fn, cpu, 0, *rsp);
     g_entry_armed = 0;
     return 0;
 }
 
 void dispatch_jmp(void *cpu, uint64_t target) {
     guard_target(cpu, target, "dispatch_jmp");
-    if (!g_trampoline_depth) {
+    struct tramp_frame *top = g_tramp_top;
+    if (!top || top->cpu != cpu) {
         /* No trampoline frame to return to: execute now (old path).
          * Tail target ret pops the original caller's return address,
          * so call_target's normal-return check still applies. */
@@ -917,9 +971,30 @@ void dispatch_jmp(void *cpu, uint64_t target) {
         call_target(cpu, target, "dispatch_jmp");
         return;
     }
-    /* Only record; generated code returns right after this and
-     * run_guest() performs the jump in its own frame. */
     g_tail_target = target;
+    /* Guest rsp above a frame's entry_rsp means that guest frame
+     * was already popped (callee jumped to a caller continuation):
+     * unwind host frames to the innermost frame still live in
+     * guest terms, else each loop iteration leaks a call chain
+     * (device dispatch #12194603, 64MB stack exhausted). */
+    uint64_t rsp = ((uint64_t *)cpu)[4];
+    struct tramp_frame *resume = top;
+    while (resume->prev && resume->prev->cpu == cpu &&
+           resume->entry_rsp < rsp)
+        resume = resume->prev;
+    if (resume == top)
+        return; /* jump within current guest frame: record only,
+                 * generated code returns to run_guest's loop */
+    unsigned unwound = top->depth - resume->depth;
+    unsigned long unwinds =
+        __sync_fetch_and_add(&g_tail_unwinds, 1) + 1;
+    if (unwinds == 1 || unwinds % 1000000 == 0)
+        fprintf(stderr, "checkpoint tail_unwind unwinds=%lu "
+                        "frames=%u target=0x%llx rsp=0x%llx\n",
+                unwinds, unwound, (unsigned long long)target,
+                (unsigned long long)rsp);
+    g_tramp_top = resume;
+    longjmp(resume->jb, 1);
 }
 
 #ifdef __cplusplus
