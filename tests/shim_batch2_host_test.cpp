@@ -7,6 +7,7 @@
 #include <cstring>
 #include <string>
 using namespace dmc5rt;
+extern "C" uint64_t recomp_data_import(const char*, const char*);
 static GuestCtx ctx;
 static int checks = 0, fails = 0;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; \
@@ -379,7 +380,6 @@ int main() {
   // inside its row (was overlapping next stream), grouping
   // hidden-return string valid empty SSO.
   {
-    extern "C" uint64_t recomp_data_import(const char*, const char*);
     uint64_t iv=recomp_data_import("msvcp140.dll","??_7?$basic_ios@_WU?$char_traits@_W@std@@@std@@6B@");
     uint64_t bv=recomp_data_import("msvcp140.dll","??_7?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@6B@");
     uint64_t s0=0,s100=0; std::memcpy(&s0,(void*)(uintptr_t)iv,8);
