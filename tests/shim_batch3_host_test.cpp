@@ -609,6 +609,44 @@ int main() {
   CHECK(com_call(device,0,A,F)==0x80004002u);
   uint64_t refs=com_call(device,1);
   CHECK(com_call(device,2)==refs-1);
+  // Identity mode (device): tagged heap pointers 0xb400... exceed
+  // mem_size=2^48; guest_range must accept them or COM vtable writes
+  // silently fail and the guest calls through a null vtable.
+  {
+    GuestCtx ic; ic.identity_mem = true; ic.mem = nullptr;
+    ic.mem_size = (size_t)(1ULL << 48);
+    CHECK(guest_range(ic, 0xb4000077f2c8ac90ull, 512));
+    CHECK(!guest_range(ic, 0, 8));
+    // Real identity D3D11CreateDevice: stack/outs on host heap.
+    static uint64_t istack[32]; static uint64_t iout[4];
+    static uint32_t ilevel = 0xb000;
+    ic.gpr[RSP] = (uint64_t)(uintptr_t)istack;
+    istack[5] = (uint64_t)(uintptr_t)&ilevel;   // levels (rsp+0x28)
+    istack[6] = 1; istack[7] = 7;               // num, sdk
+    istack[8] = (uint64_t)(uintptr_t)&iout[0];  // ppDevice
+    istack[9] = (uint64_t)(uintptr_t)&iout[1];  // pLevel
+    istack[10] = (uint64_t)(uintptr_t)&iout[2]; // ppContext
+    ic.gpr[RCX] = 0; ic.gpr[RDX] = 1; ic.gpr[8] = 0; ic.gpr[9] = 0;
+    ShimFn fn = find_shim("d3d11.dll", "D3D11CreateDevice");
+    CHECK(fn != nullptr); fn(ic);
+    CHECK(ic.gpr[RAX] == 0 && iout[0] != 0 && iout[2] != 0);
+    uint64_t vt = 0, slot0 = 0;
+    guest_read(ic, iout[0], vt);
+    CHECK(vt != 0);
+    guest_read(ic, vt, slot0);
+    CHECK(slot0 == 0x7FF100000000ull);  // QI thunk VA guest will call
+    // QI IDXGIDevice through the registered guest fn, identity ctx.
+    static uint8_t iid[16] = {0xfa,0x77,0xec,0x54,0x77,0x13,0xe6,0x44,
+                              0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c};
+    GuestFn qi = find_guest_fn(slot0);
+    CHECK(qi != nullptr);
+    ic.gpr[RCX] = iout[0];
+    ic.gpr[RDX] = (uint64_t)(uintptr_t)iid;
+    ic.gpr[8] = (uint64_t)(uintptr_t)&iout[3];
+    qi(ic);
+    CHECK(ic.gpr[RAX] == 0 && iout[3] != 0 && iout[3] != iout[0]);
+    uint64_t wvt = 0; guest_read(ic, iout[3], wvt); CHECK(wvt != 0);
+  }
   std::printf("[shim-batch3] %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }

@@ -22,7 +22,16 @@ bool guest_init(GuestCtx& ctx, size_t bytes);
 void guest_shutdown(GuestCtx& ctx);
 // Bounds-checked guest memory access (generated code helpers).
 inline bool guest_range(const GuestCtx& c, uint64_t a, size_t n) {
-  return (c.mem || c.identity_mem) && a < c.mem_size && n <= c.mem_size - a;
+  // Identity mode: guest VA == host VA, including Android tagged heap
+  // pointers (0xb400... from bionic calloc, top byte is a tag, TBI
+  // dereferences fine). The old a < mem_size (2^48) check rejected
+  // every tagged pointer, so guest_write into shim-allocated COM
+  // objects silently failed: device [0]=vtable stayed 0 and the
+  // guest faulted call [rax] with rax=0 right after
+  // D3D11CreateDevice OK (dispatch 11350759). Generated code
+  // dereferences these VAs directly anyway; only reject null/wrap.
+  if (c.identity_mem) return a != 0 && a + n >= a;
+  return c.mem && a < c.mem_size && n <= c.mem_size - a;
 }
 inline uint8_t* guest_ptr(const GuestCtx& c, uint64_t a) {
   return c.mem ? c.mem + a : (uint8_t*)(uintptr_t)a;

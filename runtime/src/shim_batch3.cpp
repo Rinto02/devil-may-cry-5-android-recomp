@@ -1887,6 +1887,8 @@ void s_fread(GuestCtx& c) {  // (ptr, size, count, stream)
   if (bytes && !guest_range(c, c.gpr[RCX], (size_t)bytes)) { c.gpr[RAX] = 0; return; }
   c.gpr[RAX] = std::fread(c.mem + c.gpr[RCX], (size_t)c.gpr[RDX],
                           (size_t)c.gpr[8], o->f);
+  diag_file_read(c.gpr[RAX] * c.gpr[RDX]);  // heartbeat reads= honesty:
+  // CRT fread bypassed the counter (pak reads showed 0)
   if (file_log_on())
     std::fprintf(stderr,
                  "checkpoint file op=fread path=%s size=%llu count=%llu "
@@ -1905,6 +1907,7 @@ void s_fwrite(GuestCtx& c) {
   if (bytes && !guest_range(c, c.gpr[RCX], (size_t)bytes)) { c.gpr[RAX] = 0; return; }
   c.gpr[RAX] = std::fwrite(c.mem + c.gpr[RCX], (size_t)c.gpr[RDX],
                            (size_t)c.gpr[8], o->f);
+  diag_file_write(c.gpr[RAX] * c.gpr[RDX]);
 }
 void s_p_commode(GuestCtx& c) {
   static std::mutex m;

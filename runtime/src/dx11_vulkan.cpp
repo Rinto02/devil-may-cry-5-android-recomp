@@ -65,6 +65,14 @@ uint64_t make_object(GuestCtx& c, Kind kind) {
   guest_write(c, obj, vt);
   set_field32(c, obj, 8, 1);          // refcount
   set_field32(c, obj, 12, kind);
+  uint64_t back = 0; guest_read(c, obj, back);
+  if (back != vt) {  // never hand the guest a null-vtable object
+    std::fprintf(stderr,
+        "checkpoint d3d11 make_object FAIL kind=%u obj=0x%llx vt=0x%llx back=0x%llx\n",
+        kind, (unsigned long long)obj, (unsigned long long)vt,
+        (unsigned long long)back);
+    return 0;
+  }
   return obj;
 }
 uint32_t add_ref(GuestCtx& c, uint64_t obj) {
@@ -154,7 +162,11 @@ uint64_t make_adapter(GuestCtx& c) { return make_object(c, kAdapter); }
 
 void com_dispatch(GuestCtx& c, int slot) {
   uint64_t self = c.gpr[RCX];
-  if (!guest_range(c, self, 160)) { c.gpr[RAX] = kEInvalidArg; return; }
+  if (!guest_range(c, self, 160)) {
+    std::fprintf(stderr, "checkpoint d3d11 com_dispatch bad self=0x%llx slot=%d\n",
+                 (unsigned long long)self, slot);
+    c.gpr[RAX] = kEInvalidArg; return;
+  }
   Kind kind = (Kind)field32(c, self, 12);
   if (kind == kDead) { c.gpr[RAX] = kEFail; return; }
   if (slot == 0) {  // QueryInterface(riid, ppv)
@@ -186,6 +198,9 @@ void com_dispatch(GuestCtx& c, int slot) {
     }
     add_ref(c, self);
     guest_write(c, c.gpr[8], self);
+    std::fprintf(stderr,
+        "checkpoint d3d11 QI OK kind=%u iid=%08x-%04x-%04x self=0x%llx\n",
+        kind, g.d1, g.d2, g.d3, (unsigned long long)self);
     c.gpr[RAX] = kSOk; return;
   }
   if (slot == 1) { c.gpr[RAX] = add_ref(c, self); return; }
@@ -727,10 +742,14 @@ void d3d11_create_common(GuestCtx& c, bool with_swap) {
   if (p_level) guest_write(c, p_level, level);
   if (pp_ctx) guest_write(c, pp_ctx, ctx);
   if (!g_init) dx11_init(nullptr);
+  uint64_t dev_vt = 0, dev_slot0 = 0;
+  guest_read(c, dev, dev_vt);
+  if (dev_vt) guest_read(c, dev_vt, dev_slot0);
   std::fprintf(stderr,
-      "checkpoint d3d11_create OK dev=0x%llx ctx=0x%llx swap=0x%llx level=0x%x\n",
+      "checkpoint d3d11_create OK dev=0x%llx ctx=0x%llx swap=0x%llx level=0x%x dev_vt=0x%llx slot0=0x%llx\n",
       (unsigned long long)dev, (unsigned long long)ctx,
-      (unsigned long long)sc, level);
+      (unsigned long long)sc, level, (unsigned long long)dev_vt,
+      (unsigned long long)dev_slot0);
   c.gpr[RAX] = kSOk;
 }
 void s_d3d11_create_device(GuestCtx& c) { d3d11_create_common(c, false); }
