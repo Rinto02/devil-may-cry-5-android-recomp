@@ -218,17 +218,88 @@ static void guard_target(void *cpu, uint64_t target, const char *kind) {
     fflush(stderr);
     abort();
 }
-void dispatch(void *cpu, uint64_t target) {
-    guard_target(cpu, target, "dispatch");
-    g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
+/* Win64 ABI enforcement at every dispatch boundary (device #68):
+ * caller 0x1424a4c80 kept the dest wstring `this` in a callee-saved
+ * register across the extract sequence (guest 0x140035710, use_facet,
+ * _Lock/_Unlock imports, mid-function aliases) and called
+ * basic_string append/assign 0x1424a6150 with rcx=0x40, fault 0x5c.
+ * The import adapter already restores callee-saved regs, but a
+ * guest-to-guest dispatch restored nothing: one lifted callee whose
+ * prologue/epilogue (or mid-function alias entry) mishandles a saved
+ * register silently corrupts every caller above it. The ABI says a
+ * callee preserves rbx,rbp,rsi,rdi,r12-r15,xmm6-15, so enforce it
+ * here for guest and import targets alike, and log the boundary
+ * that actually clobbered (first 32) so the device run names it.
+ * Only on a normal return (rip == stacked return address, rsp
+ * popped by 8..0x88 for ret/ret-imm): longjmp/SEH/fiber targets
+ * move rsp+rip themselves and keep their restored regs. A target
+ * that falls through without ret (rsp/rip untouched) gets its
+ * return address popped here instead of leaking rsp by 8 into the
+ * caller's frame slots. */
+static unsigned long g_callee_saved_restores;
+static void call_target(void *cpu, uint64_t target, const char *kind) {
+    uint64_t *g = (uint64_t *)cpu;
+    static const int kSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
+    static const char *kSavedName[] = {"rbx", "rbp", "rsi", "rdi",
+                                       "r12", "r13", "r14", "r15"};
+    uint64_t saved[8];
+    for (int i = 0; i < 8; i++) saved[i] = g[kSaved[i]];
+    /* cpu layout: gpr[16] rip flags[6] xmm[16] -> xmm at byte 184 */
+    unsigned char saved_xmm[10][16];
+    memcpy(saved_xmm, (char *)cpu + 184 + 6 * 16, sizeof saved_xmm);
+    uint64_t entry_rsp = g[4];
+    uint64_t ret_addr = 0;
+    if (entry_rsp) memcpy(&ret_addr, (void *)(uintptr_t)entry_rsp, 8);
+    unsigned long dispatch_no = g_dispatch_count;
     /* cpu rip (offset 128) is only updated by generated code at call
      * sites, so a fault inside a shim reported a stale guest_rip
      * (device #92: rip=0x1424a4cf7, long before the istream import).
      * Stamp the dispatch target; the import adapter overwrites it
      * with the return address on normal shim return. */
-    ((uint64_t *)cpu)[16] = target;
-    if (route_special(cpu, target)) return;
-    resolve(target, "dispatch")(cpu);
+    g[16] = target;
+    if (!route_special(cpu, target))
+        resolve(target, kind)(cpu);
+    int normal = ret_addr && g[16] == ret_addr &&
+                 g[4] >= entry_rsp + 8 && g[4] <= entry_rsp + 8 + 0x80;
+    int fallthrough = ret_addr && g[4] == entry_rsp && g[16] == target;
+    if (!normal && !fallthrough) return; /* longjmp/SEH: regs are theirs */
+    if (fallthrough) {
+        g[4] = entry_rsp + 8;
+        g[16] = ret_addr;
+        if (g_callee_saved_restores < 32)
+            fprintf(stderr,
+                    "checkpoint fallthrough_return %s #%lu target=0x%llx "
+                    "rsp popped, rip=0x%llx\n",
+                    kind, dispatch_no, (unsigned long long)target,
+                    (unsigned long long)ret_addr);
+    }
+    for (int i = 0; i < 8; i++) {
+        if (g[kSaved[i]] != saved[i]) {
+            if (g_callee_saved_restores < 32)
+                fprintf(stderr,
+                        "checkpoint callee_saved_restore %s #%lu "
+                        "target=0x%llx %s 0x%llx->0x%llx\n",
+                        kind, dispatch_no, (unsigned long long)target,
+                        kSavedName[i], (unsigned long long)g[kSaved[i]],
+                        (unsigned long long)saved[i]);
+            g_callee_saved_restores++;
+            g[kSaved[i]] = saved[i];
+        }
+    }
+    if (memcmp((char *)cpu + 184 + 6 * 16, saved_xmm, sizeof saved_xmm)) {
+        if (g_callee_saved_restores < 32)
+            fprintf(stderr,
+                    "checkpoint callee_saved_restore %s #%lu "
+                    "target=0x%llx xmm6-15 restored\n",
+                    kind, dispatch_no, (unsigned long long)target);
+        g_callee_saved_restores++;
+        memcpy((char *)cpu + 184 + 6 * 16, saved_xmm, sizeof saved_xmm);
+    }
+}
+void dispatch(void *cpu, uint64_t target) {
+    guard_target(cpu, target, "dispatch");
+    g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
+    call_target(cpu, target, "dispatch");
 }
 /* Call entry with a sentinel return address on the guest stack
  * (rsp at cpu+32); returns 1 if guest returned, 0 if it fell through. */
@@ -246,9 +317,10 @@ int recomp_run_entry(void *fn, void *cpu) {
 void dispatch_jmp(void *cpu, uint64_t target) {
     guard_target(cpu, target, "dispatch_jmp");
     g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
-    ((uint64_t *)cpu)[16] = target;
-    if (route_special(cpu, target)) return;
-    resolve(target, "dispatch_jmp")(cpu);
+    /* Tail jump: target ret pops the original caller's return
+     * address, so the same normal-return check applies; snapshot
+     * regs are the original caller's (epilogue already ran). */
+    call_target(cpu, target, "dispatch_jmp");
 }
 
 #ifdef __cplusplus

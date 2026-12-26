@@ -106,7 +106,22 @@ extern "C" void recomp_call_import(void *cpu_ptr, int index) {
     // Normal return (longjmp-style shims move rsp themselves and
     // keep their restored callee-saved regs; leave those alone).
     static const int kCalleeSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
-    for (int r : kCalleeSaved) cpu->gpr[r] = saved_gpr[r];
+    static const char *kSavedName[] = {"rbx", "rbp", "rsi", "rdi",
+                                       "r12", "r13", "r14", "r15"};
+    static unsigned long g_shim_clobber_logs = 0;
+    for (int i = 0; i < 8; i++) {
+      int r = kCalleeSaved[i];
+      if (cpu->gpr[r] != saved_gpr[r] && g_shim_clobber_logs < 32) {
+        std::fprintf(stderr,
+                     "checkpoint shim_callee_saved_clobber %s!%s %s "
+                     "0x%llx->0x%llx\n",
+                     b.dll.c_str(), b.name.c_str(), kSavedName[i],
+                     (unsigned long long)cpu->gpr[r],
+                     (unsigned long long)saved_gpr[r]);
+        g_shim_clobber_logs++;
+      }
+      cpu->gpr[r] = saved_gpr[r];
+    }
     for (int i = 0; i < 10; i++) std::memcpy(cpu->xmm[6 + i], saved_xmm[i], 16);
     cpu->gpr[4] = entry_rsp + 8;  // pop return address, like ret
     if (ret_addr) cpu->rip = ret_addr;

@@ -7,10 +7,40 @@ cat > "$TMP/generated/chunk-0000.c" <<'EOF2'
 __attribute__((weak)) int helper_ext(void);
 void dispatch(void *cpu, unsigned long long target);
 unsigned long long recomp_data_import(const char *dll, const char *name);
-void L_000144494c50(void *cpu) { (void)cpu; }
+/* Guest callee that clobbers callee-saved regs then rets normally:
+ * dispatch must restore them (device #68: dest wstring this kept in
+ * a callee-saved reg across the extract sequence arrived rcx=0x40). */
+void L_000144494c50(void *cpu) {
+  unsigned long long *g = (unsigned long long *)cpu;
+  g[3] = 0x40; g[6] = 0x40; g[7] = 0x40; g[12] = 0x40;
+  *(unsigned long long *)((char *)cpu + 184 + 6 * 16) = 0x40;
+  g[16] = *(unsigned long long *)g[4]; g[4] += 8; /* ret */
+}
+/* Guest callee that falls through without ret: dispatch must pop
+ * the return address instead of leaking rsp into caller frame. */
+void L_000144494c60(void *cpu) {
+  unsigned long long *g = (unsigned long long *)cpu;
+  g[7] = 0x40;
+}
 void sub_144492134(void *cpu) {
   RECOMP_TODO(div);
-  dispatch(cpu, 0x144494c50ULL); /* supplement symbol via self handle */
+  {
+    unsigned long long *g = (unsigned long long *)cpu;
+    unsigned long long rsp0 = g[4];
+    g[3] = 0x1111; g[6] = 0x2222; g[7] = 0x3333; g[12] = 0x4444;
+    *(unsigned long long *)((char *)cpu + 184 + 6 * 16) = 0x5555;
+    dispatch(cpu, 0x144494c50ULL); /* supplement symbol via self handle */
+    if (g[3] != 0x1111 || g[6] != 0x2222 || g[7] != 0x3333 ||
+        g[12] != 0x4444) __builtin_trap();
+    if (*(unsigned long long *)((char *)cpu + 184 + 6 * 16) != 0x5555)
+      __builtin_trap();
+    if (g[4] != rsp0 + 8) __builtin_trap();
+    /* fallthrough callee */
+    g[4] -= 8; *(unsigned long long *)g[4] = 0x144492210ULL;
+    dispatch(cpu, 0x144494c60ULL);
+    if (g[7] != 0x3333 || g[4] != rsp0 + 8 || g[16] != 0x144492210ULL)
+      __builtin_trap();
+  }
   /* Import call frame: generated call pushes return address; the
    * shim callee must pop it and preserve callee-saved rbx. Leaking
    * rsp by 8/import shifted epilogue pops on device (rbx=0 fault). */
@@ -98,5 +128,7 @@ assert 'entry_log_tail' in s and 'abort_reason' in s, s
 print('link_entry mock OK', s['entry_candidates'])
 PY
 
+grep -q 'callee_saved_restore dispatch #0 target=0x144494c50 rbx 0x40->0x1111' "$TMP/out.txt"
+grep -q 'fallthrough_return dispatch #1 target=0x144494c60' "$TMP/out.txt"
 grep -q 'VERDICT link_rc=0' "$TMP/out.txt"
 grep -q 'entry trace tail' "$TMP/out.txt"
