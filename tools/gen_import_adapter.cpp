@@ -72,6 +72,10 @@ extern "C" void recomp_call_import(void *cpu_ptr, int index) {
   std::memcpy(ctx.gpr, cpu->gpr, sizeof ctx.gpr);
   for (int i = 0; i < 16; i++) std::memcpy(ctx.ymm[i], cpu->xmm[i], 16);
   ctx.rip = cpu->rip;
+  ctx.image_base = 0x140000000ULL;  // pinned exe preferred base (delta 0);
+                                    // shims resolving guest VAs to RVAs
+                                    // (initterm, ImageDirectoryEntryToData)
+                                    // silently skipped everything at 0
   ctx.mem = nullptr;
   ctx.identity_mem = true;  // guest_write must reach real VAs
   ctx.mem_size = (size_t)(1ULL << 48);  // identity: stack/image/host VAs

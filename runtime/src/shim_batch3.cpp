@@ -1696,8 +1696,25 @@ void s_command_line_to_argv_w(GuestCtx& c) {  // (cmdline, argcOut)
     at += (w.size() + 1) * 2;
   }
   guest_write(c, table + argv.size() * 8, (uint64_t)0);
+  // argc out-param is int*: write exactly 4 bytes (adjacent locals
+  // are the caller's). Device #994: argc=1 logged yet the guest
+  // option scan ran over 103 stack slots with a null first entry,
+  // so log the table/out addresses and the out slot readback --
+  // one run settles whether the caller used this table/argc at all
+  // or built its scan range from a clobbered register/local.
+  uint64_t out_before = 0;
+  if (c.gpr[RDX]) guest_read(c, c.gpr[RDX], out_before);
   if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (int32_t)argv.size());
-  std::fprintf(stderr, "checkpoint argv argc=%zu argv0=%s\n", argv.size(), argv[0].c_str());
+  uint64_t out_after = 0;
+  if (c.gpr[RDX]) guest_read(c, c.gpr[RDX], out_after);
+  std::fprintf(stderr,
+               "checkpoint argv argc=%zu argv0=%s table=0x%llx "
+               "argc_out=0x%llx out_before=0x%llx out_after=0x%llx\n",
+               argv.size(), argv[0].c_str(),
+               (unsigned long long)table,
+               (unsigned long long)c.gpr[RDX],
+               (unsigned long long)out_before,
+               (unsigned long long)out_after);
   c.gpr[RAX] = table;
 }
 void s_drag_accept_files(GuestCtx& c) { c.gpr[RAX] = 0; }

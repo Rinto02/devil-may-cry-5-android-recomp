@@ -325,11 +325,21 @@ int main() {
     CHECK(((uint16_t*)(uintptr_t)cmd)[0]=='"');
     static uint16_t in[64]; const char* src="\"C:\\\\Games\\\\DevilMayCry5.exe\" -dx11 \"a b\"";
     for(int i=0;;i++){ in[i]=(uint16_t)src[i]; if(!src[i]) break; }
-    int32_t argc=0;
+    // argc slot with stale upper bytes (dispatch #994 shape): the
+    // shim writes the int32 count only, table is null-terminated,
+    // and every entry in [0,argc) is non-null for the guest scan.
+    uint64_t argc_slot=0xdeadbeef00000067ULL;
     ShimFn av=find_shim("shell32.dll","CommandLineToArgvW"); CHECK(av!=nullptr);
-    id.gpr[RCX]=(uint64_t)(uintptr_t)in; id.gpr[RDX]=(uint64_t)(uintptr_t)&argc;
+    id.gpr[RCX]=(uint64_t)(uintptr_t)in; id.gpr[RDX]=(uint64_t)(uintptr_t)&argc_slot;
     av(id); uint64_t table=id.gpr[RAX];
-    CHECK(table!=0 && argc==3);
+    CHECK(table!=0 && (int32_t)argc_slot==3);
+    CHECK((argc_slot>>32)==0xdeadbeefULL);  // adjacent bytes untouched
+    for (int i=0;i<3;i++) {
+      uint64_t e=0; std::memcpy(&e,(void*)(uintptr_t)(table+i*8),8);
+      CHECK(e!=0 && ((uint16_t*)(uintptr_t)e)[0]!=0);
+    }
+    uint64_t term=1; std::memcpy(&term,(void*)(uintptr_t)(table+24),8);
+    CHECK(term==0);
     uint64_t a1=0; std::memcpy(&a1,(void*)(uintptr_t)(table+8),8);
     CHECK(a1 && ((uint16_t*)(uintptr_t)a1)[0]=='-');
   }

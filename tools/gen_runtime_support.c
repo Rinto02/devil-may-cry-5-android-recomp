@@ -257,6 +257,31 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * Stamp the dispatch target; the import adapter overwrites it
      * with the return address on normal shim return. */
     g[16] = target;
+    /* Device #994: argv argc=1 correct, yet the wide option scan
+     * 0x1424a3f00 ran rcx=stack rdx=rcx+0x338 (103 entries, first
+     * null, rsi=103, rbp=rcx). Dump the scan range + return address
+     * so one run names the caller call site and whether the range
+     * is the argv table, a caller vector, or a clobbered count. */
+    if (target == 0x1424a3f00ULL) {
+        uint64_t begin = g[1], end = g[2];
+        fprintf(stderr,
+                "checkpoint argv_scan #%lu ret=0x%llx begin=0x%llx "
+                "end=0x%llx count=%lld rbx=0x%llx rbp=0x%llx "
+                "rsi=0x%llx rdi=0x%llx r15=0x%llx entries:",
+                dispatch_no, (unsigned long long)ret_addr,
+                (unsigned long long)begin, (unsigned long long)end,
+                (long long)((int64_t)(end - begin) / 8),
+                (unsigned long long)g[3], (unsigned long long)g[5],
+                (unsigned long long)g[6], (unsigned long long)g[7],
+                (unsigned long long)g[15]);
+        for (int i = 0; i < 8 && begin + i * 8 < end; i++) {
+            uint64_t v = 0;
+            memcpy(&v, (void *)(uintptr_t)(begin + i * 8), 8);
+            fprintf(stderr, " [%d]=0x%llx", i, (unsigned long long)v);
+        }
+        fprintf(stderr, "\n");
+        fflush(stderr);
+    }
     if (dispatch_no < 256)
         fprintf(stderr,
                 "checkpoint dispatch_regs %s #%lu target=0x%llx "
