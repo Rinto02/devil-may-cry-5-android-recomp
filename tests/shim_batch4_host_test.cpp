@@ -343,6 +343,49 @@ int main() {
   CHECK(audio_buffered_frames() >= ring_before + 480);
   CHECK(com_call(source,22)==0);  // Start
   CHECK(com_call(source,2)==0);   // Release
+  // Deeper audio-init category (same Term fault after WASAPI batch):
+  // Activate IAudioClient3, real property-store values, DirectSound8
+  // CoCreate + buffer, avrt MMCSS.
+  put_guid(G2,0x7ED4EE07,0x8E67,0x4CD4,{0x8C,0x1A,0x2B,0x7A,0x59,0x87,0xA4,0x2A});
+  stack(0,PP); guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(device,3,G2,0x17,0)==0);  // Activate IAudioClient3
+  uint64_t client3=0; guest_read(ctx,PP,client3); CHECK(client3!=0);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(device,4,0,PP)==0);  // OpenPropertyStore
+  uint64_t props=0; guest_read(ctx,PP,props); CHECK(props!=0);
+  uint32_t pcount=0; guest_write(ctx,PP,(uint32_t)0);
+  CHECK(com_call(props,3,PP)==0); guest_read(ctx,PP,pcount); CHECK(pcount==3);
+  CHECK(com_call(props,4,0,G1)==0);  // GetAt(0) friendly-name key
+  std::memset(ctx.mem+BUF,0,64);
+  CHECK(com_call(props,5,G1,BUF)==0);  // GetValue -> VT_LPWSTR
+  uint16_t vt=0; guest_read(ctx,BUF,vt); CHECK(vt==31);
+  uint64_t name_at=0; guest_read(ctx,BUF+8,name_at); CHECK(name_at!=0);
+  CHECK(com_call(props,4,1,G1)==0);  // GetAt(1) device-format key
+  std::memset(ctx.mem+BUF,0,64);
+  CHECK(com_call(props,5,G1,BUF)==0);  // GetValue -> VT_BLOB format
+  guest_read(ctx,BUF,vt); CHECK(vt==65);
+  uint32_t blob_cb=0; guest_read(ctx,BUF+8,blob_cb); CHECK(blob_cb==40);
+  uint64_t blob_at=0; guest_read(ctx,BUF+16,blob_at); CHECK(blob_at!=0);
+  uint16_t blob_tag=0; guest_read(ctx,blob_at,blob_tag); CHECK(blob_tag==0xFFFE);
+  put_guid(G1,0x3901CC3F,0x84B5,0x4FA4,{0xBA,0x35,0xAA,0x81,0x72,0xB8,0xA0,0x9B});
+  put_guid(G2,0xC50A7E93,0xF395,0x4834,{0x9E,0xFA,0x9D,0x58,0x66,0xB4,0x3D,0x03});
+  guest_write(ctx,PP,(uint64_t)0); stack(0,PP);
+  CHECK(call("ole32.dll","CoCreateInstance",G1,0,1,G2)==0);
+  uint64_t ds=0; guest_read(ctx,PP,ds); CHECK(ds!=0);
+  CHECK(com_call(ds,10)==0);  // IDirectSound8::Initialize
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(ds,3,0,PP,0)==0);  // CreateSoundBuffer
+  uint64_t dsbuf=0; guest_read(ctx,PP,dsbuf); CHECK(dsbuf!=0);
+  guest_write(ctx,PP,(uint64_t)0); stack(0,0); stack(1,0); stack(2,0);
+  CHECK(com_call(dsbuf,11,0,65536,PP)==0);  // Lock
+  uint64_t lock_at=0; guest_read(ctx,PP,lock_at); CHECK(lock_at!=0);
+  guest_write(ctx,PP,(uint32_t)0xdead);
+  CHECK(call("avrt.dll","AvSetMmThreadCharacteristicsW",A,PP)!=0);
+  uint32_t mmcss_idx=0xdead; guest_read(ctx,PP,mmcss_idx); CHECK(mmcss_idx==0);
+  CHECK(call("avrt.dll","AvRevertMmThreadCharacteristics",0xA0001)==1);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(call("dsound.dll","DirectSoundCreate8",0,PP,0)==0);
+  uint64_t ds2=0; guest_read(ctx,PP,ds2); CHECK(ds2!=0);
   std::printf("shim_batch4: %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }

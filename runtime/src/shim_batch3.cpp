@@ -378,7 +378,8 @@ const char* const kKnownModules[] = {
       "dbghelp.dll", "setupapi.dll", "hid.dll", "mfplat.dll",
       "mfreadwrite.dll", "xinput1_3.dll", "dinput8.dll", "imm32.dll",
       "iphlpapi.dll", "amd_ags_x64.dll", "ntdll.dll", "xaudio2_9.dll",
-      "xaudio2_8.dll", "xaudio2_7.dll", "mmdevapi.dll"};
+      "xaudio2_8.dll", "xaudio2_7.dll", "mmdevapi.dll",
+      "dsound.dll", "avrt.dll"};
 bool known_module(const std::string& lower_name) {
   if (lower_name.rfind("api-ms-win-", 0) == 0 ||
       lower_name.rfind("ext-ms-win-", 0) == 0) return true;
@@ -414,12 +415,17 @@ std::string module_leaf(std::string name) {
 void load_library_impl(GuestCtx& c, const std::string& raw) {
   std::string leaf = module_leaf(raw);
   if (!known_module(leaf)) {
+    std::fprintf(stderr, "checkpoint module LoadLibrary %s NOT_FOUND\n",
+                 leaf.c_str());
     set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return;
   }
   c.gpr[RAX] = module_base(leaf);
   module_registry()[c.gpr[RAX]] = leaf;
   static unsigned long logs = 0;
-  if (logs++ < 64)
+  bool audio_mod = leaf.find("xaudio") != std::string::npos ||
+                   leaf == "dsound.dll" || leaf == "avrt.dll" ||
+                   leaf == "mmdevapi.dll";
+  if (audio_mod || logs++ < 64)
     if (leaf == "steam_api64.dll") {
       // Presence only: the real DLL entry is never executed (it
       // crashed the lazy-JIT route); SteamAPI_* stay offline shims.
@@ -491,7 +497,12 @@ void s_get_proc_address(GuestCtx& c) {  // (module, nameOrOrdinal)
                   : nullptr;
   if (!fn) fn = find_shim_by_name(name.c_str());
   static unsigned long logs = 0;
-  if (logs++ < 64)
+  bool audio_mod = module.find("xaudio") != std::string::npos ||
+                   module == "dsound.dll" || module == "avrt.dll" ||
+                   module == "mmdevapi.dll" ||
+                   name.find("Audio") != std::string::npos ||
+                   name.find("AvSet") != std::string::npos;
+  if (audio_mod || !fn || logs++ < 64)
     std::fprintf(stderr,
                  "checkpoint module GetProcAddress %s!%s module=0x%llx %s\n",
                  module.c_str(), name.c_str(),
@@ -2451,7 +2462,11 @@ void s_conc_throw(GuestCtx& c) { throw GuestExit{3}; }
 // ---- OLE / SHELL / misc small DLLs ----
 static int g_co_init_count = 0;
 void s_co_initialize_ex(GuestCtx& c) {
-  c.gpr[RAX] = g_co_init_count++ == 0 ? 0 : 1;  // S_OK / S_FALSE
+  uint32_t n = g_co_init_count++;
+  if (n < 8)
+    std::fprintf(stderr, "checkpoint CoInitializeEx coinit=0x%llx count=%u hr=%u\n",
+                 (unsigned long long)c.gpr[RDX], n, n == 0 ? 0u : 1u);
+  c.gpr[RAX] = n == 0 ? 0 : 1;  // S_OK / S_FALSE
 }
 void s_co_uninitialize(GuestCtx& c) {
   if (g_co_init_count > 0) g_co_init_count--;
@@ -2462,12 +2477,14 @@ void s_co_create_guid(GuestCtx& c) {
   static std::atomic<uint64_t> counter{0};
   uint64_t n = ++counter;
   uint64_t seed = (uint64_t)std::time(nullptr) * 2654435761ull ^ n * 40503ull;
+  uint8_t guid[16];
   for (int i = 0; i < 16; i++) {
     seed = seed * 6364136223846793005ull + 1442695040888963407ull;
-    c.mem[c.gpr[RCX] + i] = (uint8_t)(seed >> 56);
+    guid[i] = (uint8_t)(seed >> 56);
   }
-  c.mem[c.gpr[RCX] + 7] = (c.mem[c.gpr[RCX] + 7] & 0x0F) | 0x40;  // version 4
-  c.mem[c.gpr[RCX] + 8] = (c.mem[c.gpr[RCX] + 8] & 0x3F) | 0x80;  // variant
+  guid[7] = (guid[7] & 0x0F) | 0x40;  // version 4
+  guid[8] = (guid[8] & 0x3F) | 0x80;  // variant
+  for (int i = 0; i < 16; i++) guest_write(c, c.gpr[RCX] + i, guid[i]);
   c.gpr[RAX] = 0;
 }
 const char* folder_path_for(uint32_t csidl) {

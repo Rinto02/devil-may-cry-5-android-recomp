@@ -937,13 +937,50 @@ AGUID(kIidEndpointVolume,0x5CDF2C82,0x841E,0x4546,0x97,0x22,0x0C,0xF7,0x40,0x78,
 AGUID(kClsidXAudio2,0x5A508685,0xA254,0x4FBA,0x9B,0x82,0x9A,0x24,0xB0,0x03,0x06,0xAF);
 AGUID(kIidXAudio2,0x8BCF1F58,0x9FE7,0x4583,0x8A,0xC6,0xE2,0xAD,0xC4,0x65,0xC8,0xBB);
 AGUID(kIidUnknownA,0,0,0,0xC0,0,0,0,0,0,0,0x46);
+AGUID(kIidAudioClient2,0x726778CD,0xF60A,0x4EDA,0x82,0xDE,0xE4,0x76,0x10,0xCD,0x78,0xAA);
+AGUID(kIidAudioClient3,0x7ED4EE07,0x8E67,0x4CD4,0x8C,0x1A,0x2B,0x7A,0x59,0x87,0xA4,0x2A);
+AGUID(kIidStreamVolume,0x93014887,0x242D,0x4068,0x8A,0x15,0xCF,0x5E,0x93,0xB9,0x0F,0xE3);
+AGUID(kIidSessionControl2,0xBFB7FF88,0x7239,0x4FC9,0x8F,0xA2,0x07,0xC9,0x50,0xBE,0x9C,0x6D);
+AGUID(kClsidDirectSound8,0x3901CC3F,0x84B5,0x4FA4,0xBA,0x35,0xAA,0x81,0x72,0xB8,0xA0,0x9B);
+AGUID(kIidDirectSound8,0xC50A7E93,0xF395,0x4834,0x9E,0xFA,0x9D,0x58,0x66,0xB4,0x3D,0x03);
 #undef AGUID
 enum AKind : uint32_t { kADead=0, kAEnum, kAColl, kADevice, kAClient,
   kARender, kACapture, kAPropStore, kAClock, kASimpleVol, kASession,
-  kAEndpointVol, kAXAudio2, kAXSource, kAXMaster, kAXSubmix };
+  kAEndpointVol, kAXAudio2, kAXSource, kAXMaster, kAXSubmix, kADSound, kADSBuffer };
 constexpr uint64_t kAudioComBase = 0x7FF180000000ull;  // in 7FF1..7FF3 routable range, clear of DX slots
 constexpr int kASlots = 64;
 std::atomic<uint64_t> g_audio_frames_submitted{0};
+// Audio-init milestone counters: same Wwise Term fault recurred after
+// the WASAPI batch (dispatch 12200857, [this+0x68] still null), so the
+// next tail/grep must name exactly how far init got. Every milestone
+// prints one audio_summary line; grep 'audio_summary|CoCreateInstance'
+// in entry.log separates never-reached from reached-but-failed.
+struct AudioCounters {
+  std::atomic<uint32_t> cocreate{0}, cocreate_ok{0}, endpoint{0},
+      activate_ok{0}, activate_fail{0}, mix_format{0}, is_format{0},
+      initialize{0}, get_service_ok{0}, get_service_fail{0},
+      xaudio2_create{0}, dsound_create{0}, avrt{0}, prop_value{0};
+};
+AudioCounters g_ac;
+void audio_summary(const char* why) {
+  std::fprintf(stderr,
+    "checkpoint audio_summary why=%s cocreate=%u ok=%u endpoint=%u "
+    "activate_ok=%u activate_fail=%u mix=%u isfmt=%u init=%u "
+    "svc_ok=%u svc_fail=%u xaudio2=%u dsound=%u avrt=%u prop=%u\n",
+    why, g_ac.cocreate.load(), g_ac.cocreate_ok.load(),
+    g_ac.endpoint.load(), g_ac.activate_ok.load(),
+    g_ac.activate_fail.load(), g_ac.mix_format.load(),
+    g_ac.is_format.load(), g_ac.initialize.load(),
+    g_ac.get_service_ok.load(), g_ac.get_service_fail.load(),
+    g_ac.xaudio2_create.load(), g_ac.dsound_create.load(),
+    g_ac.avrt.load(), g_ac.prop_value.load());
+}
+void log_guid(const char* what, const AGuid& g) {
+  std::fprintf(stderr,
+    "checkpoint audio %s guid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
+    what, g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3],
+    g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+}
 uint32_t afield(GuestCtx& c, uint64_t o, uint64_t off) {
   uint32_t v = 0; guest_read(c, o + off, v); return v;
 }
@@ -1008,6 +1045,7 @@ const AGuid* akind_iid(AKind k) {
     case kASession: return &kIidSessionControl;
     case kAEndpointVol: return &kIidEndpointVolume;
     case kAXAudio2: return &kIidXAudio2;
+    case kADSound: return &kIidDirectSound8;
     default: return &kIidUnknownA;
   }
 }
@@ -1141,14 +1179,17 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
     if (!c.gpr[RDX] || !c.gpr[8] || !guest_read(c, c.gpr[RDX], g)) {
       ret(c, 0x80070057ull); return;
     }
-    if (aguid_eq(g, kIidUnknownA) || aguid_eq(g, *akind_iid(kind))) {
+    if (aguid_eq(g, kIidUnknownA) || aguid_eq(g, *akind_iid(kind)) ||
+        (kind == kAClient && (aguid_eq(g, kIidAudioClient2) ||
+                              aguid_eq(g, kIidAudioClient3))) ||
+        (kind == kASession && aguid_eq(g, kIidSessionControl2))) {
       aset(c, self, 8, afield(c, self, 8) + 1);
       awrite_out(c, c.gpr[8], self, "audio QI ppv");
       ret(c, 0); return;
     }
     awrite_out(c, c.gpr[8], 0, "audio QI ppv");
-    std::fprintf(stderr, "checkpoint audio QI E_NOINTERFACE kind=%u iid=%08x-%04x-%04x\n",
-                 kind, g.d1, g.d2, g.d3);
+    std::fprintf(stderr, "checkpoint audio QI E_NOINTERFACE kind=%u\n", kind);
+    log_guid("QI iid", g);
     ret(c, 0x80004002ull); return;
   }
   if (slot == 1) { uint32_t r = afield(c, self, 8) + 1; aset(c, self, 8, r); ret(c, r); return; }
@@ -1167,8 +1208,14 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
   };
   switch (kind) {
     case kAEnum:
-      if (slot == 3) return make_out(kAColl, sarg(c, 0), "EnumAudioEndpoints pp");
-      if (slot == 4) return make_out(kADevice, c.gpr[9], "GetDefaultAudioEndpoint pp");
+      if (slot == 3) { g_ac.endpoint++;
+        std::fprintf(stderr, "checkpoint audio EnumAudioEndpoints flow=%llu mask=0x%llx\n",
+                     (unsigned long long)c.gpr[RDX], (unsigned long long)c.gpr[8]);
+        return make_out(kAColl, sarg(c, 0), "EnumAudioEndpoints pp"); }
+      if (slot == 4) { g_ac.endpoint++;
+        std::fprintf(stderr, "checkpoint audio GetDefaultAudioEndpoint flow=%llu role=%llu\n",
+                     (unsigned long long)c.gpr[RDX], (unsigned long long)c.gpr[8]);
+        return make_out(kADevice, c.gpr[9], "GetDefaultAudioEndpoint pp"); }
       if (slot == 5) return make_out(kADevice, c.gpr[8], "GetDevice pp");
       if (slot == 6 || slot == 7) { ret(c, 0); return; }  // notification cb
       break;
@@ -1184,14 +1231,19 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
         AGuid g{};
         if (!guest_read(c, c.gpr[RDX], g)) { ret(c, 0x80070057ull); return; }
         AKind k = kADead;
-        if (aguid_eq(g, kIidAudioClient)) k = kAClient;
+        if (aguid_eq(g, kIidAudioClient) || aguid_eq(g, kIidAudioClient2) ||
+            aguid_eq(g, kIidAudioClient3)) k = kAClient;
         else if (aguid_eq(g, kIidEndpointVolume)) k = kAEndpointVol;
         else if (aguid_eq(g, kIidSessionControl)) k = kASession;
         if (k == kADead) {
+          g_ac.activate_fail++;
           awrite_out(c, sarg(c, 0), 0, "Activate pp");
-          std::fprintf(stderr, "checkpoint audio Activate E_NOINTERFACE iid=%08x-%04x-%04x\n", g.d1, g.d2, g.d3);
+          log_guid("Activate E_NOINTERFACE iid", g);
+          audio_summary("activate_fail");
           ret(c, 0x80004002ull); return;
         }
+        g_ac.activate_ok++;
+        log_guid("Activate ok iid", g);
         return make_out(k, sarg(c, 0), "Activate pp");
       }
       if (slot == 4) return make_out(kAPropStore, c.gpr[8], "OpenPropertyStore pp");
@@ -1205,20 +1257,81 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
       }
       if (slot == 6) { guest_write(c, c.gpr[RDX], (uint32_t)1); ret(c, 0); return; }  // DEVICE_STATE_ACTIVE
       break;
-    case kAPropStore:
-      if (slot == 3) { guest_write(c, c.gpr[RDX], (uint32_t)0); ret(c, 0); return; }
-      if (slot == 5) {  // GetValue(key, pv): VT_EMPTY, honest no-property
-        if (guest_range(c, c.gpr[8], 24)) std::memset(guest_ptr(c, c.gpr[8]), 0, 24);
+    case kAPropStore: {
+      // Real endpoint properties: VT_EMPTY for everything can make
+      // Wwise reject the device (no format/friendly name) before the
+      // sink object at +0x68 is ever stored.
+      struct PKey { AGuid fmt; uint32_t pid; };
+      static const PKey kKeys[3] = {
+        {{0xA45C254E,0xDF1C,0x4EFD,{0x80,0x20,0x67,0xD1,0x46,0xA8,0x50,0xE0}}, 14},  // FriendlyName
+        {{0xF19F064D,0x082C,0x4E27,{0xBC,0x73,0x68,0x82,0xA1,0xBB,0x8E,0x4C}}, 0},   // DeviceFormat
+        {{0x1DA5D803,0xD492,0x4EDD,{0x8C,0x23,0xE0,0xC0,0xFF,0xEE,0x7F,0x0E}}, 0},   // FormFactor
+      };
+      if (slot == 3) { guest_write(c, c.gpr[RDX], (uint32_t)3); ret(c, 0); return; }
+      if (slot == 4) {  // GetAt(index, pkey)
+        uint32_t i = (uint32_t)c.gpr[RDX];
+        if (i >= 3 || !guest_range(c, c.gpr[8], 20)) { ret(c, 0x80070057ull); return; }
+        std::memcpy(guest_ptr(c, c.gpr[8]), &kKeys[i].fmt, 16);
+        guest_write(c, c.gpr[8] + 16, kKeys[i].pid);
+        ret(c, 0); return;
+      }
+      if (slot == 5) {  // GetValue(key, pv)
+        g_ac.prop_value++;
+        AGuid fmt{}; uint32_t pid = 0;
+        guest_read(c, c.gpr[RDX], fmt); guest_read(c, c.gpr[RDX] + 16, pid);
+        uint64_t pv = c.gpr[8];
+        if (!guest_range(c, pv, 24)) { ret(c, 0x80070057ull); return; }
+        std::memset(guest_ptr(c, pv), 0, 24);
+        log_guid("PropStore GetValue key", fmt);
+        if (aguid_eq(fmt, kKeys[1].fmt)) {  // VT_BLOB WAVEFORMATEXTENSIBLE
+          uint64_t blob = alloc_g(c, 40);
+          if (!blob) { ret(c, 0x80004005ull); return; }
+          guest_write(c, blob, (uint16_t)0xFFFE);
+          guest_write(c, blob + 2, (uint16_t)2);
+          guest_write(c, blob + 4, (uint32_t)48000);
+          guest_write(c, blob + 8, (uint32_t)(48000 * 8));
+          guest_write(c, blob + 12, (uint16_t)8);
+          guest_write(c, blob + 14, (uint16_t)32);
+          guest_write(c, blob + 16, (uint16_t)22);
+          guest_write(c, blob + 18, (uint16_t)32);
+          guest_write(c, blob + 20, (uint32_t)0x3);
+          guest_write(c, blob + 24, (uint32_t)3);
+          guest_write(c, blob + 30, (uint16_t)0x0010);
+          const uint8_t tail[8] = {0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71};
+          for (int i = 0; i < 8; i++) guest_write(c, blob + 32 + i, tail[i]);
+          guest_write(c, pv, (uint16_t)65);        // VT_BLOB
+          guest_write(c, pv + 8, (uint32_t)40);    // cbSize
+          guest_write(c, pv + 16, blob);           // pBlobData
+        } else if (aguid_eq(fmt, kKeys[2].fmt)) {
+          guest_write(c, pv, (uint16_t)19);        // VT_UI4
+          guest_write(c, pv + 8, (uint32_t)1);     // Speakers
+        } else {                                   // friendly-name family
+          const char* name = "Speakers (dmc5rt)";
+          uint64_t at = alloc_g(c, (std::strlen(name) + 1) * 2);
+          if (!at) { ret(c, 0x80004005ull); return; }
+          write_wide_fwd(c, at, name);
+          guest_write(c, pv, (uint16_t)31);        // VT_LPWSTR
+          guest_write(c, pv + 8, at);
+        }
         ret(c, 0); return;
       }
       if (slot == 6 || slot == 7) { ret(c, 0); return; }
       break;
+    }
     case kAClient: {
       if (slot == 3) {  // Initialize(share,flags,hnsBuffer,hnsPeriod,fmt,guid)
         uint32_t ch, rate, bits; bool fl;
         uint64_t fmt = sarg(c, 1);
+        g_ac.initialize++;
         if (fmt && parse_wave_format(c, fmt, ch, rate, bits, fl))
           store_format(c, self, ch, rate, bits, fl);
+        else if (fmt) {
+          uint16_t tag=0, fch=0, fbps=0; uint32_t frate=0;
+          guest_read(c, fmt, tag); guest_read(c, fmt + 2, fch);
+          guest_read(c, fmt + 4, frate); guest_read(c, fmt + 14, fbps);
+          std::fprintf(stderr, "checkpoint audio Initialize fmt-unparsed tag=0x%x ch=%u rate=%u bits=%u (keeping mix format)\n",
+                       tag, fch, frate, fbps);
+        }
         uint64_t hns = c.gpr[9];
         uint32_t frames = hns ? (uint32_t)(hns * afield(c, self, 20) / 10000000ull) : 480;
         if (frames < 128) frames = 128;
@@ -1228,6 +1341,7 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
                      (unsigned long long)c.gpr[RDX], (unsigned long long)c.gpr[8],
                      afield(c, self, 16), afield(c, self, 20), afield(c, self, 24),
                      afield(c, self, 28), frames);
+        audio_summary("initialize");
         ret(c, 0); return;
       }
       if (slot == 4) { guest_write(c, c.gpr[RDX], afield(c, self, 32)); ret(c, 0); return; }
@@ -1237,7 +1351,9 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
         uint32_t ch, rate, bits; bool fl;
         if (sarg(c, 0)) guest_write(c, sarg(c, 0), (uint64_t)0);
         bool ok = parse_wave_format(c, c.gpr[8], ch, rate, bits, fl);
-        std::fprintf(stderr, "checkpoint audio IsFormatSupported ok=%d\n", ok ? 1 : 0);
+        g_ac.is_format++;
+        std::fprintf(stderr, "checkpoint audio IsFormatSupported ok=%d ch=%u rate=%u bits=%u float=%d\n",
+                     ok ? 1 : 0, ok ? ch : 0, ok ? rate : 0, ok ? bits : 0, ok && fl ? 1 : 0);
         ret(c, ok ? 0 : 0x88890008ull); return;  // AUDCLNT_E_UNSUPPORTED_FORMAT
       }
       if (slot == 8) {  // GetMixFormat(ppFormat): float32 stereo extensible
@@ -1257,6 +1373,7 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
         guest_write(c, at + 30, (uint16_t)0x0010);
         const uint8_t tail[8] = {0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71};
         for (int i = 0; i < 8; i++) guest_write(c, at + 32 + i, tail[i]);
+        g_ac.mix_format++;
         awrite_out(c, c.gpr[RDX], at, "GetMixFormat pp");
         ret(c, 0); return;
       }
@@ -1283,12 +1400,18 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
         else if (aguid_eq(g, kIidCaptureClient)) k = kACapture;
         else if (aguid_eq(g, kIidAudioClock)) k = kAClock;
         else if (aguid_eq(g, kIidSimpleVolume)) k = kASimpleVol;
-        else if (aguid_eq(g, kIidSessionControl)) k = kASession;
+        else if (aguid_eq(g, kIidSessionControl) ||
+                 aguid_eq(g, kIidSessionControl2)) k = kASession;
+        else if (aguid_eq(g, kIidStreamVolume)) k = kASimpleVol;
         if (k == kADead) {
+          g_ac.get_service_fail++;
           awrite_out(c, c.gpr[8], 0, "GetService pp");
-          std::fprintf(stderr, "checkpoint audio GetService E_NOINTERFACE iid=%08x-%04x-%04x\n", g.d1, g.d2, g.d3);
+          log_guid("GetService E_NOINTERFACE iid", g);
+          audio_summary("getservice_fail");
           ret(c, 0x80004002ull); return;
         }
+        g_ac.get_service_ok++;
+        log_guid("GetService ok iid", g);
         return make_out(k, c.gpr[8], "GetService pp");
       }
       break;
@@ -1431,6 +1554,24 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
       if (slot >= 4 && slot <= 21) { ret(c, 0); return; }  // voice fx/volume/matrix
       break;
     }
+    case kADSound:
+      if (slot == 3) return make_out(kADSBuffer, c.gpr[8], "CreateSoundBuffer pp");
+      if (slot >= 4 && slot <= 11) { ret(c, 0); return; }  // caps/coop/init
+      break;
+    case kADSBuffer:
+      if (slot == 11) {  // Lock(offset,bytes,pp1,pBytes1,pp2,pBytes2,flags)
+        uint64_t buf = 0; guest_read(c, self + 56, buf);
+        if (!buf) { buf = alloc_g(c, 1 << 20); guest_write(c, self + 56, buf); }
+        if (!buf) { ret(c, 0x80004005ull); return; }
+        awrite_out(c, c.gpr[8], buf, "dsound Lock pp1");
+        if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)65536);
+        uint64_t pp2 = sarg(c, 0), pb2 = sarg(c, 1);
+        if (pp2) guest_write(c, pp2, (uint64_t)0);
+        if (pb2) guest_write(c, pb2, (uint32_t)0);
+        ret(c, 0); return;
+      }
+      if (slot >= 3 && slot <= 20) { ret(c, 0); return; }  // play/stop/unlock/vol
+      break;
     default: break;
   }
   std::fprintf(stderr, "checkpoint audio com E_NOTIMPL kind=%u slot=%d\n", kind, slot);
@@ -1446,28 +1587,86 @@ void s_co_create_instance(GuestCtx& c) {
   AKind kind = kADead;
   if (have_cls && aguid_eq(cls, kClsidMMDeviceEnum)) kind = kAEnum;
   else if (have_cls && aguid_eq(cls, kClsidXAudio2)) kind = kAXAudio2;
+  else if (have_cls && aguid_eq(cls, kClsidDirectSound8)) kind = kADSound;
+  g_ac.cocreate++;
   std::fprintf(stderr,
       "checkpoint CoCreateInstance clsid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x iid=%08x-%04x-%04x ctx=0x%llx kind=%u\n",
       cls.d1, cls.d2, cls.d3, cls.d4[0], cls.d4[1], cls.d4[2], cls.d4[3],
       cls.d4[4], cls.d4[5], cls.d4[6], cls.d4[7], iid.d1, iid.d2, iid.d3,
       (unsigned long long)c.gpr[8], kind);
-  if (kind == kADead || !pp) { ret(c, 0x80040154ull); return; }  // REGDB_E_CLASSNOTREG
-  if (have_iid && !aguid_eq(iid, kIidUnknownA) &&
-      !aguid_eq(iid, *akind_iid(kind))) {
-    ret(c, 0x80004002ull); return;
+  if (kind == kADead || !pp) {
+    audio_summary("cocreate_fail");
+    ret(c, 0x80040154ull); return;  // REGDB_E_CLASSNOTREG
   }
+  // Known CLSID: hand back the object whatever IID was asked; QI on
+  // the object resolves aliases (IAudioClient2/3 etc.). Rejecting an
+  // unlisted IID here is exactly how a sink stays null.
+  (void)have_iid;
   uint64_t o = amake(c, kind);
-  if (!o) { ret(c, 0x80004005ull); return; }
+  if (!o) { audio_summary("cocreate_alloc_fail"); ret(c, 0x80004005ull); return; }
   guest_write(c, pp, o);
+  uint64_t back = 0; guest_read(c, pp, back);
+  g_ac.cocreate_ok++;
+  std::fprintf(stderr, "checkpoint CoCreateInstance ok kind=%u ppv=0x%llx readback=0x%llx\n",
+               kind, (unsigned long long)pp, (unsigned long long)back);
+  audio_summary("cocreate_ok");
   ret(c, 0);
 }
+extern "C" __attribute__((weak)) uint64_t recomp_call_guest_proc(
+    uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+void s_dsound_create(GuestCtx& c) {  // DirectSoundCreate8(guid, pp, unk)
+  g_ac.dsound_create++;
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint64_t)0);
+  uint64_t o = amake(c, kADSound);
+  std::fprintf(stderr, "checkpoint DirectSoundCreate obj=0x%llx\n",
+               (unsigned long long)o);
+  audio_summary("dsound_create");
+  if (!o || !c.gpr[RDX]) { ret(c, 0x80004005ull); return; }
+  guest_write(c, c.gpr[RDX], o);
+  ret(c, 0);
+}
+void s_dsound_enumerate(GuestCtx& c) {  // (callback, context): one device
+  uint64_t cb = c.gpr[RCX];
+  std::fprintf(stderr, "checkpoint DirectSoundEnumerate cb=0x%llx\n",
+               (unsigned long long)cb);
+  if (!cb) { ret(c, 0); return; }
+  // Guest callback via dispatch bridge: (guid=NULL, desc, module, ctx)
+  uint64_t desc = alloc_g(c, 128);
+  if (desc) write_wide_fwd(c, desc, "Speakers (dmc5rt)");
+  bool ok = false;
+  if (GuestFn fn = find_guest_fn(cb)) {
+    uint64_t saved[8], rsp = c.gpr[RSP];
+    static const int kSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
+    for (int i = 0; i < 8; i++) saved[i] = c.gpr[kSaved[i]];
+    c.gpr[RCX] = 0; c.gpr[RDX] = desc; c.gpr[8] = 0;  // r9=context already
+    fn(c);
+    for (int i = 0; i < 8; i++) c.gpr[kSaved[i]] = saved[i];
+    c.gpr[RSP] = rsp;
+    ok = true;
+  } else if (recomp_call_guest_proc) {
+    recomp_call_guest_proc(cb, 0, desc, 0, c.gpr[RDX]);
+    ok = true;
+  }
+  std::fprintf(stderr, "checkpoint DirectSoundEnumerate callback ok=%d\n", ok ? 1 : 0);
+  ret(c, 0);
+}
+void s_avrt_set_characteristics(GuestCtx& c) {  // (taskName, pIndex)
+  g_ac.avrt++;
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)0);
+  std::fprintf(stderr, "checkpoint AvSetMmThreadCharacteristics\n");
+  ret(c, 0xA0001ull);  // MMCSS handle (non-null = success)
+}
+void s_avrt_revert(GuestCtx& c) { ret(c, 1); }
+void s_avrt_set_priority(GuestCtx& c) { ret(c, 1); }
 void s_xaudio2_create(GuestCtx& c) {  // (ppXAudio2, flags, processor)
+  g_ac.xaudio2_create++;
   if (c.gpr[RCX]) guest_write(c, c.gpr[RCX], (uint64_t)0);
   uint64_t o = amake(c, kAXAudio2);
   std::fprintf(stderr, "checkpoint XAudio2Create flags=0x%llx obj=0x%llx\n",
                (unsigned long long)c.gpr[RDX], (unsigned long long)o);
   if (!o || !c.gpr[RCX]) { ret(c, 0x80004005ull); return; }
   guest_write(c, c.gpr[RCX], o);
+  audio_summary("xaudio2_create");
   ret(c, 0);
 }
 void s_prop_variant_clear(GuestCtx& c) {
@@ -1654,6 +1853,14 @@ void register_batch4_shims() {
   register_shim("xaudio2_9.dll", "XAudio2Create", s_xaudio2_create);
   register_shim("xaudio2_8.dll", "XAudio2Create", s_xaudio2_create);
   register_shim("xaudio2_7.dll", "XAudio2Create", s_xaudio2_create);
+  register_shim("dsound.dll", "DirectSoundCreate8", s_dsound_create);
+  register_shim("dsound.dll", "DirectSoundCreate", s_dsound_create);
+  register_shim("dsound.dll", "DirectSoundEnumerateW", s_dsound_enumerate);
+  register_shim("dsound.dll", "DirectSoundEnumerateA", s_dsound_enumerate);
+  register_shim("avrt.dll", "AvSetMmThreadCharacteristicsW", s_avrt_set_characteristics);
+  register_shim("avrt.dll", "AvSetMmThreadCharacteristicsA", s_avrt_set_characteristics);
+  register_shim("avrt.dll", "AvRevertMmThreadCharacteristics", s_avrt_revert);
+  register_shim("avrt.dll", "AvSetMmThreadPriority", s_avrt_set_priority);
   register_shim("ole32.dll", "PropVariantClear", s_prop_variant_clear);
   register_shim("ole32.dll", "CoInitializeSecurity", s_s_ok);
   register_shim("ole32.dll", "CoSetProxyBlanket", s_s_ok);
