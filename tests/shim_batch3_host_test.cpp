@@ -813,6 +813,17 @@ int main() {
     CHECK(!guest_range(ic, 0, 8));
     CHECK(!guest_range(ic, 0x1c, 304));  // misrouted format enum as desc ptr
     CHECK(!guest_range(ic, 0xffff, 8));
+    // Untagging: guest sign-bit tagged-pointer idiom (mask
+    // 0x7fffffffffffffff, fault dispatch 11949796) requires
+    // guest-visible host ptrs with top byte zero / sign clear.
+    CHECK(guest_untag(0xb4000077f2c8ac90ull) == 0x0077f2c8ac90ull);
+    CHECK((guest_untag(0xb4000077f2c8ac90ull) & 0x7fffffffffffffffull) ==
+          guest_untag(0xb4000077f2c8ac90ull));
+    ShimFn imalloc = find_shim("api-ms-win-crt-heap-l1-1-0.dll", "malloc");
+    CHECK(imalloc != nullptr);
+    ic.gpr[RCX] = 64; imalloc(ic);
+    CHECK(ic.gpr[RAX] != 0 && (ic.gpr[RAX] >> 56) == 0 &&
+          (int64_t)ic.gpr[RAX] > 0);  // untagged, sign clear
     // Real identity D3D11CreateDevice: stack/outs on host heap.
     static uint64_t istack[32]; static uint64_t iout[4];
     static uint32_t ilevel = 0xb000;

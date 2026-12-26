@@ -68,7 +68,7 @@ static void ensure_tls_slot(void) {
     if (!block) return;
     memcpy(block, recomp_tls_template, recomp_tls_template_size);
     if (!recomp_guest_tls[0])
-        recomp_guest_tls[0] = (uint64_t)(uintptr_t)block;
+        recomp_guest_tls[0] = (uint64_t)(uintptr_t)block & 0x00FFFFFFFFFFFFFFull; /* untag */
     else
         free(block);
     fprintf(stderr, "checkpoint tls slot0=0x%llx size=%u\n",

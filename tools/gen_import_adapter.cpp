@@ -220,7 +220,8 @@ uint64_t call_guest_va(uint64_t va, uint64_t rcx, uint64_t rdx,
   uint8_t *stack = (uint8_t *)std::calloc(1, 1 << 20);
   if (!stack) return 0;
   GenCpu cpu{};
-  uint64_t rsp = (uint64_t)(uintptr_t)(stack + (1 << 20)) - 0x28;
+  uint64_t rsp = ((uint64_t)(uintptr_t)(stack + (1 << 20)) &
+                  0x00FFFFFFFFFFFFFFull) - 0x28;  // untag: guest sign-bit ptr idiom
   rsp &= ~0xfull;
   rsp -= 8;
   *(uint64_t *)(uintptr_t)rsp = 0x7f2000000000ULL;  // EXIT_SENTINEL

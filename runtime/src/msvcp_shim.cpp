@@ -47,7 +47,7 @@ uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
   if (!size) return 0;
   if (c.identity_mem) {  // guest VA == host VA: host heap is guest heap
     void* p = std::calloc(1, (size_t)size + 256);  // zero slack: field/slot over-read stays in-object
-    return (uint64_t)(uintptr_t)p;
+    return guest_untag((uint64_t)(uintptr_t)p);
   }
   if (!c.mem) return 0;
   if (!c.bump) c.bump = 0x100000;

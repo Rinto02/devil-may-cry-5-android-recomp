@@ -231,7 +231,7 @@ int main(int argc, char **argv) {
         static unsigned char stack[1 << 20];
         /* CPU layout: rax,rcx,rdx,rbx,rsp,... rsp at offset 32.
          * Guest stack grows down from a real host buffer. */
-        *(uint64_t *)(cpu + 32) = (uint64_t)(stack + sizeof stack - 64);
+        *(uint64_t *)(cpu + 32) = (uint64_t)(stack + sizeof stack - 64) & 0x00FFFFFFFFFFFFFFull;
         printf("checkpoint entry_call=attempt rsp=guest-stack\n");
         fflush(stdout);
         int (*run_entry)(void *, void *) =

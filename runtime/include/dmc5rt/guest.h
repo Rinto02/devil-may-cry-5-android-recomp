@@ -40,8 +40,21 @@ inline bool guest_range(const GuestCtx& c, uint64_t a, size_t n) {
   if (c.identity_mem) return a >= 0x10000 && a + n >= a;
   return c.mem && a < c.mem_size && n <= c.mem_size - a;
 }
+// Guest-visible host pointers must look like Windows user pointers:
+// top byte zero, sign bit clear. Bionic calloc returns Android
+// tagged heap pointers (0xb400..., top byte = tag, sign bit set);
+// guest code uses the sign bit as its own flag in refcounted/
+// tagged-pointer slots (device fault dispatch 11949796: caller
+// 0x14172ebb2 masks slot ptr with 0x7fffffffffffffff, cmpxchg
+// old value 1, release 0x1424afb40 reads [rcx+8] with rcx=1;
+// fault rbx=0x3400006e154cac90 is a 0xb4 stack ptr after guest
+// sign-masking). Untag every host pointer handed to the guest;
+// TBI dereferences the canonical form identically.
+inline uint64_t guest_untag(uint64_t a) {
+  return a & 0x00FFFFFFFFFFFFFFull;
+}
 inline uint8_t* guest_ptr(const GuestCtx& c, uint64_t a) {
-  return c.mem ? c.mem + a : (uint8_t*)(uintptr_t)a;
+  return c.mem ? c.mem + a : (uint8_t*)(uintptr_t)guest_untag(a);
 }
 // Identity mode: guest_range cannot know what is mapped, so a shim
 // scanning an unterminated guest buffer (wcsstr/strchr/unit_len after
