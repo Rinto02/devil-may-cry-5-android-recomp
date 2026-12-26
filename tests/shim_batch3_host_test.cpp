@@ -709,9 +709,33 @@ int main() {
     CHECK(get_parent_ok(dxdev1, {0x50c83a1c,0xe072,0x4c48,{0x87,0xb0,0x36,0x30,0xfa,0x36,0xa6,0xd0}}));
     CHECK(get_parent_ok(dxdev1, {0,0,0,{0xc0,0,0,0,0,0,0,0x46}}));
     CHECK(get_parent_ok(dxdev1, {0x68685066,0xfc4d,0x4c6d,{0x92,0x50,0xd6,0x36,0x0b,0xbd,0x9c,0x2c}}));
-    CHECK(get_parent_ok(dxdev1, {0xdeadbeef,0x1234,0x5678,{1,2,3,4,5,6,7,8}}));
     uint64_t fac4 = 0; guest_read(ctx, F, fac4);
     CHECK(com_call(fac4, 13) == 1);  // parent really is a factory (IsCurrent)
+    // Adapter-desc fault: guest asked GetParent for the ADAPTER but
+    // got a factory object; adapter GetDesc landed in factory
+    // MakeWindowAssociation, EnumOutputs in EnumAdapters, output
+    // GetDisplayModeList(format=0x1c) in adapter GetDesc -> host
+    // fault writing desc at 0x1c. Parent kind must match the IID.
+    CHECK(get_parent_ok(dxdev1, {0x2411e7e1,0x12ac,0x4ccf,{0xbd,0x14,0x97,0x98,0xe8,0x53,0x4d,0xc0}}));
+    uint64_t padapter = 0; guest_read(ctx, F, padapter);
+    CHECK(padapter != 0);
+    std::memset(ctx.mem + G, 0, 312);
+    CHECK(com_call(padapter, 8, G) == 0);   // adapter GetDesc, not MakeWindowAssociation
+    uint32_t vendor = 0; guest_read(ctx, G + 256, vendor);
+    CHECK(vendor == 0x5143);
+    CHECK(com_call(padapter, 7, 0, F) == 0);  // EnumOutputs -> output
+    uint64_t poutput = 0; guest_read(ctx, F, poutput);
+    CHECK(poutput != 0);
+    guest_write(ctx, E, (uint32_t)1);
+    // GetDisplayModeList(format=28, flags=0, pNumModes, pDesc)
+    CHECK(com_call(poutput, 8, 28, 0, E, G) == 0);
+    uint32_t mw = 0; guest_read(ctx, G, mw); CHECK(mw == 1920);
+    // Unlisted parent IID: honest E_NOINTERFACE, pp zeroed, logged.
+    put_guid(A, 0xdeadbeef, 0x1234, 0x5678,
+             (const uint8_t[]){1,2,3,4,5,6,7,8});
+    guest_write(ctx, F, (uint64_t)123);
+    CHECK(com_call(dxdev1, 6, A, F) == 0x80004002u);
+    uint64_t ppz = 1; guest_read(ctx, F, ppz); CHECK(ppz == 0);
     // adapter -> factory, swapchain -> factory, factory -> none
     CHECK(get_parent_ok(adapter, {0x770aae78,0xf26f,0x4dba,{0xa8,0x29,0x25,0x3c,0x83,0xd1,0xb3,0x87}}));
     CHECK(get_parent_ok(swap, {0x770aae78,0xf26f,0x4dba,{0xa8,0x29,0x25,0x3c,0x83,0xd1,0xb3,0x87}}));
@@ -764,6 +788,8 @@ int main() {
     ic.mem_size = (size_t)(1ULL << 48);
     CHECK(guest_range(ic, 0xb4000077f2c8ac90ull, 512));
     CHECK(!guest_range(ic, 0, 8));
+    CHECK(!guest_range(ic, 0x1c, 304));  // misrouted format enum as desc ptr
+    CHECK(!guest_range(ic, 0xffff, 8));
     // Real identity D3D11CreateDevice: stack/outs on host heap.
     static uint64_t istack[32]; static uint64_t iout[4];
     static uint32_t ilevel = 0xb000;
@@ -793,6 +819,30 @@ int main() {
     qi(ic);
     CHECK(ic.gpr[RAX] == 0 && iout[3] != 0 && iout[3] != iout[0]);
     uint64_t wvt = 0; guest_read(ic, iout[3], wvt); CHECK(wvt != 0);
+    // Identity GetParent(IDXGIAdapter) -> adapter kind; GetDesc at
+    // 0x1c (device fault) must E_INVALIDARG, not fault the host.
+    static uint8_t adiid[16] = {0xe1,0xe7,0x11,0x24,0xac,0x12,0xcf,0x4c,
+                                0xbd,0x14,0x97,0x98,0xe8,0x53,0x4d,0xc0};
+    static uint64_t iadapter = 0;
+    GuestFn gp = find_guest_fn(0x7FF100000060ull);  // slot 6 thunk
+    CHECK(gp != nullptr);
+    ic.gpr[RCX] = iout[3];
+    ic.gpr[RDX] = (uint64_t)(uintptr_t)adiid;
+    ic.gpr[8] = (uint64_t)(uintptr_t)&iadapter;
+    gp(ic);
+    CHECK(ic.gpr[RAX] == 0 && iadapter != 0);
+    GuestFn gd = find_guest_fn(0x7FF100000080ull);  // slot 8 thunk
+    CHECK(gd != nullptr);
+    ic.gpr[RCX] = iadapter; ic.gpr[RDX] = 0x1c; ic.gpr[8] = 0;
+    gd(ic);
+    CHECK(ic.gpr[RAX] == 0x80070057u);  // bad desc guarded, no host fault
+    static uint8_t idesc[312];
+    ic.gpr[RDX] = (uint64_t)(uintptr_t)idesc;
+    gd(ic);
+    CHECK(ic.gpr[RAX] == 0);
+    uint32_t ivendor = 0;
+    std::memcpy(&ivendor, idesc + 256, 4);
+    CHECK(ivendor == 0x5143);
   }
   std::printf("[shim-batch3] %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;

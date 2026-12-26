@@ -29,8 +29,11 @@ inline bool guest_range(const GuestCtx& c, uint64_t a, size_t n) {
   // objects silently failed: device [0]=vtable stayed 0 and the
   // guest faulted call [rax] with rax=0 right after
   // D3D11CreateDevice OK (dispatch 11350759). Generated code
-  // dereferences these VAs directly anyway; only reject null/wrap.
-  if (c.identity_mem) return a != 0 && a + n >= a;
+  // dereferences these VAs directly anyway; reject null/wrap and
+  // the low null-page range: a misrouted enum/offset (device:
+  // GetDisplayModeList format=0x1c landing in adapter GetDesc)
+  // must fail the range check, not memset host address 0x1c.
+  if (c.identity_mem) return a >= 0x10000 && a + n >= a;
   return c.mem && a < c.mem_size && n <= c.mem_size - a;
 }
 inline uint8_t* guest_ptr(const GuestCtx& c, uint64_t a) {
