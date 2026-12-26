@@ -1117,6 +1117,7 @@ static void launch_thread(uint64_t h) {
       }
     } catch (const GuestExit& e) { code = (uint32_t)e.code; }
       catch (const GuestException& e) { code = e.code; }
+    { GuestCtx tc = info.ctx; run_thread_local_atexit(tc); }
     {
       std::lock_guard<std::mutex> g(syncs_m());
       thread_infos()[h].exit_code = code;

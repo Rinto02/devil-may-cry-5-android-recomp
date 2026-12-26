@@ -19,6 +19,18 @@ extern "C" {
 extern int64_t g_image_delta;
 extern int recomp_bind_import(int index, const char *dll, const char *name);
 extern uint64_t recomp_data_import(const char *dll, const char *name);
+extern uint64_t recomp_call_guest_proc(uint64_t va, uint64_t rcx,
+                                       uint64_t rdx, uint64_t r8,
+                                       uint64_t r9)
+    __attribute__((weak));
+/* TLS template for per-thread slot-0 copies (gen_runtime_support
+ * ensure_tls_slot). Loader semantics: exe TLS index 0, template =
+ * raw data + zero fill, callbacks run before entry. Census: TLS
+ * present, callbacks 0, template 8 bytes -- but slot 0 was never
+ * populated, so any thread_local access derefed null. */
+const uint8_t *recomp_tls_template = 0;
+uint32_t recomp_tls_template_size = 0;
+uint32_t recomp_tls_zero_fill = 0;
 
 static uint16_t r16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static uint32_t r32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -156,6 +168,60 @@ uint64_t recomp_map_image(const char *exe_path) {
         const char *dll = (const char *)rva_ptr(r32(desc + 4));
         uint32_t iat = r32(desc + 12), intt = r32(desc + 16);
         bound += bind_thunks(intt ? intt : iat, iat, dll ? dll : "?", &index);
+    }
+    /* TLS directory (index 9): 40-byte IMAGE_TLS_DIRECTORY64 with
+     * VAs (not RVAs): raw start/end, index ptr, callbacks ptr,
+     * zero-fill size, characteristics. */
+    {
+        uint32_t tsz; uint32_t tr = dir_rva(opt, 9, &tsz);
+        const uint8_t *td = tr ? rva_ptr(tr) : 0;
+        if (td && tsz >= 40) {
+            uint64_t raw0 = r64(td), raw1 = r64(td + 8);
+            uint64_t idx_va = r64(td + 16), cb_va = r64(td + 24);
+            recomp_tls_zero_fill = r32(td + 32);
+            if (raw1 > raw0 && raw0 >= image_base &&
+                raw1 - image_base <= image_size) {
+                recomp_tls_template_size = (uint32_t)(raw1 - raw0);
+                uint8_t *copy = (uint8_t *)malloc(
+                    recomp_tls_template_size ? recomp_tls_template_size : 1);
+                if (copy) {
+                    memcpy(copy, image + (raw0 - image_base),
+                           recomp_tls_template_size);
+                    recomp_tls_template = copy;
+                }
+            }
+            if (idx_va >= image_base &&
+                idx_va - image_base + 4 <= image_size) {
+                uint32_t zero = 0;  // exe TLS index 0
+                memcpy(image + (idx_va - image_base), &zero, 4);
+            }
+            unsigned long ncb = 0;
+            if (cb_va >= image_base &&
+                cb_va - image_base < image_size) {
+                for (uint64_t at = cb_va - image_base;
+                     at + 8 <= image_size; at += 8) {
+                    uint64_t cb = r64(image + at);
+                    if (!cb) break;
+                    ncb++;
+                    if (recomp_call_guest_proc)
+                        recomp_call_guest_proc(
+                            cb + (uint64_t)g_image_delta,
+                            (uint64_t)(uintptr_t)image, 1, 0, 0);
+                    else
+                        fprintf(stderr,
+                                "checkpoint tls callback=0x%llx "
+                                "NOT run (no bridge)\n",
+                                (unsigned long long)cb);
+                }
+            }
+            fprintf(stderr,
+                    "checkpoint tls template=%u zero_fill=%u "
+                    "index_va=0x%llx callbacks=%lu\n",
+                    recomp_tls_template_size, recomp_tls_zero_fill,
+                    (unsigned long long)idx_va, ncb);
+        } else {
+            fprintf(stderr, "checkpoint tls absent\n");
+        }
     }
     fprintf(stderr,
             "checkpoint image_map=ok base=0x%llx delta=%lld size=%u "

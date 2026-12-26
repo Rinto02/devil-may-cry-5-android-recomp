@@ -8,6 +8,9 @@ namespace dmc5rt {
 // xmm0 (low 64 bits of ymm[0]). Guest wchar_t is 16-bit. Unbound imports
 // stay nullptr: the caller logs and stops rather than faking success.
 void register_win32_shims();
+// Run this thread's _register_thread_local_exe_atexit_callback list
+// (thread_local dtors) at guest-thread exit; defined in shim_batch3.
+void run_thread_local_atexit(GuestCtx& c);
 void register_msvcp_shims();
 void register_batch3_shims();  // Phase F batch 3 (kernel32/crt/dxgi/d3d11)
 void register_batch4_shims();  // Phase F batch 4 (sockets/winhttp/steam/ags/eh)

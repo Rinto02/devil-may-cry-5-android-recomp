@@ -264,6 +264,35 @@ int main() {
   guest_write(ctx,E,(uint64_t)41);
   call("api-ms-win-crt-runtime-l1-1-0.dll","_initterm",G,G+24);
   uint64_t seen=0; guest_read(ctx,E,seen); CHECK(seen==42);
+  // initterm_e: nonzero initializer result stops the table, returns it
+  guest_write(ctx,G,(uint64_t)0x777000);  // returns rcx+1
+  guest_write(ctx,G+8,(uint64_t)0x777000);
+  CHECK(call("api-ms-win-crt-runtime-l1-1-0.dll","_initterm_e",G,G+16)==G+1);
+  guest_read(ctx,E,seen); CHECK(seen==43);  // second entry not run
+  // unresolved initializer: logged + counted, table continues
+  guest_write(ctx,G,(uint64_t)0x140099999ull);
+  guest_write(ctx,G+8,(uint64_t)0x777000);
+  call("api-ms-win-crt-runtime-l1-1-0.dll","_initterm",G,G+16);
+  guest_read(ctx,E,seen); CHECK(seen==44);
+  // atexit registration validation + _cexit runs in reverse, once
+  CHECK(call("api-ms-win-crt-runtime-l1-1-0.dll","_crt_atexit",0)!=0);
+  CHECK(call("api-ms-win-crt-runtime-l1-1-0.dll",
+             "_register_onexit_function",G,0)!=0);
+  CHECK(call("api-ms-win-crt-runtime-l1-1-0.dll","_crt_atexit",
+             0x777000)==0);
+  CHECK(call("api-ms-win-crt-runtime-l1-1-0.dll",
+             "_register_thread_local_exe_atexit_callback",0x777000)==0);
+  call("api-ms-win-crt-runtime-l1-1-0.dll","_cexit");
+  guest_read(ctx,E,seen); CHECK(seen==45);  // thread-local NOT run here
+  run_thread_local_atexit(ctx);
+  guest_read(ctx,E,seen); CHECK(seen==46);
+  // onexit table init: zeroed, null rejected
+  guest_write(ctx,G,(uint64_t)~0ull);
+  CHECK(call("api-ms-win-crt-runtime-l1-1-0.dll",
+             "_initialize_onexit_table",G)==0);
+  guest_read(ctx,G,seen); CHECK(seen==0);
+  CHECK(call("api-ms-win-crt-runtime-l1-1-0.dll",
+             "_initialize_onexit_table",0)!=0);
   // exit throws GuestExit
   bool threw=false;
   try { call("api-ms-win-crt-runtime-l1-1-0.dll","exit",7); }

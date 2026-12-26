@@ -1924,34 +1924,75 @@ void s_stdio_vswscanf(GuestCtx& c) {
 }
 
 // ---- CRT runtime ----
+// Lifted guest functions are NOT in the find_guest_fn registry (that
+// holds synthetic bridges only); they resolve through dispatch() by
+// VA via the adapter bridge. The old initterm/run_atexit looked only
+// in the registry, so every .CRT$XC* global constructor was silently
+// skipped -- device dispatch 5485: thunk mov rax,[0x147de7010];
+// jmp [rax+8] on a BSS global object whose vtable ctor never ran.
+extern "C" __attribute__((weak)) uint64_t recomp_call_guest_proc(
+    uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9);
+bool call_guest_initializer(GuestCtx& c, uint64_t fn_at, uint64_t& result) {
+  GuestFn fn = find_guest_fn(fn_at);
+  if (!fn && c.image_base && fn_at >= c.image_base)
+    fn = find_guest_fn(fn_at - c.image_base);
+  if (fn) {
+    // Direct host call: preserve callee-saved + rsp like a guest ret.
+    static const int kSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
+    uint64_t saved[8], rsp = c.gpr[RSP];
+    for (int i = 0; i < 8; i++) saved[i] = c.gpr[kSaved[i]];
+    fn(c);
+    result = c.gpr[RAX];
+    for (int i = 0; i < 8; i++) c.gpr[kSaved[i]] = saved[i];
+    c.gpr[RSP] = rsp;
+    return true;
+  }
+  if (recomp_call_guest_proc && c.image_base &&
+      fn_at >= c.image_base + 0x1000 &&
+      fn_at < c.image_base + 0x4600000ull) {
+    result = recomp_call_guest_proc(fn_at, 0, 0, 0, 0);
+    return true;
+  }
+  return false;
+}
 std::mutex g_atexit_m;
 std::vector<uint64_t> g_atexit_fns;
+void run_atexit_list(GuestCtx& c, std::vector<uint64_t> fns,
+                     const char* what) {
+  for (auto it = fns.rbegin(); it != fns.rend(); ++it) {
+    uint64_t result = 0;
+    if (!call_guest_initializer(c, *it, result))
+      std::fprintf(stderr,
+                   "checkpoint %s unresolved fn=0x%llx (not run)\n",
+                   what, (unsigned long long)*it);
+  }
+}
 void run_atexit(GuestCtx& c) {
   std::vector<uint64_t> fns;
   {
     std::lock_guard<std::mutex> g(g_atexit_m);
     fns.swap(g_atexit_fns);
   }
-  for (auto it = fns.rbegin(); it != fns.rend(); ++it) {
-    GuestFn fn = find_guest_fn(*it);
-    if (!fn && c.image_base && *it >= c.image_base)
-      fn = find_guest_fn(*it - c.image_base);
-    if (fn) fn(c);
-  }
+  run_atexit_list(c, fns, "atexit");
 }
+// thread_local dtors run at guest-thread exit, not process exit;
+// registration happens on that thread, so the list is host-TLS.
+thread_local std::vector<uint64_t> g_tls_atexit_fns;
 void s_crt_atexit(GuestCtx& c) {
+  if (!c.gpr[RCX]) { c.gpr[RAX] = (uint64_t)-1; return; }
   std::lock_guard<std::mutex> g(g_atexit_m);
   g_atexit_fns.push_back(c.gpr[RCX]);
   c.gpr[RAX] = 0;
 }
 void s_register_onexit_function(GuestCtx& c) {  // (table, fn)
+  if (!c.gpr[RCX] || !c.gpr[RDX]) { c.gpr[RAX] = (uint64_t)-1; return; }
   std::lock_guard<std::mutex> g(g_atexit_m);
   g_atexit_fns.push_back(c.gpr[RDX]);
   c.gpr[RAX] = 0;
 }
 void s_register_thread_local_atexit(GuestCtx& c) {
-  std::lock_guard<std::mutex> g(g_atexit_m);
-  g_atexit_fns.push_back(c.gpr[RCX]);
+  if (!c.gpr[RCX]) { c.gpr[RAX] = (uint64_t)-1; return; }
+  g_tls_atexit_fns.push_back(c.gpr[RCX]);
   c.gpr[RAX] = 0;
 }
 void s_exit(GuestCtx& c) {
@@ -1980,22 +2021,54 @@ void s_strerror(GuestCtx& c) {
   c.gpr[RAX] = it->second;
 }
 void initterm_impl(GuestCtx& c, bool with_result) {
-  // (_PVFV* first, _PVFV* last); null entries skipped, -1 terminators too
+  // (_PVFV* first, _PVFV* last); null entries skipped, -1 terminators
+  // too. Every other entry MUST run: an unresolved initializer is
+  // logged by VA and counted, never silently skipped (5485 root).
+  uint64_t first = c.gpr[RCX], last = c.gpr[RDX];
   int result = 0;
-  for (uint64_t at = c.gpr[RCX]; at < c.gpr[RDX]; at += 8) {
+  unsigned long called = 0, unresolved = 0, nulls = 0;
+  if (!first || last < first || ((last - first) & 7)) {
+    std::fprintf(stderr,
+                 "checkpoint initterm bad_range first=0x%llx last=0x%llx\n",
+                 (unsigned long long)first, (unsigned long long)last);
+    c.gpr[RAX] = (uint64_t)-1;
+    return;
+  }
+  for (uint64_t at = first; at < last; at += 8) {
     uint64_t fn_at = 0;
-    if (!guest_read(c, at, fn_at)) break;
-    if (!fn_at || fn_at == ~0ull) continue;
-    GuestFn fn = find_guest_fn(fn_at);
-    if (!fn && c.image_base && fn_at >= c.image_base)
-      fn = find_guest_fn(fn_at - c.image_base);
-    if (!fn) continue;  // unlifted initializer: skipped, logged below
-    fn(c);
-    if (with_result && (int32_t)c.gpr[RAX] != 0) {
-      result = (int32_t)c.gpr[RAX];
+    if (!guest_read(c, at, fn_at)) {
+      std::fprintf(stderr,
+                   "checkpoint initterm unreadable at=0x%llx\n",
+                   (unsigned long long)at);
+      unresolved++;
+      break;
+    }
+    if (!fn_at || fn_at == ~0ull) { nulls++; continue; }
+    uint64_t r = 0;
+    if (!call_guest_initializer(c, fn_at, r)) {
+      unresolved++;
+      if (unresolved <= 32)
+        std::fprintf(stderr,
+                     "checkpoint initterm unresolved fn=0x%llx "
+                     "table=0x%llx index=%llu (ctor NOT run)\n",
+                     (unsigned long long)fn_at,
+                     (unsigned long long)first,
+                     (unsigned long long)((at - first) / 8));
+      continue;
+    }
+    called++;
+    if (with_result && (int32_t)r != 0) {
+      result = (int32_t)r;
       break;
     }
   }
+  std::fprintf(stderr,
+               "checkpoint initterm%s first=0x%llx last=0x%llx "
+               "called=%lu unresolved=%lu null=%lu result=%d\n",
+               with_result ? "_e" : "", (unsigned long long)first,
+               (unsigned long long)last, called, unresolved, nulls,
+               result);
+  std::fflush(stderr);
   c.gpr[RAX] = (uint64_t)(int64_t)result;
 }
 void s_initterm(GuestCtx& c) { initterm_impl(c, false); }
@@ -2015,8 +2088,11 @@ void s_get_narrow_command_line(GuestCtx& c) {
   c.gpr[RAX] = it->second;
 }
 void s_initialize_onexit_table(GuestCtx& c) {
-  if (guest_range(c, c.gpr[RCX], 24))
-    std::memset(c.mem + c.gpr[RCX], 0, 24);
+  if (!c.gpr[RCX] || !guest_range(c, c.gpr[RCX], 24)) {
+    c.gpr[RAX] = (uint64_t)-1;
+    return;
+  }
+  std::memset(guest_ptr(c, c.gpr[RCX]), 0, 24);
   c.gpr[RAX] = 0;
 }
 void s_seh_filter_exe(GuestCtx& c) { c.gpr[RAX] = 1; }  // EXECUTE_HANDLER
@@ -2454,6 +2530,11 @@ bool batch3_close_handle(uint64_t handle) {
   return true;
 }
 
+void run_thread_local_atexit(GuestCtx& c) {
+  std::vector<uint64_t> fns;
+  fns.swap(g_tls_atexit_fns);
+  run_atexit_list(c, fns, "thread_local_atexit");
+}
 void register_batch3_shims() {
     register_shim("kernel32.dll", "LocalAlloc", s_local_alloc);
   register_shim("kernel32.dll", "LocalFree", s_local_free);

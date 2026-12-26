@@ -43,6 +43,34 @@ static uint64_t g_last_dispatch; static unsigned long g_last_dispatch_no;
 uint64_t recomp_last_dispatch(void) { return g_last_dispatch; }
 unsigned long recomp_last_dispatch_no(void) { return g_last_dispatch_no; }
 static void *g_self_handle;
+/* Guest TLS slot 0: generated chunks define weak thread-local
+ * recomp_guest_tls[1088] (TEB +0x58 array); the loader copies the
+ * PE TLS template into slot 0 of every thread. Nobody did, so a
+ * thread_local access read slot 0 = null. Populate once per thread
+ * before entry / first dispatch on that thread. */
+extern __attribute__((weak)) __thread uint64_t recomp_guest_tls[1088];
+extern __attribute__((weak)) const uint8_t *recomp_tls_template;
+extern __attribute__((weak)) uint32_t recomp_tls_template_size;
+extern __attribute__((weak)) uint32_t recomp_tls_zero_fill;
+static __thread int g_tls_slot_ready;
+static void ensure_tls_slot(void) {
+    if (g_tls_slot_ready) return;
+    g_tls_slot_ready = 1;
+    if (!&recomp_guest_tls || !&recomp_tls_template ||
+        !recomp_tls_template)
+        return;
+    uint32_t total = recomp_tls_template_size + recomp_tls_zero_fill;
+    if (!total) total = 8;
+    uint8_t *block = (uint8_t *)calloc(1, total);
+    if (!block) return;
+    memcpy(block, recomp_tls_template, recomp_tls_template_size);
+    if (!recomp_guest_tls[0])
+        recomp_guest_tls[0] = (uint64_t)(uintptr_t)block;
+    else
+        free(block);
+    fprintf(stderr, "checkpoint tls slot0=0x%llx size=%u\n",
+            (unsigned long long)recomp_guest_tls[0], total);
+}
 
 /* Dispatch ring: last 32 boundaries with args + caller return.
  * Device faults past dispatch 256 had no trace of the caller chain
@@ -571,6 +599,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
     }
 }
 void dispatch(void *cpu, uint64_t target) {
+    ensure_tls_slot();
     guard_target(cpu, target, "dispatch");
     g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
     call_target(cpu, target, "dispatch");
@@ -578,6 +607,7 @@ void dispatch(void *cpu, uint64_t target) {
 /* Call entry with a sentinel return address on the guest stack
  * (rsp at cpu+32); returns 1 if guest returned, 0 if it fell through. */
 int recomp_run_entry(void *fn, void *cpu) {
+    ensure_tls_slot();
     uint64_t *rsp = (uint64_t *)((char *)cpu + 32);
     *rsp -= 8;
     *(uint64_t *)(uintptr_t)*rsp = EXIT_SENTINEL;
