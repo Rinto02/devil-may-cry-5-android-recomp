@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <thread>
+#include <unordered_set>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -629,6 +630,8 @@ void s_get_system_info(GuestCtx& c) {
   guest_write(c, c.gpr[RCX] + 36, (uint32_t)8664);   // PROCESSOR_AMD_X8664
   guest_write(c, c.gpr[RCX] + 40, (uint32_t)65536);
   guest_write(c, c.gpr[RCX] + 44, (uint16_t)6);
+  std::fprintf(stderr,"checkpoint sched GetSystemInfo processors=%u mask=0x%llx\n",
+      n, (unsigned long long)(n >= 64 ? ~0ull : ((1ull << n) - 1)));
   c.gpr[RAX] = 0;
 }
 void s_global_memory_status_ex(GuestCtx& c) {
@@ -1847,12 +1850,17 @@ void s_get_private_profile_string_w(GuestCtx& c) {
   size_t n = std::min<size_t>(w.size(), size - 1);
   write_wide(c, buf, w.substr(0, n));
   c.gpr[RAX] = n;  // == size-1 exactly when truncated
-  if (file_log_on())
-    std::fprintf(stderr,
-                 "checkpoint file op=GetPrivateProfileStringW file=%s "
-                 "section=%s key=%s found=%d ret=%llu\n",
-                 file.c_str(), section.c_str(), key.c_str(),
-                 (int)ini.found, (unsigned long long)c.gpr[RAX]);
+  {
+    static std::mutex cm; static std::unordered_set<std::string> seen;
+    std::string id = file + "|" + section + "|" + key + "|" + value;
+    std::lock_guard<std::mutex> g(cm);
+    if (seen.insert(id).second)
+      std::fprintf(stderr,
+                   "checkpoint config file=%s section=%s key=%s value=%s "
+                   "default=%s found=%d\n",
+                   file.c_str(), section.c_str(), key.c_str(),
+                   value.c_str(), def.c_str(), (int)ini.found);
+  }
 }
 void s_write_private_profile_string_w(GuestCtx& c) {
   // (section, key, string, file); null key deletes the section,

@@ -1124,7 +1124,7 @@ struct ThreadInfo {
   uint32_t exit_code = 259;  // STILL_ACTIVE
   int priority = 0; uint64_t affinity = 0; bool boost_disabled = false;
   uint32_t tid = 0;
-  bool suspended = false, started = false;
+  bool suspended = false, started = false; uint32_t suspend_count = 0;
   uint64_t start = 0, param = 0;
   GuestFn fn = nullptr;
   GuestCtx ctx{};
@@ -1200,6 +1200,7 @@ static void s_create_thread(GuestCtx& c) {
   info.tid = next_tid.fetch_add(4);
   info.start = start; info.param = param; info.fn = fn; info.ctx = c;
   info.suspended = (flags & 4) != 0;  // CREATE_SUSPENDED
+  info.suspend_count = info.suspended ? 1 : 0;
   { std::lock_guard<std::mutex> g(syncs_m()); thread_infos()[h] = info; }
   if (id_out) guest_write(c, id_out, info.tid);
   std::fprintf(stderr,
@@ -1211,21 +1212,41 @@ static void s_create_thread(GuestCtx& c) {
   c.gpr[RAX] = h;
 }
 static void s_resume_thread(GuestCtx& c) {
-  uint64_t h = c.gpr[RCX];
-  bool was_suspended = false, known = false;
+  uint64_t h = c.gpr[RCX]; uint32_t prev = 0xffffffffu; bool launch = false;
   {
     std::lock_guard<std::mutex> g(syncs_m());
     auto it = thread_infos().find(h);
     if (it != thread_infos().end()) {
-      known = true;
-      was_suspended = it->second.suspended;
+      prev = it->second.suspend_count;
+      if (prev) it->second.suspend_count = prev - 1;
+      it->second.suspended = it->second.suspend_count != 0;
+      launch = !it->second.suspended && !it->second.started;
     }
   }
-  if (!known) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0xffffffffull; return; }
-  if (was_suspended) launch_thread(h);
-  c.gpr[RAX] = was_suspended ? 1 : 0;  // previous suspend count
+  std::fprintf(stderr,"checkpoint sched ResumeThread handle=0x%llx prev_count=%u launch=%d\n",
+      (unsigned long long)h, prev, (int)launch);
+  if (prev == 0xffffffffu) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0xffffffffull; return; }
+  if (launch) launch_thread(h);
+  c.gpr[RAX] = prev;
 }
-static void s_suspend_thread(GuestCtx& c) { (void)c; c.gpr[RAX] = 0; }
+static void s_suspend_thread(GuestCtx& c) {
+  uint64_t h = c.gpr[RCX]; uint32_t prev = 0xffffffffu;
+  {
+    std::lock_guard<std::mutex> g(syncs_m());
+    auto it = thread_infos().find(h);
+    if (it != thread_infos().end()) {
+      prev = it->second.suspend_count++;
+      it->second.suspended = true;
+    }
+  }
+  // Host thread cannot be frozen safely mid-guest-code; count is
+  // tracked honestly and a not-yet-started thread stays unlaunched
+  // until ResumeThread drops the count to zero.
+  std::fprintf(stderr,"checkpoint sched SuspendThread handle=0x%llx prev_count=%u\n",
+      (unsigned long long)h, prev);
+  if (prev == 0xffffffffu) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0xffffffffull; return; }
+  c.gpr[RAX] = prev;
+}
 static void s_exit_thread(GuestCtx& c) {
   throw GuestExit{(int)(uint32_t)c.gpr[RCX]};
 }
@@ -1316,6 +1337,8 @@ static void s_duplicate_handle(GuestCtx& c) {
 static void s_set_thread_priority(GuestCtx& c) {
   std::lock_guard<std::mutex> g(syncs_m());
   thread_infos()[c.gpr[RCX]].priority = (int32_t)c.gpr[RDX];
+  std::fprintf(stderr,"checkpoint sched SetThreadPriority handle=0x%llx priority=%d\n",
+      (unsigned long long)c.gpr[RCX], (int32_t)c.gpr[RDX]);
   c.gpr[RAX] = 1;
 }
 static void s_set_thread_boost(GuestCtx& c) {
@@ -1328,6 +1351,9 @@ static void s_set_thread_affinity(GuestCtx& c) {
   ThreadInfo& t = thread_infos()[c.gpr[RCX]];
   uint64_t prev = t.affinity ? t.affinity : cpu_mask();
   t.affinity = c.gpr[RDX] & cpu_mask();
+  std::fprintf(stderr,"checkpoint sched SetThreadAffinityMask handle=0x%llx mask=0x%llx prev=0x%llx cpu_mask=0x%llx\n",
+      (unsigned long long)c.gpr[RCX], (unsigned long long)c.gpr[RDX],
+      (unsigned long long)prev, (unsigned long long)cpu_mask());
   c.gpr[RAX] = t.affinity ? prev : 0;
   if (!t.affinity) set_last_error(kErrInvalidParameter);
 }
