@@ -1,5 +1,6 @@
 #include "dmc5rt/win32_shim.h"
 #include "dmc5rt/audio.h"
+#include "dmc5rt/dx11_vulkan.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1430,7 +1431,13 @@ void wbem_get(GuestCtx& c, uint64_t self) {
   audio_summary("wbem_get");
   ret(c, 0);
 }
+void audio_com_dispatch_inner(GuestCtx& c, int slot);
 void audio_com_dispatch(GuestCtx& c, int slot) {
+  uint64_t rdx=c.gpr[RDX],r8=c.gpr[8],r9=c.gpr[9];
+  audio_com_dispatch_inner(c, slot);
+  post_rtv_note("AudioCOM", 2000, slot, rdx, r8, r9, c.gpr[RAX]);
+}
+void audio_com_dispatch_inner(GuestCtx& c, int slot) {
   uint64_t self = c.gpr[RCX];
   if (!guest_range(c, self, 96)) {
     std::fprintf(stderr, "checkpoint audio com bad self=0x%llx slot=%d\n",
@@ -2078,6 +2085,7 @@ void s_co_create_instance(GuestCtx& c) {
     kind = kAWbemLocator;
   else if (have_cls && aguid_eq(cls, kClsidWbemContext)) kind = kAWbemContext;
   g_ac.cocreate++;
+  post_rtv_note("CoCreateInstance", 1000+kind, -1, cls.d1, c.gpr[8], iid.d1, kind);
   std::fprintf(stderr,
       "checkpoint CoCreateInstance clsid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x iid=%08x-%04x-%04x ctx=0x%llx kind=%u\n",
       cls.d1, cls.d2, cls.d3, cls.d4[0], cls.d4[1], cls.d4[2], cls.d4[3],

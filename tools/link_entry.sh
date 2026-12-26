@@ -172,6 +172,9 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
         void (*dump_ring)(void) =
             (void (*)(void))dlsym(g_lib, "recomp_dump_dispatch_ring");
         if (dump_ring) dump_ring();
+        void (*dump_post_rtv)(void) =
+            (void (*)(void))dlsym(g_lib, "recomp_dump_post_rtv");
+        if (dump_post_rtv) dump_post_rtv();
         void (*dump_forensics)(long, uint64_t) =
             (void (*)(long, uint64_t))dlsym(
                 g_lib, "recomp_dump_fault_forensics");

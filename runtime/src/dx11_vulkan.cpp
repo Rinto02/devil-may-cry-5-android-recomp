@@ -30,6 +30,36 @@ uint64_t dx11_present_count() { return g_presents.load(); }
 static std::atomic<uint64_t> g_swapchains{0},g_devices{0},g_fatals{0},g_quits{0},g_destroys{0},g_exits{0};
 static std::atomic<uint64_t> g_getbuffer{0},g_rtv{0},g_dsv{0},g_shader{0},g_buffer{0},g_texture{0},g_view{0},g_state{0},g_create_fail{0},g_draw{0},g_clear{0};
 static std::atomic<uint64_t> g_rtv_bb{0},g_compile_dxbc{0},g_compile_fail{0},g_shader_bytes{0};
+static std::atomic<uint64_t> g_input_layout{0},g_om_rt{0},g_viewport{0},g_ia_layout{0},g_flush{0};
+// Post-backbuffer-RTV sequence trace: device proof rtv_bb=1 shader=0
+// presents=0, then Wwise Term -- what runs between RTV_BB and Term
+// was invisible (context setup slots are silent S_OK no-ops, COM
+// name log caps at 2 per kind+slot). Ring arms at first rtv_bb,
+// records every COM call with result; first 64 print live, full
+// ring dumps at fault via recomp_dump_post_rtv (harness dlsym).
+struct PostRtv { uint64_t seq; uint32_t kind; int slot; uint64_t rdx,r8,r9,rax; char name[40]; };
+static PostRtv g_post_rtv[128]; static std::atomic<uint64_t> g_post_rtv_n{0};
+static std::atomic<bool> g_post_rtv_armed{false};
+void post_rtv_note(const char* name, uint32_t kind, int slot,
+                   uint64_t rdx, uint64_t r8, uint64_t r9, uint64_t rax) {
+  if (!g_post_rtv_armed.load()) return;
+  uint64_t n = g_post_rtv_n++;
+  PostRtv& e = g_post_rtv[n % 128];
+  e.seq=n; e.kind=kind; e.slot=slot; e.rdx=rdx; e.r8=r8; e.r9=r9; e.rax=rax;
+  std::snprintf(e.name,sizeof e.name,"%s",name?name:"?");
+  if (n < 64)
+    std::fprintf(stderr,"checkpoint post_rtv seq=%llu kind=%u slot=%d name=%s rdx=0x%llx r8=0x%llx r9=0x%llx rax=0x%llx\n",
+      (unsigned long long)n,kind,slot,e.name,(unsigned long long)rdx,
+      (unsigned long long)r8,(unsigned long long)r9,(unsigned long long)rax);
+}
+extern "C" void recomp_dump_post_rtv() {
+  uint64_t n=g_post_rtv_n.load(); if(!n) return;
+  uint64_t from = n>128?n-128:0;
+  for(uint64_t i=from;i<n;i++){ const PostRtv& e=g_post_rtv[i%128];
+    std::fprintf(stderr,"checkpoint post_rtv_dump seq=%llu kind=%u slot=%d name=%s rdx=0x%llx r8=0x%llx r9=0x%llx rax=0x%llx\n",
+      (unsigned long long)e.seq,e.kind,e.slot,e.name,(unsigned long long)e.rdx,
+      (unsigned long long)e.r8,(unsigned long long)e.r9,(unsigned long long)e.rax); }
+}
 void milestone_note(const char* why){
   std::string w=why?why:"";
   if(w.rfind("swapchain",0)==0)g_swapchains++; else if(w.rfind("device",0)==0)g_devices++;
@@ -42,13 +72,17 @@ void milestone_note(const char* why){
   else if(w=="create_fail")g_create_fail++; else if(w=="draw")g_draw++;
   else if(w=="clear")g_clear++; else if(w=="rtv_bb")g_rtv_bb++;
   else if(w=="compile_dxbc")g_compile_dxbc++; else if(w=="compile_fail")g_compile_fail++;
-  std::fprintf(stderr,"checkpoint milestone_summary why=%s devices=%llu swapchains=%llu presents=%llu getbuffer=%llu rtv=%llu dsv=%llu shader=%llu buffer=%llu texture=%llu view=%llu state=%llu create_fail=%llu draw=%llu clear=%llu rtv_bb=%llu compile_dxbc=%llu compile_fail=%llu shader_bytes=%llu fatals=%llu quits=%llu destroys=%llu exits=%llu\n",why,
+  else if(w=="input_layout")g_input_layout++; else if(w=="om_rt")g_om_rt++;
+  else if(w=="viewport")g_viewport++; else if(w=="ia_layout")g_ia_layout++;
+  else if(w=="flush")g_flush++;
+  std::fprintf(stderr,"checkpoint milestone_summary why=%s devices=%llu swapchains=%llu presents=%llu getbuffer=%llu rtv=%llu dsv=%llu shader=%llu buffer=%llu texture=%llu view=%llu state=%llu create_fail=%llu draw=%llu clear=%llu rtv_bb=%llu compile_dxbc=%llu compile_fail=%llu shader_bytes=%llu input_layout=%llu om_rt=%llu viewport=%llu ia_layout=%llu flush=%llu post_rtv=%llu fatals=%llu quits=%llu destroys=%llu exits=%llu\n",why,
    (unsigned long long)g_devices.load(),(unsigned long long)g_swapchains.load(),(unsigned long long)g_presents.load(),
    (unsigned long long)g_getbuffer.load(),(unsigned long long)g_rtv.load(),(unsigned long long)g_dsv.load(),
    (unsigned long long)g_shader.load(),(unsigned long long)g_buffer.load(),(unsigned long long)g_texture.load(),
    (unsigned long long)g_view.load(),(unsigned long long)g_state.load(),(unsigned long long)g_create_fail.load(),
    (unsigned long long)g_draw.load(),(unsigned long long)g_clear.load(),
    (unsigned long long)g_rtv_bb.load(),(unsigned long long)g_compile_dxbc.load(),(unsigned long long)g_compile_fail.load(),(unsigned long long)g_shader_bytes.load(),
+   (unsigned long long)g_input_layout.load(),(unsigned long long)g_om_rt.load(),(unsigned long long)g_viewport.load(),(unsigned long long)g_ia_layout.load(),(unsigned long long)g_flush.load(),(unsigned long long)g_post_rtv_n.load(),
    (unsigned long long)g_fatals.load(),(unsigned long long)g_quits.load(),(unsigned long long)g_destroys.load(),(unsigned long long)g_exits.load());
 }
 
@@ -353,7 +387,7 @@ uint32_t get_parent(GuestCtx& c, Kind kind) {
                kind, (unsigned long long)obj);
   return kSOk;
 }
-void com_dispatch(GuestCtx& c, int slot) {
+void com_dispatch_inner(GuestCtx& c, int slot) {
   uint64_t self = c.gpr[RCX];
   if (!guest_range(c, self, 160)) {
     std::fprintf(stderr, "checkpoint d3d11 com_dispatch bad self=0x%llx slot=%d\n",
@@ -807,7 +841,7 @@ void com_dispatch(GuestCtx& c, int slot) {
           if(res&&guest_range(c,res,228)&&field32(c,res,224)==1){
             std::fprintf(stderr,"checkpoint d3d11 RTV from backbuffer res=0x%llx desc=0x%llx\n",
               (unsigned long long)res,(unsigned long long)c.gpr[8]);
-            if(!g_rtv_bb.load())milestone_note("rtv_bb");else g_rtv_bb++;
+            if(!g_rtv_bb.load()){g_post_rtv_armed=true;milestone_note("rtv_bb");}else g_rtv_bb++;
           } }
         if (slot == 5) set_field32(c, obj, 208, d0 * 4);  // row pitch
         if (!write_out(c, pp, obj, "Create pp")) {
@@ -838,6 +872,7 @@ void com_dispatch(GuestCtx& c, int slot) {
         else if (slot == 7 || slot == 8) cat(g_view, "view");
         else if (slot == 9) cat(g_rtv, "rtv");
         else if (slot == 10) cat(g_dsv, "dsv");
+        else if (slot == 11) cat(g_input_layout, "input_layout");
         else if (slot >= 12 && slot <= 18) cat(g_shader, "shader");
         else if (slot >= 20 && slot <= 23) cat(g_state, "state");
         c.gpr[RAX] = kSOk; return;
@@ -1029,6 +1064,43 @@ void com_dispatch(GuestCtx& c, int slot) {
                        (unsigned long long)res, (unsigned long long)bsize,
                        pitch);
         c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 33 || slot == 34) {  // OMSetRenderTargets[AndUAV]
+        if (!g_om_rt.load()) milestone_note("om_rt"); else g_om_rt++;
+        std::fprintf(stderr,"checkpoint d3d11 OMSetRenderTargets num=%llu ppRTV=0x%llx dsv=0x%llx\n",
+          (unsigned long long)c.gpr[RDX],(unsigned long long)c.gpr[8],(unsigned long long)c.gpr[9]);
+        c.gpr[RAX]=kSOk; return;
+      }
+      if (slot == 44) {  // RSSetViewports(num, pViewports)
+        if (!g_viewport.load()) milestone_note("viewport"); else g_viewport++;
+        float vw=0,vh=0;
+        if (c.gpr[8] && guest_range(c,c.gpr[8],24)) {
+          guest_read(c,c.gpr[8]+8,vw); guest_read(c,c.gpr[8]+12,vh); }
+        std::fprintf(stderr,"checkpoint d3d11 RSSetViewports num=%llu w=%.0f h=%.0f\n",
+          (unsigned long long)c.gpr[RDX],(double)vw,(double)vh);
+        c.gpr[RAX]=kSOk; return;
+      }
+      if (slot == 17) {  // IASetInputLayout
+        if (!g_ia_layout.load()) milestone_note("ia_layout"); else g_ia_layout++;
+        c.gpr[RAX]=kSOk; return;
+      }
+      if (slot == 109) {  // Flush
+        if (!g_flush.load()) milestone_note("flush"); else g_flush++;
+        c.gpr[RAX]=kSOk; return;
+      }
+      if (slot == 29) {  // GetData(async,pData,size,flags): done, zeroed
+        if (c.gpr[8] && c.gpr[9] && guest_range(c,c.gpr[8],c.gpr[9]))
+          std::memset(guest_ptr(c,c.gpr[8]),0,(size_t)c.gpr[9]);
+        c.gpr[RAX]=kSOk; return;
+      }
+      if (slot == 112) {  // FinishCommandList(restore, ppCommandList)
+        if (!c.gpr[8]) { c.gpr[RAX]=kEInvalidArg; return; }
+        uint64_t cl=make_object(c,kChild);
+        if (!cl) { c.gpr[RAX]=kEFail; return; }
+        guest_write(c,cl+16,device);
+        if (!write_out(c,c.gpr[8],cl,"FinishCommandList pp")) {
+          c.gpr[RAX]=kEInvalidArg; return; }
+        c.gpr[RAX]=kSOk; return;
       }
       if (slot == 12 || slot == 13 || slot == 38) {  // Draw*
         if (!g_draw.load()) milestone_note("draw"); else g_draw++;
@@ -1226,6 +1298,35 @@ void com_dispatch(GuestCtx& c, int slot) {
     c.gpr[RAX] = private_data(c, self, slot == 5); return;
   }
   c.gpr[RAX] = kENotImpl;
+}
+const char* com_slot_name(uint32_t kind, int slot) {
+  if (kind == kContext) {
+    static const char* n[] = {"QI","AddRef","Release","GetDevice","GetPrivateData","SetPrivateData","SetPrivateDataInterface","VSSetConstantBuffers","PSSetShaderResources","PSSetShader","PSSetSamplers","VSSetShader","DrawIndexed","Draw","Map","Unmap","PSSetConstantBuffers","IASetInputLayout","IASetVertexBuffers","IASetIndexBuffer","DrawIndexedInstanced","DrawInstanced","GSSetConstantBuffers","GSSetShader","IASetPrimitiveTopology","VSSetShaderResources","VSSetSamplers","Begin","End","GetData","SetPredication","GSSetShaderResources","GSSetSamplers","OMSetRenderTargets","OMSetRenderTargetsAndUAV","OMSetBlendState","OMSetDepthStencilState","SOSetTargets","DrawAuto","DrawIndexedInstancedIndirect","DrawInstancedIndirect","Dispatch","DispatchIndirect","RSSetState","RSSetViewports","RSSetScissorRects","CopySubresourceRegion","CopyResource","UpdateSubresource","CopyStructureCount","ClearRenderTargetView","ClearUAVUint","ClearUAVFloat","ClearDepthStencilView","GenerateMips","SetResourceMinLOD","GetResourceMinLOD","ResolveSubresource","ExecuteCommandList","HSSetShaderResources","HSSetShader","HSSetSamplers","HSSetConstantBuffers","DSSetShaderResources","DSSetShader","DSSetSamplers","DSSetConstantBuffers","CSSetShaderResources","CSSetUAV","CSSetShader","CSSetSamplers","CSSetConstantBuffers"};
+    if (slot >= 0 && slot < (int)(sizeof n/sizeof n[0])) return n[slot];
+    if (slot==108) return "ClearState"; if (slot==109) return "Flush";
+    if (slot==110) return "GetType"; if (slot==111) return "GetContextFlags";
+    if (slot==112) return "FinishCommandList";
+    return "ContextExt";
+  }
+  if (kind == kDevice) {
+    if (slot==11) return "CreateInputLayout";
+    if (slot>=12&&slot<=18) return "CreateShader";
+    if (slot==9) return "CreateRenderTargetView";
+    if (slot==40||slot==43||slot==50||slot==61) return "GetImmediateContext";
+    if (slot==33) return "CheckFeatureSupport";
+    return "Device";
+  }
+  if (kind == kSwapChain) {
+    if (slot==8) return "Present"; if (slot==9) return "GetBuffer";
+    if (slot==13) return "ResizeBuffers"; return "SwapChain";
+  }
+  return "COM";
+}
+void com_dispatch(GuestCtx& c, int slot) {
+  uint64_t self=c.gpr[RCX], rdx=c.gpr[RDX], r8=c.gpr[8], r9=c.gpr[9];
+  uint32_t kind = guest_range(c,self,160) ? field32(c,self,12) : 0;
+  com_dispatch_inner(c, slot);
+  post_rtv_note(com_slot_name(kind,slot), kind, slot, rdx, r8, r9, c.gpr[RAX]);
 }
 template <int N> void com_thunk(GuestCtx& c) { com_dispatch(c, N); }
 template <int... Is> void register_thunks(std::integer_sequence<int, Is...>) {

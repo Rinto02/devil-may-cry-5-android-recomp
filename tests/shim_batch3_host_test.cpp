@@ -588,6 +588,20 @@ int main() {
   CHECK(bbw==1280&&bbh==720);
   CHECK(com_call(device,9,back,0,F)==0);     // RTV from backbuffer
   uint64_t rtvbb=0; guest_read(ctx,F,rtvbb); CHECK(rtvbb!=0);
+  // Post-RTV_BB context setup: OM/viewport/IA/Flush/GetData/Finish
+  guest_write(ctx,E,rtvbb);
+  CHECK(com_call(context,33,1,E,0)==0);      // OMSetRenderTargets
+  std::memset(ctx.mem+G,0,24);
+  float vw=1280.0f,vh=720.0f;
+  std::memcpy(ctx.mem+G+8,&vw,4); std::memcpy(ctx.mem+G+12,&vh,4);
+  CHECK(com_call(context,44,1,G)==0);        // RSSetViewports
+  CHECK(com_call(context,17,0)==0);          // IASetInputLayout(null ok)
+  CHECK(com_call(context,109)==0);           // Flush
+  std::memset(ctx.mem+G,0xff,16);
+  CHECK(com_call(context,29,buffer,G,16)==0);  // GetData zero-fills
+  CHECK(ctx.mem[G]==0 && ctx.mem[G+15]==0);
+  CHECK(com_call(context,112,0,F)==0);       // FinishCommandList pp
+  uint64_t cmdlist=0; guest_read(ctx,F,cmdlist); CHECK(cmdlist!=0);
   // QI IDXGIDevice -> wrapper -> GetAdapter (device fault path)
   const uint8_t dxdevd4[8]={0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c};
   put_guid(A,0x54ec77fa,0x1377,0x44e6,dxdevd4);
