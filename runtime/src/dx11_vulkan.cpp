@@ -32,7 +32,7 @@ namespace {
 constexpr uint32_t kSOk = 0, kEFail = 0x80004005u, kENotImpl = 0x80004001u,
                    kEInvalidArg = 0x80070057u, kENoInterface = 0x80004002u,
                    kDxgiNotFound = 0x887A0002u, kDxgiUnsupported = 0x887A0004u;
-enum Kind : uint32_t { kDead = 0, kFactory, kAdapter, kSwapChain, kDevice, kContext, kChild, kDxgiDevice, kBlob, kMultithread, kDebug };
+enum Kind : uint32_t { kDead = 0, kFactory, kAdapter, kSwapChain, kDevice, kContext, kChild, kDxgiDevice, kBlob, kMultithread, kDebug, kOutput };
 constexpr uint64_t kComBase = 0x7FF100000000ull;
 constexpr int kSlots = 160;
 
@@ -130,6 +130,16 @@ const Guid kIidDxgiInfoQueue{0xd67441c7, 0x672a, 0x476f, {0x9e, 0x82, 0xcd, 0x55
 const Guid kIidD3d11Debug{0x79cf2233, 0x7536, 0x4948, {0x9d, 0x36, 0x1e, 0x46, 0x92, 0xdc, 0x57, 0x60}};
 const Guid kIidD3d11InfoQueue{0x6543dbb6, 0x1b48, 0x42f5, {0xab, 0x82, 0x97, 0xb0, 0xbb, 0xef, 0xd0, 0x3e}};
 const Guid kIidDxgiDeviceSubObject{0x3d3e0379, 0xf9de, 0x4d58, {0xbb, 0x6c, 0x18, 0xd6, 0x29, 0x92, 0xf1, 0xa6}};
+const Guid kIidFactoryMedia{0x68685066, 0xfc4d, 0x4c6d, {0x92, 0x50, 0xd6, 0x36, 0x0b, 0xbd, 0x9c, 0x2c}};
+const Guid kIidOutput{0xae02eedb, 0xc735, 0x4690, {0x8c, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa}};
+const Guid kIidOutput1{0x00cddea8, 0x939b, 0x4b83, {0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc}};
+const Guid kIidOutput2{0x7ed4a8b5, 0x9ac2, 0x4b2c, {0xb9, 0x0e, 0x9a, 0x2a, 0x31, 0x6b, 0x4e, 0x93}};
+const Guid kIidOutput3{0xed64e9d5, 0x2e4c, 0x4b30, {0x9b, 0x56, 0x0f, 0x0f, 0x3c, 0x2d, 0x90, 0x8d}};
+const Guid kIidOutput4{0xdc7dca35, 0x2196, 0x414d, {0x9f, 0x53, 0x61, 0x78, 0x84, 0x03, 0x2a, 0x60}};
+const Guid kIidOutput5{0xa9f697a3, 0x9ba8, 0x4a03, {0xa2, 0x45, 0x6b, 0x4e, 0x01, 0x5e, 0x35, 0x3e}};
+const Guid kIidOutput6{0x068346e8, 0xaaec, 0x4b84, {0xad, 0x7d, 0x13, 0x7f, 0x51, 0x6f, 0x77, 0xa1}};
+const Guid kIidTexture2D{0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
+const Guid kIidDxgiSurface{0xcafcb56c, 0x6ac3, 0x4889, {0xbf, 0x47, 0x9e, 0x23, 0xbb, 0xd2, 0x60, 0xec}};
 bool iid_in(const Guid& g, std::initializer_list<Guid> list) {
   for (const Guid& x : list) if (guid_eq(g, x)) return true;
   return false;
@@ -154,7 +164,7 @@ bool iid_allowed(Kind kind, const Guid& g) {
     case kFactory:
       return iid_in(g, {kIidFactory, kIidFactory1, kIidFactory2, kIidFactory3,
                         kIidFactory4, kIidFactory5, kIidFactory6, kIidFactory7,
-                        kIidDxgiObject});
+                        kIidFactoryMedia, kIidDxgiObject});
     case kAdapter:
       return iid_in(g, {kIidAdapter, kIidAdapter1, kIidAdapter2, kIidAdapter3,
                         kIidAdapter4, kIidDxgiObject});
@@ -173,6 +183,9 @@ bool iid_allowed(Kind kind, const Guid& g) {
     case kContext:
       return iid_in(g, {kIidContext, kIidContext1, kIidContext2, kIidContext3,
                         kIidContext4});
+    case kOutput:
+      return iid_in(g, {kIidOutput, kIidOutput1, kIidOutput2, kIidOutput3,
+                        kIidOutput4, kIidOutput5, kIidOutput6, kIidDxgiObject});
     case kChild: return true;
     default: return false;
   }
@@ -233,6 +246,38 @@ void fill_adapter_desc(GuestCtx& c, uint64_t desc, bool desc1) {
 }
 uint64_t make_adapter(GuestCtx& c) { return make_object(c, kAdapter); }
 
+// IDXGIObject::GetParent(riid, ppParent) slot 6. Device proof:
+// QI IDXGIDevice1 OK, SetMaximumFrameLatency=1, then guest
+// FatalAppExitW "mDXGIDevicePtr->GetParent faild.(HRESULT:
+// 80004002)" -- the requested IID was not in our factory list and
+// the failure was silent (no IID log). Parent identity is fixed by
+// DXGI topology (device/adapter/swapchain -> factory, output ->
+// adapter), so return that real parent object and log the IID;
+// the parent's own QI still governs interface versions. Factory
+// has no parent: honest E_NOINTERFACE, logged.
+uint32_t get_parent(GuestCtx& c, Kind kind) {
+  Guid g{};
+  if (!c.gpr[RDX] || !c.gpr[8] || !guest_read(c, c.gpr[RDX], g))
+    return kEInvalidArg;
+  Kind parent = kDead;
+  if (kind == kDxgiDevice || kind == kAdapter || kind == kSwapChain)
+    parent = kFactory;
+  else if (kind == kOutput)
+    parent = kAdapter;
+  if (parent == kDead) {
+    guest_write(c, c.gpr[8], (uint64_t)0);
+    log_iid("GetParent E_NOINTERFACE", kind, g);
+    return kENoInterface;
+  }
+  uint64_t obj = make_object(c, parent);
+  if (!obj) return kEFail;
+  guest_write(c, c.gpr[8], obj);
+  log_iid(parent == kFactory ? "GetParent->factory" : "GetParent->adapter",
+          kind, g);
+  std::fprintf(stderr, "checkpoint dxgi GetParent kind=%u parent=0x%llx\n",
+               kind, (unsigned long long)obj);
+  return kSOk;
+}
 void com_dispatch(GuestCtx& c, int slot) {
   uint64_t self = c.gpr[RCX];
   if (!guest_range(c, self, 160)) {
@@ -334,8 +379,11 @@ void com_dispatch(GuestCtx& c, int slot) {
         uint64_t sc = make_object(c, kSwapChain);
         if (!sc) { c.gpr[RAX] = kEFail; return; }
         guest_write(c, sc + 16, c.gpr[RDX]);
-        if (guest_range(c, c.gpr[8], 72))
-          std::memcpy(c.mem + sc + 48, c.mem + c.gpr[8], 72);
+        if (guest_range(c, c.gpr[8], 72)) {
+          std::memcpy(guest_ptr(c, sc + 48), guest_ptr(c, c.gpr[8]), 72);
+          uint64_t hw = 0; guest_read(c, c.gpr[8] + 48, hw);
+          guest_write(c, sc + 40, hw);  // OutputWindow for GetHwnd
+        }
         guest_write(c, c.gpr[9], sc);
         std::fprintf(stderr, "checkpoint dxgi CreateSwapChain sc=0x%llx dev=0x%llx\n",
                      (unsigned long long)sc, (unsigned long long)c.gpr[RDX]);
@@ -349,15 +397,20 @@ void com_dispatch(GuestCtx& c, int slot) {
       if (slot == 14) { c.gpr[RAX] = 0; return; }
       if (slot == 15 || slot == 24) {
         uint64_t pp = 0;
-        guest_read(c, c.gpr[RSP] + 0x28 + (slot == 15 ? 16 : 0), pp);
+        guest_read(c, c.gpr[RSP] + 0x28 + (slot == 15 ? 8 : 0), pp);  // ForHwnd pp=arg6
         if (!pp) { c.gpr[RAX] = kEInvalidArg; return; }
         uint64_t sc = make_object(c, kSwapChain);
         if (!sc) { c.gpr[RAX] = kEFail; return; }
         guest_write(c, sc + 16, c.gpr[RDX]);
         uint64_t desc = slot == 15 ? c.gpr[9] : c.gpr[8];
         if (desc && guest_range(c, desc, 36)) {
-          std::memcpy(c.mem + sc + 48, c.mem + desc, 20);
-          uint32_t cnt = 0; guest_read(c, desc + 24, cnt);
+          // DESC1 (w,h,format@8,stereo,sample@16,usage,count@24) ->
+          // normalize into classic desc storage GetDesc/GetDesc1 read.
+          uint32_t w = 0, h = 0, fmt = 0, cnt = 0;
+          guest_read(c, desc, w); guest_read(c, desc + 4, h);
+          guest_read(c, desc + 8, fmt); guest_read(c, desc + 24, cnt);
+          guest_write(c, sc + 48, w); guest_write(c, sc + 52, h);
+          guest_write(c, sc + 48 + 16, fmt);
           guest_write(c, sc + 48 + 40, cnt);
         }
         if (slot == 15) guest_write(c, sc + 40, c.gpr[8]);  // hwnd
@@ -402,7 +455,7 @@ void com_dispatch(GuestCtx& c, int slot) {
           if (c.gpr[8]) guest_write(c, c.gpr[8], (uint64_t)0);
           c.gpr[RAX] = kDxgiNotFound; return;
         }
-        uint64_t out = make_object(c, kAdapter);
+        uint64_t out = make_object(c, kOutput);
         guest_write(c, c.gpr[8], out);
         std::fprintf(stderr, "checkpoint dxgi EnumOutputs[0] output=0x%llx\n",
                      (unsigned long long)out);
@@ -452,7 +505,9 @@ void com_dispatch(GuestCtx& c, int slot) {
         Guid g{};
         if (!c.gpr[RDX] || !c.gpr[8] || !guest_read(c, c.gpr[RDX], g) ||
             !device) { c.gpr[RAX] = kEInvalidArg; return; }
-        if (!guid_eq(g, kIidDevice) && !guid_eq(g, kIidUnknown)) {
+        if (!is_d3d11_device_iid(g) && !guid_eq(g, kIidUnknown)) {
+          guest_write(c, c.gpr[8], (uint64_t)0);
+          log_iid("SwapChain GetDevice E_NOINTERFACE", kind, g);
           c.gpr[RAX] = kENoInterface; return;
         }
         add_ref(c, device);
@@ -559,6 +614,9 @@ void com_dispatch(GuestCtx& c, int slot) {
       }
       if (slot == 9) {  // GetBuffer(index, riid, ppSurface)
         if (!c.gpr[9]) { c.gpr[RAX] = kEInvalidArg; return; }
+        Guid g{};
+        if (c.gpr[8] && guest_read(c, c.gpr[8], g))
+          log_iid("GetBuffer", kind, g);
         uint64_t buf = make_object(c, kChild);
         if (!buf) { c.gpr[RAX] = kEFail; return; }
         guest_write(c, buf + 16, device);
@@ -811,17 +869,7 @@ void com_dispatch(GuestCtx& c, int slot) {
                      (unsigned long long)ad);
         c.gpr[RAX] = kSOk; return;
       }
-      if (slot == 6) {  // GetParent -> factory
-        Guid g{};
-        if (!c.gpr[RDX] || !c.gpr[8] || !guest_read(c, c.gpr[RDX], g)) {
-          c.gpr[RAX] = kEInvalidArg; return;
-        }
-        if (!iid_allowed(kFactory, g)) { c.gpr[RAX] = kENoInterface; return; }
-        uint64_t f = make_object(c, kFactory);
-        if (!f) { c.gpr[RAX] = kEFail; return; }
-        guest_write(c, c.gpr[8], f);
-        c.gpr[RAX] = kSOk; return;
-      }
+      if (slot == 6) { c.gpr[RAX] = get_parent(c, kind); return; }
       if (slot == 10) { set_field32(c, self, 32, (uint32_t)c.gpr[RDX]);
                         c.gpr[RAX] = kSOk; return; }
       if (slot == 11) {
@@ -859,6 +907,67 @@ void com_dispatch(GuestCtx& c, int slot) {
         c.gpr[RAX] = kSOk; return;  // Offer/EnqueueSetEvent/Trim void-ish
       }
       break;  // 3-5 private data below
+    }
+    case kOutput: {
+      // IDXGIOutput: 7 GetDesc 8 GetDisplayModeList 9
+      // FindClosestMatchingMode 10 WaitForVBlank 11/12 ownership
+      // 13-15 gamma 16/17 display surface 18 GetFrameStatistics.
+      // Output1: 19/20 mode list1 21 surface data1 22 DuplicateOutput.
+      if (slot == 6) { c.gpr[RAX] = get_parent(c, kind); return; }
+      if (slot >= 3 && slot <= 5) {
+        c.gpr[RAX] = slot == 4 ? kENotImpl : private_data(c, self, slot == 5);
+        return;
+      }
+      if (slot == 7) {  // DXGI_OUTPUT_DESC (96B)
+        if (!c.gpr[RDX] || !guest_range(c, c.gpr[RDX], 96)) {
+          c.gpr[RAX] = kEInvalidArg; return;
+        }
+        std::memset(guest_ptr(c, c.gpr[RDX]), 0, 96);
+        const char* name = "\\.\\DISPLAY1";
+        for (size_t i = 0; name[i]; i++)
+          guest_write(c, c.gpr[RDX] + i * 2, (uint16_t)name[i]);
+        guest_write(c, c.gpr[RDX] + 72, (uint32_t)1920);  // right
+        guest_write(c, c.gpr[RDX] + 76, (uint32_t)1080);  // bottom
+        guest_write(c, c.gpr[RDX] + 80, (uint32_t)1);     // attached
+        std::fprintf(stderr, "checkpoint dxgi Output GetDesc 1920x1080 attached=1\n");
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 8 || slot == 19) {  // mode list: count=1, fill if asked
+        uint64_t pnum = slot == 8 ? c.gpr[9] : 0;
+        uint64_t pdesc = 0;
+        if (slot == 19) { guest_read(c, c.gpr[RSP] + 0x28, pnum);
+                          guest_read(c, c.gpr[RSP] + 0x30, pdesc); }
+        else guest_read(c, c.gpr[RSP] + 0x28, pdesc);
+        if (!pnum) { c.gpr[RAX] = kEInvalidArg; return; }
+        uint32_t want = 0; guest_read(c, pnum, want);
+        guest_write(c, pnum, (uint32_t)1);
+        if (pdesc && want >= 1 && guest_range(c, pdesc, 32)) {
+          std::memset(guest_ptr(c, pdesc), 0, 32);
+          guest_write(c, pdesc, (uint32_t)1920);
+          guest_write(c, pdesc + 4, (uint32_t)1080);
+          guest_write(c, pdesc + 8, (uint32_t)60);   // refresh num
+          guest_write(c, pdesc + 12, (uint32_t)1);   // refresh den
+          guest_write(c, pdesc + 16, (uint32_t)28);  // R8G8B8A8_UNORM
+        }
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 9 || slot == 20) {  // closest mode = requested, logged
+        uint64_t dst = slot == 9 ? c.gpr[8] : c.gpr[9];
+        if (dst && c.gpr[RDX] && guest_range(c, dst, 32) &&
+            guest_range(c, c.gpr[RDX], 32))
+          std::memcpy(guest_ptr(c, dst), guest_ptr(c, c.gpr[RDX]), 32);
+        c.gpr[RAX] = dst ? kSOk : kEInvalidArg; return;
+      }
+      if (slot == 10 || slot == 11 || slot == 12 || slot == 14) {
+        c.gpr[RAX] = kSOk; return;  // vblank/ownership/gamma set
+      }
+      if (slot == 13 || slot == 15 || slot == 18) {
+        if (c.gpr[RDX] && guest_range(c, c.gpr[RDX], 32))
+          std::memset(guest_ptr(c, c.gpr[RDX]), 0, 32);
+        c.gpr[RAX] = c.gpr[RDX] ? kSOk : kEInvalidArg; return;
+      }
+      std::fprintf(stderr, "checkpoint dxgi Output slot=%d E_NOTIMPL\n", slot);
+      c.gpr[RAX] = kENotImpl; return;
     }
     case kBlob: {
       if (slot == 3) {  // GetBufferPointer
@@ -899,7 +1008,7 @@ void com_dispatch(GuestCtx& c, int slot) {
   }
   if (slot >= 3 && slot <= 6 && kind != kDevice && kind != kContext) {
     // IDXGIObject private-data slots (3 set,4 set-interface,5 get,6 parent)
-    if (slot == 6) { c.gpr[RAX] = kENoInterface; return; }
+    if (slot == 6) { c.gpr[RAX] = get_parent(c, kind); return; }
     if (slot == 4) { c.gpr[RAX] = kENotImpl; return; }
     c.gpr[RAX] = private_data(c, self, slot == 5); return;
   }

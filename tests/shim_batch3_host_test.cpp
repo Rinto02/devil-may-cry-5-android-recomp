@@ -693,6 +693,63 @@ int main() {
     uint64_t dbg = 0; guest_read(ctx, F, dbg); CHECK(dbg != 0);
     CHECK(com_call(dbg, 3, 0, 0) == 0);   // ReportLiveObjects
     CHECK(qi_ok(device, {0x79cf2233,0x7536,0x4948,{0x9d,0x36,0x1e,0x46,0x92,0xdc,0x57,0x60}}));
+    // GetParent topology (device FatalAppExitW: GetParent 80004002
+    // after SetMaximumFrameLatency): every DXGI object answers its
+    // real parent and logs the IID, even an unlisted factory IID.
+    auto get_parent_ok = [&](uint64_t obj, const IidCase& iid) {
+      put_guid(A, iid.d1, iid.d2, iid.d3, iid.d4);
+      guest_write(ctx, F, (uint64_t)0);
+      uint64_t hr = com_call(obj, 6, A, F);
+      uint64_t out = 0; guest_read(ctx, F, out);
+      return hr == 0 && out != 0;
+    };
+    // dxdev1 -> factory for Factory/Factory1/Factory2/Unknown/unlisted
+    CHECK(get_parent_ok(dxdev1, {0x7b7166ec,0x21c7,0x44ae,{0xb2,0x1a,0xc9,0xae,0x32,0x1a,0xe3,0x69}}));
+    CHECK(get_parent_ok(dxdev1, {0x770aae78,0xf26f,0x4dba,{0xa8,0x29,0x25,0x3c,0x83,0xd1,0xb3,0x87}}));
+    CHECK(get_parent_ok(dxdev1, {0x50c83a1c,0xe072,0x4c48,{0x87,0xb0,0x36,0x30,0xfa,0x36,0xa6,0xd0}}));
+    CHECK(get_parent_ok(dxdev1, {0,0,0,{0xc0,0,0,0,0,0,0,0x46}}));
+    CHECK(get_parent_ok(dxdev1, {0x68685066,0xfc4d,0x4c6d,{0x92,0x50,0xd6,0x36,0x0b,0xbd,0x9c,0x2c}}));
+    CHECK(get_parent_ok(dxdev1, {0xdeadbeef,0x1234,0x5678,{1,2,3,4,5,6,7,8}}));
+    uint64_t fac4 = 0; guest_read(ctx, F, fac4);
+    CHECK(com_call(fac4, 13) == 1);  // parent really is a factory (IsCurrent)
+    // adapter -> factory, swapchain -> factory, factory -> none
+    CHECK(get_parent_ok(adapter, {0x770aae78,0xf26f,0x4dba,{0xa8,0x29,0x25,0x3c,0x83,0xd1,0xb3,0x87}}));
+    CHECK(get_parent_ok(swap, {0x770aae78,0xf26f,0x4dba,{0xa8,0x29,0x25,0x3c,0x83,0xd1,0xb3,0x87}}));
+    put_guid(A, 0x770aae78, 0xf26f, 0x4dba,
+             (const uint8_t[]){0xa8,0x29,0x25,0x3c,0x83,0xd1,0xb3,0x87});
+    CHECK(com_call(factory, 6, A, F) == 0x80004002u);
+    // EnumOutputs[0] -> output object: GetDesc, QI Output1, parent=adapter
+    CHECK(com_call(adapter, 7, 0, F) == 0);
+    uint64_t output = 0; guest_read(ctx, F, output); CHECK(output != 0);
+    std::memset(ctx.mem + G, 0, 96);
+    CHECK(com_call(output, 7, G) == 0);  // GetDesc
+    uint32_t right = 0, attached = 0;
+    guest_read(ctx, G + 72, right); guest_read(ctx, G + 80, attached);
+    CHECK(right == 1920 && attached == 1);
+    CHECK(qi_ok(output, {0x00cddea8,0x939b,0x4b83,{0xa3,0x40,0xa6,0x85,0x22,0x66,0x66,0xcc}}));
+    CHECK(get_parent_ok(output, {0x29038f61,0x3839,0x4626,{0x91,0xfd,0x08,0x68,0x79,0x01,0x1a,0x05}}));
+    uint64_t ad4 = 0; guest_read(ctx, F, ad4);
+    CHECK(com_call(ad4, 8, G) == 0);  // parent really is an adapter (GetDesc)
+    CHECK(com_call(adapter, 7, 1, F) == 0x887a0002u);  // only one output
+    // CreateSwapChainForHwnd: pp is arg6 (stack1), DESC1 normalized
+    std::memset(ctx.mem + B, 0, 72);
+    guest_write(ctx, B, (uint32_t)1600); guest_write(ctx, B + 4, (uint32_t)900);
+    guest_write(ctx, B + 8, (uint32_t)28); guest_write(ctx, B + 24, (uint32_t)2);
+    stack(0, 0); stack(1, F);
+    CHECK(com_call(factory, 15, device, 0x70000000, B) == 0);
+    uint64_t sc3 = 0; guest_read(ctx, F, sc3); CHECK(sc3 != 0);
+    std::memset(ctx.mem + G, 0, 72);
+    CHECK(com_call(sc3, 18, G) == 0);  // GetDesc1
+    uint32_t sw3 = 0, sfmt = 0;
+    guest_read(ctx, G, sw3); guest_read(ctx, G + 8, sfmt);
+    CHECK(sw3 == 1600 && sfmt == 28);
+    CHECK(com_call(sc3, 20, E) == 0);  // GetHwnd
+    uint64_t hw3 = 0; guest_read(ctx, E, hw3); CHECK(hw3 == 0x70000000);
+    // SwapChain GetDevice accepts Device1 IID too
+    put_guid(A, 0xa04bfb29, 0x08ef, 0x43d6,
+             (const uint8_t[]){0xa4,0x9c,0xa9,0xbd,0xbd,0xcb,0xe6,0x86});
+    CHECK(com_call(sc3, 7, A, F) == 0);
+    uint64_t dev4 = 0; guest_read(ctx, F, dev4); CHECK(dev4 == device);
   }
   // QueryInterface bad IID -> E_NOINTERFACE, AddRef/Release counts
   std::memset(ctx.mem+A,0,16); guest_write(ctx,A,(uint32_t)0xdeadbeef);
