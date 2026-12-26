@@ -2,6 +2,7 @@
 #include "dmc5rt/log.h"
 #include "dmc5rt/win32_shim.h"
 #include <algorithm>
+#include <cstdio>
 #include <atomic>
 #include <condition_variable>
 #include <cctype>
@@ -135,12 +136,19 @@ bool take_message(VirtualMessage& out, uint64_t hwnd, uint32_t min_msg,
   if (remove) g_messages.erase(it);
   return true;
 }
+extern "C" __attribute__((weak)) uint64_t recomp_call_guest_proc(
+    uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9);
 uint64_t call_window_proc(GuestCtx& c, uint64_t proc, const VirtualMessage& m) {
   if (!proc) return 0;
   const uint64_t rva = proc >= c.image_base && c.image_base
       ? proc - c.image_base : proc;
   GuestFn fn = find_guest_fn(rva);
   if (!fn) {
+    // Real WndProc is a lifted guest VA, never registered: bridge it.
+    if (recomp_call_guest_proc && proc >= 0x140001000ull &&
+        proc < 0x144600000ull)
+      return recomp_call_guest_proc(proc, m.hwnd, m.message, m.wparam,
+                                    static_cast<uint64_t>(m.lparam));
     DMC5RT_LOG("dmc5rt", "[user32] WndProc RVA is not registered");
     return 0;
   }
@@ -202,7 +210,7 @@ void s_create_window(GuestCtx& c) {
   }
   const std::string class_name = fold(utf8_ascii(c, c.gpr[RDX]));
   const std::string title = utf8_ascii(c, c.gpr[8]);
-  std::lock_guard<std::mutex> lock(g_mutex);
+  std::unique_lock<std::mutex> lock(g_mutex);
   auto cls = g_classes.find(class_name);
   if (cls == g_classes.end()) { c.gpr[RAX] = 0; return; }
   const uint64_t handle = g_next_window.fetch_add(0x10);
@@ -221,7 +229,35 @@ void s_create_window(GuestCtx& c) {
   w.width = static_cast<int32_t>(width);
   w.height = static_cast<int32_t>(height);
   w.id = menu;
+  const uint64_t proc = w.wndproc;
+  const int32_t win_w = w.width, win_h = w.height;
   g_windows.emplace(handle, std::move(w));
+  lock.unlock();
+  // Win32 sends WM_CREATE synchronously; -1 from WndProc aborts creation.
+  // CREATESTRUCTW (112 bytes) in guest scratch below rsp.
+  uint64_t cs = c.gpr[RSP] >= 0x200 ? c.gpr[RSP] - 0x200 : 0;
+  if (cs) {
+    for (int i = 0; i < 112; i += 8) guest_write(c, cs + i, (uint64_t)0);
+    guest_write(c, cs + 24, handle);            // hwndParent slot area
+    guest_write(c, cs + 40, (uint64_t)(uint32_t)win_h);
+    guest_write(c, cs + 44, (uint64_t)(uint32_t)win_w);
+  }
+  uint64_t created = call_window_proc(
+      c, proc, VirtualMessage{handle, 0x0001 /*WM_CREATE*/, 0,
+                              cs});
+  if (created == (uint64_t)-1) {
+    std::lock_guard<std::mutex> g(g_mutex);
+    g_windows.erase(handle);
+    c.gpr[RAX] = 0;
+    return;
+  }
+  call_window_proc(c, proc,
+                   VirtualMessage{handle, 0x0005 /*WM_SIZE*/, 0,
+                                  (((uint64_t)(uint16_t)win_h << 16) |
+                                            (uint16_t)win_w)});
+  std::fprintf(stderr,
+               "checkpoint window create hwnd=0x%llx class=%s %dx%d\n",
+               (unsigned long long)handle, class_name.c_str(), win_w, win_h);
   c.gpr[RAX] = handle;
 }
 void s_destroy_window(GuestCtx& c) {

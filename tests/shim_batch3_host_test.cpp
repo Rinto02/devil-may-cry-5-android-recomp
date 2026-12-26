@@ -275,6 +275,34 @@ int main() {
   CHECK(call(K,"WaitForSingleObject",th,5000)==0);
   CHECK(call(K,"GetExitCodeThread",th,F)==1);
   uint32_t code=0; guest_read(ctx,F,code); CHECK(code==100);
+  // SHGetFolderPathW: path buffer is stack arg 0, flags in r9.
+  // Regression: shim wrote to r9 (flags=0), returned S_OK, buffer empty.
+  stack(0, F);
+  CHECK(call("shell32.dll","SHGetFolderPathW",0,0x1C,0,0)==0);
+  CHECK(get16(F)=="C:\\Users\\Player\\AppData\\Local");
+  stack(0, F);
+  CHECK(call("shell32.dll","SHGetFolderPathA",0,0x05,0,0)==0);
+  CHECK(std::strcmp((const char*)ctx.mem+F,
+                    "C:\\Users\\Player\\Documents")==0);
+  // A-variant path APIs (GetProcAddress surface)
+  CHECK(call(K,"GetModuleFileNameA",0,F,260)>0);
+  CHECK(std::strstr((const char*)ctx.mem+F,"DevilMayCry5.exe")!=nullptr);
+  CHECK(call(K,"GetCurrentDirectoryA",260,F)>0);
+  CHECK(call(K,"GetTempPathW",260,F)>0 && get16(F).size()>3);
+  put8(A,"configs\\runtime.args");
+  CHECK(call(K,"GetFullPathNameA",A,260,F,G)>0);
+  CHECK(std::strstr((const char*)ctx.mem+F,"runtime.args")!=nullptr);
+  // Suspended thread: no run until ResumeThread, tid agrees.
+  guest_write(ctx,0x6000,(uint64_t)0);
+  stack(0,4); stack(1,E);  // CREATE_SUSPENDED, id out
+  uint64_t sth = call(K,"CreateThread",0,0,0x777000,41);
+  CHECK(sth!=0);
+  uint32_t stid=0; guest_read(ctx,E,stid); CHECK(stid!=0);
+  CHECK(call(K,"WaitForSingleObject",sth,50)==0x102);
+  CHECK(call(K,"ResumeThread",sth)==1);
+  CHECK(call(K,"WaitForSingleObject",sth,5000)==0);
+  CHECK(call(K,"GetExitCodeThread",sth,F)==1);
+  guest_read(ctx,F,code); CHECK(code==42);
   // WaitForMultipleObjectsEx over events
   uint64_t ev1 = call(K,"CreateEventW",0,1,0,0);
   uint64_t ev2 = call(K,"CreateEventW",0,1,1,0);

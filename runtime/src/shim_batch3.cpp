@@ -437,6 +437,44 @@ void s_get_module_file_name_w(GuestCtx& c) {  // (module, buffer, size)
       c, c.gpr[RDX], c.gpr[8],
       utf8_to_wide("C:\\Games\\DevilMayCry5\\DevilMayCry5.exe"));
 }
+uint64_t return_narrow_string(GuestCtx& c, uint64_t buf, uint64_t size,
+                              const char* text) {
+  size_t n = std::strlen(text);
+  if (!buf || !size) return n + 1;
+  size_t w = std::min<size_t>(n, (size_t)size - 1);
+  for (size_t i = 0; i < w; i++) guest_write(c, buf + i, (uint8_t)text[i]);
+  guest_write(c, buf + w, (uint8_t)0);
+  return w;
+}
+void s_get_module_file_name_a(GuestCtx& c) {
+  c.gpr[RAX] = return_narrow_string(
+      c, c.gpr[RDX], c.gpr[8], "C:\\Games\\DevilMayCry5\\DevilMayCry5.exe");
+}
+void s_get_current_directory_a(GuestCtx& c) {
+  c.gpr[RAX] = return_narrow_string(c, c.gpr[RDX], c.gpr[RCX],
+                                    "C:\\Games\\DevilMayCry5");
+}
+void s_get_system_directory_a(GuestCtx& c) {
+  c.gpr[RAX] = return_narrow_string(c, c.gpr[RCX], c.gpr[RDX],
+                                    "C:\\Windows\\System32");
+}
+void s_get_windows_directory_w(GuestCtx& c) {
+  c.gpr[RAX] = return_wide_string(c, c.gpr[RCX], c.gpr[RDX],
+                                  utf8_to_wide("C:\\Windows"));
+}
+void s_get_windows_directory_a(GuestCtx& c) {
+  c.gpr[RAX] = return_narrow_string(c, c.gpr[RCX], c.gpr[RDX], "C:\\Windows");
+}
+void s_get_temp_path_w(GuestCtx& c) {  // (size, buffer)
+  c.gpr[RAX] = return_wide_string(
+      c, c.gpr[RDX], c.gpr[RCX],
+      utf8_to_wide("C:\\Users\\Player\\AppData\\Local\\Temp\\"));
+}
+void s_get_temp_path_a(GuestCtx& c) {
+  c.gpr[RAX] = return_narrow_string(
+      c, c.gpr[RDX], c.gpr[RCX],
+      "C:\\Users\\Player\\AppData\\Local\\Temp\\");
+}
 void s_get_system_directory_w(GuestCtx& c) {
   c.gpr[RAX] = return_wide_string(c, c.gpr[RCX], c.gpr[RDX],
                                   utf8_to_wide("C:\\Windows\\System32"));
@@ -1250,6 +1288,24 @@ void s_get_full_path_name_w(GuestCtx& c) {  // (name, size, buffer, filePart)
   }
   c.gpr[RAX] = w.size();
 }
+void s_get_full_path_name_a(GuestCtx& c) {  // (name, size, buffer, filePart)
+  std::string name = read_narrow(c, c.gpr[RCX]);
+  for (char& ch : name) if (ch == '/') ch = '\\';
+  std::string full = (name.size() >= 2 && name[1] == ':')
+                         ? name
+                         : "C:\\Games\\DevilMayCry5\\" + name;
+  if (!c.gpr[8] || c.gpr[RDX] <= full.size()) {
+    c.gpr[RAX] = full.size() + 1; return;
+  }
+  for (size_t i = 0; i <= full.size(); i++)
+    guest_write(c, c.gpr[8] + i, (uint8_t)full[i]);
+  if (c.gpr[9]) {
+    size_t slash = full.find_last_of('\\');
+    guest_write(c, c.gpr[9],
+                c.gpr[8] + (slash == std::string::npos ? 0 : slash + 1));
+  }
+  c.gpr[RAX] = full.size();
+}
 // INI profile strings. Windows profile files are commonly UTF-16LE
 // with BOM (WritePrivateProfileStringW output) or ANSI/UTF-8; decode
 // all, trim space, skip ;/# comments, match section/key ASCII
@@ -1964,15 +2020,30 @@ void s_co_create_guid(GuestCtx& c) {
   c.mem[c.gpr[RCX] + 8] = (c.mem[c.gpr[RCX] + 8] & 0x3F) | 0x80;  // variant
   c.gpr[RAX] = 0;
 }
+const char* folder_path_for(uint32_t csidl) {
+  switch (csidl & 0xFF) {
+    case 0x1A: return "C:\\Users\\Player\\AppData\\Roaming";
+    case 0x1C: return "C:\\Users\\Player\\AppData\\Local";
+    case 0x23: return "C:\\ProgramData";
+    case 0x26: return "C:\\Program Files";
+    default: return "C:\\Users\\Player\\Documents";
+  }
+}
 void s_sh_get_folder_path_w(GuestCtx& c) {  // (hwnd, csidl, token, flags, path)
-  uint32_t csidl = (uint32_t)c.gpr[RDX] & 0xFF;
-  const char* path = "C:\\Users\\Player\\Documents";
-  if (csidl == 0x1A) path = "C:\\Users\\Player\\AppData\\Roaming";
-  else if (csidl == 0x1C) path = "C:\\Users\\Player\\AppData\\Local";
-  else if (csidl == 0x23) path = "C:\\ProgramData";
-  else if (csidl == 0x26) path = "C:\\Program Files";
-  if (!c.gpr[9]) { c.gpr[RAX] = 0x80070057u; return; }
-  write_wide(c, c.gpr[9], utf8_to_wide(path));
+  // Path buffer is the 5th (stack) arg. Reading c.gpr[9] (flags, usually
+  // 0) wrote the string nowhere and returned S_OK with the guest buffer
+  // untouched/empty -- an empty path input to the normalize routine that
+  // underflows its length math (dispatch 5361, rip 0x142533534).
+  uint64_t buf = stack_arg(c, 0);
+  if (!buf) { c.gpr[RAX] = 0x80070057u; return; }
+  write_wide(c, buf, utf8_to_wide(folder_path_for((uint32_t)c.gpr[RDX])));
+  c.gpr[RAX] = 0;
+}
+void s_sh_get_folder_path_a(GuestCtx& c) {
+  uint64_t buf = stack_arg(c, 0);
+  if (!buf) { c.gpr[RAX] = 0x80070057u; return; }
+  const char* path = folder_path_for((uint32_t)c.gpr[RDX]);
+  for (size_t i = 0;; i++) { guest_write(c, buf + i, (uint8_t)path[i]); if (!path[i]) break; }
   c.gpr[RAX] = 0;
 }
 void s_command_line_to_argv_w(GuestCtx& c) {  // (cmdline, argcOut)
@@ -2133,6 +2204,13 @@ void register_batch3_shims() {
   register_shim("kernel32.dll", "FreeLibrary", s_free_library);
   register_shim("kernel32.dll", "GetModuleHandleExA", s_get_module_handle_ex_a);
   register_shim("kernel32.dll", "GetModuleFileNameW", s_get_module_file_name_w);
+  register_shim("kernel32.dll", "GetModuleFileNameA", s_get_module_file_name_a);
+  register_shim("kernel32.dll", "GetCurrentDirectoryA", s_get_current_directory_a);
+  register_shim("kernel32.dll", "GetSystemDirectoryA", s_get_system_directory_a);
+  register_shim("kernel32.dll", "GetWindowsDirectoryW", s_get_windows_directory_w);
+  register_shim("kernel32.dll", "GetWindowsDirectoryA", s_get_windows_directory_a);
+  register_shim("kernel32.dll", "GetTempPathW", s_get_temp_path_w);
+  register_shim("kernel32.dll", "GetTempPathA", s_get_temp_path_a);
   register_shim("kernel32.dll", "GetSystemDirectoryW", s_get_system_directory_w);
   register_shim("kernel32.dll", "GetCurrentDirectoryW", s_get_current_directory_w);
   register_shim("kernel32.dll", "GetComputerNameW", s_get_computer_name_w);
@@ -2184,6 +2262,7 @@ void register_batch3_shims() {
   register_shim("kernel32.dll", "FindNextFileW", s_find_next_file_w);
   register_shim("kernel32.dll", "FindClose", s_find_close);
   register_shim("kernel32.dll", "GetFullPathNameW", s_get_full_path_name_w);
+  register_shim("kernel32.dll", "GetFullPathNameA", s_get_full_path_name_a);
   register_shim("kernel32.dll", "GetPrivateProfileStringW", s_get_private_profile_string_w);
   register_shim("kernel32.dll", "WritePrivateProfileStringW", s_write_private_profile_string_w);
   // CRT math
@@ -2296,6 +2375,7 @@ void register_batch3_shims() {
   register_shim("ole32.dll", "CoUninitialize", s_co_uninitialize);
   register_shim("ole32.dll", "CoCreateGuid", s_co_create_guid);
   register_shim("shell32.dll", "SHGetFolderPathW", s_sh_get_folder_path_w);
+  register_shim("shell32.dll", "SHGetFolderPathA", s_sh_get_folder_path_a);
   register_shim("shell32.dll", "CommandLineToArgvW", s_command_line_to_argv_w);
   register_shim("shell32.dll", "DragAcceptFiles", s_drag_accept_files);
   register_shim("advapi32.dll", "GetUserNameW", s_get_user_name_w);

@@ -3,10 +3,12 @@
 #include "dmc5rt/raw_input.h"
 #include "dmc5rt/log.h"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <limits>
@@ -85,16 +87,26 @@ static void s_qpf(GuestCtx& c) {
   uint64_t v = 10000000;
   c.gpr[RAX] = guest_write(c, c.gpr[RCX], v) ? 1 : 0;
 }
+static thread_local uint32_t tls_guest_tid = 0;
 static void s_tid(GuestCtx& c) {
-  c.gpr[RAX] = (uint64_t)std::hash<std::thread::id>{}(
-      std::this_thread::get_id()) & 0x7fffffff;
-  if (!c.gpr[RAX]) c.gpr[RAX] = 1;
+  // CreateThread allocates the id and the thread body records it in
+  // tls_guest_tid, so id_out and GetCurrentThreadId agree (hash of the
+  // host id never matched the handle-derived id_out).
+  if (!tls_guest_tid) tls_guest_tid = 0x1000;  // main thread
+  c.gpr[RAX] = tls_guest_tid;
 }
 static void s_pid(GuestCtx& c) { c.gpr[RAX] = 601150; }
 static void s_sleep(GuestCtx& c) {
   uint32_t ms = (uint32_t)c.gpr[RCX];
-  if (ms && ms != 0xffffffffu)
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms > 100 ? 100 : ms));
+  // Sleep the full duration: capping at 100 ms turns timed waits into
+  // busy-spin polling (415 Sleep refs). INFINITE sleeps in slices.
+  if (ms == 0xffffffffu) {
+    for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+  } else if (ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+  } else {
+    std::this_thread::yield();
+  }
   c.gpr[RAX] = 0;
 }
 // VirtualAlloc family. Identity mode (device): real mmap, guest VA ==
@@ -1062,7 +1074,16 @@ static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)
 struct ThreadInfo {
   uint32_t exit_code = 259;  // STILL_ACTIVE
   int priority = 0; uint64_t affinity = 0; bool boost_disabled = false;
+  uint32_t tid = 0;
+  bool suspended = false, started = false;
+  uint64_t start = 0, param = 0;
+  GuestFn fn = nullptr;
+  GuestCtx ctx{};
 };
+// Lifted start routines (guest VA 0x14...) run through the adapter
+// bridge; weak so host tests without the adapter link still build.
+extern "C" __attribute__((weak)) uint32_t recomp_run_guest_thread(
+    uint64_t start, uint64_t param);
 static std::unordered_map<uint64_t, ThreadInfo>& thread_infos() {
   static std::unordered_map<uint64_t, ThreadInfo> m; return m;
 }
@@ -1070,6 +1091,39 @@ static uint64_t cpu_mask() {
   unsigned n = std::thread::hardware_concurrency();
   if (!n) n = 8;
   return n >= 64 ? ~0ull : ((1ull << n) - 1);
+}
+static void launch_thread(uint64_t h) {
+  ThreadInfo info;
+  {
+    std::lock_guard<std::mutex> g(syncs_m());
+    auto it = thread_infos().find(h);
+    if (it == thread_infos().end() || it->second.started) return;
+    it->second.started = true;
+    it->second.suspended = false;
+    info = it->second;
+  }
+  auto obj = sync_at(h);
+  std::thread([h, info, obj]() mutable {
+    tls_guest_tid = info.tid;
+    uint32_t code = 0;
+    try {
+      if (info.fn) {
+        GuestCtx tc = info.ctx;
+        tc.gpr[RCX] = info.param;
+        info.fn(tc);
+        code = (uint32_t)tc.gpr[RAX];
+      } else if (recomp_run_guest_thread) {
+        code = recomp_run_guest_thread(info.start, info.param);
+      }
+    } catch (const GuestExit& e) { code = (uint32_t)e.code; }
+      catch (const GuestException& e) { code = e.code; }
+    {
+      std::lock_guard<std::mutex> g(syncs_m());
+      thread_infos()[h].exit_code = code;
+    }
+    { std::lock_guard<std::mutex> g(obj->m); obj->signaled = true; }
+    obj->cv.notify_all();
+  }).detach();
 }
 static void s_create_thread(GuestCtx& c) {
   // (attr, stackSize, startAddress, parameter, flags, threadIdOut)
@@ -1080,30 +1134,45 @@ static void s_create_thread(GuestCtx& c) {
   GuestFn fn = find_guest_fn(start);
   if (!fn && c.image_base && start >= c.image_base)
     fn = find_guest_fn(start - c.image_base);
-  if (!fn) {  // start routine not lifted/registered: fail loudly
+  bool guest_va = start >= 0x140001000ull && start < 0x144600000ull;
+  if (!fn && !(guest_va && recomp_run_guest_thread)) {
     set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
   }
   uint64_t h = next_handle();
-  auto obj = sync_at(h);
-  { std::lock_guard<std::mutex> g(syncs_m()); thread_infos()[h] = ThreadInfo{}; }
-  if (id_out) guest_write(c, id_out, (uint32_t)(h & 0x7fffffff));
-  if (!(flags & 4)) {  // not CREATE_SUSPENDED
-    GuestCtx tc = c;
-    std::thread([tc, fn, param, h, obj]() mutable {
-      tc.gpr[RCX] = param;
-      uint32_t code = 0;
-      try { fn(tc); code = (uint32_t)tc.gpr[RAX]; }
-      catch (const GuestExit& e) { code = (uint32_t)e.code; }
-      catch (const GuestException& e) { code = e.code; }
-      {
-        std::lock_guard<std::mutex> g(syncs_m());
-        thread_infos()[h].exit_code = code;
-      }
-      { std::lock_guard<std::mutex> g(obj->m); obj->signaled = true; }
-      obj->cv.notify_all();
-    }).detach();
-  }
+  sync_at(h);
+  static std::atomic<uint32_t> next_tid{0x2000};
+  ThreadInfo info;
+  info.tid = next_tid.fetch_add(4);
+  info.start = start; info.param = param; info.fn = fn; info.ctx = c;
+  info.suspended = (flags & 4) != 0;  // CREATE_SUSPENDED
+  { std::lock_guard<std::mutex> g(syncs_m()); thread_infos()[h] = info; }
+  if (id_out) guest_write(c, id_out, info.tid);
+  std::fprintf(stderr,
+               "checkpoint thread create start=0x%llx param=0x%llx "
+               "handle=0x%llx tid=%u suspended=%d\n",
+               (unsigned long long)start, (unsigned long long)param,
+               (unsigned long long)h, info.tid, (int)info.suspended);
+  if (!info.suspended) launch_thread(h);
   c.gpr[RAX] = h;
+}
+static void s_resume_thread(GuestCtx& c) {
+  uint64_t h = c.gpr[RCX];
+  bool was_suspended = false, known = false;
+  {
+    std::lock_guard<std::mutex> g(syncs_m());
+    auto it = thread_infos().find(h);
+    if (it != thread_infos().end()) {
+      known = true;
+      was_suspended = it->second.suspended;
+    }
+  }
+  if (!known) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0xffffffffull; return; }
+  if (was_suspended) launch_thread(h);
+  c.gpr[RAX] = was_suspended ? 1 : 0;  // previous suspend count
+}
+static void s_suspend_thread(GuestCtx& c) { (void)c; c.gpr[RAX] = 0; }
+static void s_exit_thread(GuestCtx& c) {
+  throw GuestExit{(int)(uint32_t)c.gpr[RCX]};
 }
 static void s_exit_code_thread(GuestCtx& c) {
   std::lock_guard<std::mutex> g(syncs_m());
@@ -1327,6 +1396,9 @@ void register_win32_shims() {
   register_shim("kernel32.dll", "WakeAllConditionVariable", s_condvar_wake_all);
   register_shim("kernel32.dll", "SleepConditionVariableCS", s_condvar_sleep_cs);
   register_shim("kernel32.dll", "CreateThread", s_create_thread);
+  register_shim("kernel32.dll", "ResumeThread", s_resume_thread);
+  register_shim("kernel32.dll", "SuspendThread", s_suspend_thread);
+  register_shim("kernel32.dll", "ExitThread", s_exit_thread);
   register_shim("kernel32.dll", "GetExitCodeThread", s_exit_code_thread);
   register_shim("kernel32.dll", "GetExitCodeProcess", s_exit_code_process);
   register_shim("kernel32.dll", "WaitForMultipleObjectsEx", s_wait_multiple);

@@ -1,4 +1,5 @@
 #include "dmc5rt/win32_shim.h"
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -437,7 +438,17 @@ const char* kDevPath = "\\\\?\\PCI#VEN_5143&DEV_8250#5&1#{5b45201d-f2f2-4f3b-85b
 void write_wide(GuestCtx& c, uint64_t at, const char* t) {
   for (size_t i = 0;; i++) { guest_write(c, at + i * 2, (uint16_t)(uint8_t)t[i]); if (!t[i]) break; }
 }
-void s_setup_get_class_devs(GuestCtx& c) { ret(c, kDevList); }
+unsigned long g_setup_logs = 0;
+void setup_log(const char* what, uint64_t a, uint64_t b, uint64_t r) {
+  if (g_setup_logs++ < 32)
+    std::fprintf(stderr, "checkpoint setupdi %s a=0x%llx b=0x%llx ret=%llu\n",
+                 what, (unsigned long long)a, (unsigned long long)b,
+                 (unsigned long long)r);
+}
+void s_setup_get_class_devs(GuestCtx& c) {
+  setup_log("GetClassDevs", c.gpr[RCX], c.gpr[9], 1);
+  ret(c, kDevList);
+}
 void s_setup_enum_interfaces(GuestCtx& c) {  // (list, devinfo, guid, index, iface*)
   if (c.gpr[9] != 0 || !sarg(c, 0)) { set_last_error(259); ret(c, 0); return; }
   uint64_t at = sarg(c, 0);  // SP_DEVICE_INTERFACE_DATA: cbSize, GUID, Flags, Reserved
@@ -445,6 +456,7 @@ void s_setup_enum_interfaces(GuestCtx& c) {  // (list, devinfo, guid, index, ifa
   for (int i = 0; i < 16; i++) { uint8_t b = 0; if (c.gpr[8]) guest_read(c, c.gpr[8] + i, b); guest_write(c, at + 4 + i, b); }
   guest_write(c, at + 20, (uint32_t)1);  // SPINT_ACTIVE
   guest_write(c, at + 24, (uint64_t)0);
+  setup_log("EnumInterfaces", c.gpr[9], at, 1);
   ret(c, 1);
 }
 void s_setup_enum_info(GuestCtx& c) {  // (list, index, devinfo*)
@@ -464,7 +476,9 @@ void s_setup_registry_property(GuestCtx& c) {
   if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)1);  // REG_SZ
   if (sarg(c, 2)) guest_write(c, sarg(c, 2), need);
   if (!sarg(c, 0) || sarg(c, 1) < need) { set_last_error(122); ret(c, 0); return; }
-  write_wide(c, sarg(c, 0), val); ret(c, 1);
+  write_wide(c, sarg(c, 0), val);
+  setup_log("RegistryProperty", c.gpr[8], need, 1);
+  ret(c, 1);
 }
 void s_setup_detail(GuestCtx& c) {
   // (list, iface, detail, detailSize, requiredSize*, devinfo)
@@ -473,6 +487,7 @@ void s_setup_detail(GuestCtx& c) {
   if (!c.gpr[8] || c.gpr[9] < need) { set_last_error(122); ret(c, 0); return; }
   guest_write(c, c.gpr[8], (uint32_t)8);  // cbSize (x64 detail struct)
   write_wide(c, c.gpr[8] + 4, kDevPath);
+  setup_log("InterfaceDetail", c.gpr[9], need, 1);
   ret(c, 1);
 }
 void s_setup_instance_id(GuestCtx& c) {  // (list, devinfo, buffer, bufSize, required*)

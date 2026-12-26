@@ -8,6 +8,7 @@
 #include "dmc5rt/guest.h"
 #include "dmc5rt/win32_shim.h"
 #include <cctype>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -202,4 +203,48 @@ extern "C" uint64_t recomp_synthetic_import(const char *dll, const char *name) {
   if (recomp_bind_import(index, dll, name))
     return 0x7f1000000000ULL + (uint64_t)index * 16;
   return 0;
+}
+
+/* Guest-VA call bridges for CreateThread start routines and WndProc:
+ * both are lifted guest functions (0x14...), not registered shims, so
+ * find_guest_fn misses them and the old shims failed/returned 0.
+ * Build a fresh GenCpu on its own guest stack, push the exit sentinel
+ * as return address, and dispatch() the VA like generated code does.
+ * dispatch() routes guest image / synthetic import / registered VAs. */
+extern "C" void dispatch(void *cpu, uint64_t target);
+namespace {
+uint64_t call_guest_va(uint64_t va, uint64_t rcx, uint64_t rdx,
+                       uint64_t r8, uint64_t r9) {
+  // Fresh stack per call: a WndProc dispatch nests inside a guest
+  // thread's frames, so a reused buffer would corrupt the outer call.
+  uint8_t *stack = (uint8_t *)std::calloc(1, 1 << 20);
+  if (!stack) return 0;
+  GenCpu cpu{};
+  uint64_t rsp = (uint64_t)(uintptr_t)(stack + (1 << 20)) - 0x28;
+  rsp &= ~0xfull;
+  rsp -= 8;
+  *(uint64_t *)(uintptr_t)rsp = 0x7f2000000000ULL;  // EXIT_SENTINEL
+  cpu.gpr[1] = rcx; cpu.gpr[2] = rdx; cpu.gpr[8] = r8; cpu.gpr[9] = r9;
+  cpu.gpr[4] = rsp;
+  cpu.rip = va;
+  dispatch(&cpu, va);
+  uint64_t result = cpu.gpr[0];
+  std::free(stack);
+  return result;
+}
+}  // namespace
+extern "C" uint32_t recomp_run_guest_thread(uint64_t start, uint64_t param) {
+  std::fprintf(stderr, "checkpoint thread start=0x%llx param=0x%llx\n",
+               (unsigned long long)start, (unsigned long long)param);
+  std::fflush(stderr);
+  uint64_t code = call_guest_va(start, param, 0, 0, 0);
+  std::fprintf(stderr, "checkpoint thread exit start=0x%llx code=%llu\n",
+               (unsigned long long)start, (unsigned long long)code);
+  std::fflush(stderr);
+  return (uint32_t)code;
+}
+extern "C" uint64_t recomp_call_guest_proc(uint64_t va, uint64_t rcx,
+                                           uint64_t rdx, uint64_t r8,
+                                           uint64_t r9) {
+  return call_guest_va(va, rcx, rdx, r8, r9);
 }
