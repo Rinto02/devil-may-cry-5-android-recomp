@@ -24,6 +24,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -80,6 +83,7 @@ static void ensure_tls_slot(void) {
 #define RING_SIZE 32
 static struct {
     unsigned long seq, no;
+    long tid;
     uint64_t target, ret, rcx, rdx, r8, r9, rsp, rbx, rdi;
 } g_ring[RING_SIZE];
 static unsigned long g_ring_seq;
@@ -90,10 +94,10 @@ void recomp_dump_dispatch_ring(void) {
         __typeof__(g_ring[0]) *e = &g_ring[i % RING_SIZE];
         if (e->seq != i) continue;
         fprintf(stderr,
-                "checkpoint dispatch_ring #%lu target=0x%llx ret=0x%llx "
+                "checkpoint dispatch_ring #%lu tid=%ld target=0x%llx ret=0x%llx "
                 "rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx rsp=0x%llx "
                 "rbx=0x%llx rdi=0x%llx\n",
-                e->no, (unsigned long long)e->target,
+                e->no, e->tid, (unsigned long long)e->target,
                 (unsigned long long)e->ret, (unsigned long long)e->rcx,
                 (unsigned long long)e->rdx, (unsigned long long)e->r8,
                 (unsigned long long)e->r9, (unsigned long long)e->rsp,
@@ -273,6 +277,127 @@ static int target_plausible(uint64_t t) {
     if (t == EXIT_SENTINEL) return 1;
     return 0;
 }
+
+/* Per-thread fault forensics (device dispatch #11950603): after
+ * pak patch_008 read + patch_009 INVALID + signal_event, FATAL
+ * signal=11 fault_addr=0x9 (null object + byte field 9), same
+ * before/after the string-scan batch, so not a string scan. The
+ * harness only knew the MAIN thread cpu struct, so the dumped
+ * regs (guest_rip=synthetic import, rdi=object) were the waiting
+ * main thread's, not the faulting pak thread's -- the actual
+ * faulting regs/object were invisible. Register every thread's
+ * cpu at dispatch, track last dispatch per thread, and dump all
+ * of them (guarded object qwords) from the fault handler. */
+#define MAX_THREAD_CPUS 32
+static struct {
+    volatile long tid;
+    void *cpu;
+    unsigned long last_no;
+    uint64_t last_target, last_ret;
+} g_thread_cpus[MAX_THREAD_CPUS];
+static __thread int g_thread_slot = -1;
+static __thread void *g_thread_cpu;
+static long host_tid(void) { return (long)syscall(SYS_gettid); }
+static void register_thread_cpu(void *cpu, unsigned long no,
+                                uint64_t target, uint64_t ret) {
+    if (g_thread_cpu != cpu || g_thread_slot < 0) {
+        long tid = host_tid();
+        int slot = -1;
+        for (int i = 0; i < MAX_THREAD_CPUS; i++) {
+            if (g_thread_cpus[i].tid == tid) { slot = i; break; }
+            if (!g_thread_cpus[i].tid &&
+                __sync_bool_compare_and_swap(&g_thread_cpus[i].tid, 0, tid)) {
+                slot = i; break;
+            }
+        }
+        g_thread_slot = slot;
+        g_thread_cpu = cpu;
+        if (slot >= 0) g_thread_cpus[slot].cpu = cpu;
+    }
+    if (g_thread_slot >= 0) {
+        g_thread_cpus[g_thread_slot].last_no = no;
+        g_thread_cpus[g_thread_slot].last_target = target;
+        g_thread_cpus[g_thread_slot].last_ret = ret;
+    }
+}
+static int page_mapped(uint64_t addr) {
+    /* Android TBI: top byte is a tag, untag before probing. */
+    addr &= 0x00ffffffffffffffULL;
+    if (addr < 0x10000ULL) return 0;
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 4096;
+    unsigned char vec = 0;
+    return mincore((void *)(uintptr_t)(addr & ~(uint64_t)(ps - 1)),
+                   (size_t)ps, &vec) == 0;
+}
+static void dump_obj_qwords(const char *name, uint64_t base) {
+    if (!page_mapped(base)) {
+        fprintf(stderr, "checkpoint fault_obj %s=0x%llx unmapped\n",
+                name, (unsigned long long)base);
+        return;
+    }
+    fprintf(stderr, "checkpoint fault_obj %s=0x%llx qwords:", name,
+            (unsigned long long)base);
+    for (int i = 0; i < 16; i++) {
+        uint64_t v = 0;
+        if (page_mapped(base + i * 8))
+            memcpy(&v, (void *)(uintptr_t)((base + i * 8) &
+                                           0x00ffffffffffffffULL), 8);
+        fprintf(stderr, " [%d]=0x%llx", i, (unsigned long long)v);
+    }
+    fprintf(stderr, "\n");
+}
+void recomp_dump_fault_forensics(long fault_tid, uint64_t fault_addr) {
+    fprintf(stderr,
+            "checkpoint fault_forensics fault_tid=%ld fault_addr=0x%llx\n",
+            fault_tid, (unsigned long long)fault_addr);
+    for (int i = 0; i < MAX_THREAD_CPUS; i++) {
+        long tid = g_thread_cpus[i].tid;
+        uint64_t *g = (uint64_t *)g_thread_cpus[i].cpu;
+        if (!tid || !g) continue;
+        fprintf(stderr,
+                "checkpoint fault_thread tid=%ld%s cpu=%p rip=0x%llx "
+                "last_dispatch=#%lu target=0x%llx ret=0x%llx "
+                "rax=0x%llx rcx=0x%llx rdx=0x%llx rbx=0x%llx "
+                "rsp=0x%llx rbp=0x%llx rsi=0x%llx rdi=0x%llx "
+                "r8=0x%llx r9=0x%llx r10=0x%llx r14=0x%llx r15=0x%llx\n",
+                tid, tid == fault_tid ? " FAULTING" : "", (void *)g,
+                (unsigned long long)g[16], g_thread_cpus[i].last_no,
+                (unsigned long long)g_thread_cpus[i].last_target,
+                (unsigned long long)g_thread_cpus[i].last_ret,
+                (unsigned long long)g[0], (unsigned long long)g[1],
+                (unsigned long long)g[2], (unsigned long long)g[3],
+                (unsigned long long)g[4], (unsigned long long)g[5],
+                (unsigned long long)g[6], (unsigned long long)g[7],
+                (unsigned long long)g[8], (unsigned long long)g[9],
+                (unsigned long long)g[10], (unsigned long long)g[14],
+                (unsigned long long)g[15]);
+        if (tid == fault_tid) {
+            /* The null+9 object itself is gone; dump the objects
+             * the faulting thread was holding so the owner field
+             * that stayed null is named in one run. */
+            dump_obj_qwords("rdi", g[7]);
+            dump_obj_qwords("rcx", g[1]);
+            dump_obj_qwords("rax", g[0]);
+            dump_obj_qwords("rbx", g[3]);
+            dump_obj_qwords("r14", g[14]);
+            fprintf(stderr, "checkpoint fault_stack rsp=0x%llx:",
+                    (unsigned long long)g[4]);
+            for (int k = 0; k < 16; k++) {
+                uint64_t v = 0;
+                if (page_mapped(g[4] + k * 8))
+                    memcpy(&v, (void *)(uintptr_t)((g[4] + k * 8) &
+                                                   0x00ffffffffffffffULL), 8);
+                fprintf(stderr, " [%d]=0x%llx%s", k,
+                        (unsigned long long)v,
+                        target_plausible(v) ? "*" : "");
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+    fflush(stderr);
+}
+
 static void guard_target(void *cpu, uint64_t target, const char *kind) {
     if (target_plausible(target)) return;
     uint64_t *g = (uint64_t *)cpu;
@@ -350,7 +475,9 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
     {
         unsigned long seq = __sync_fetch_and_add(&g_ring_seq, 1);
         __typeof__(g_ring[0]) *e = &g_ring[seq % RING_SIZE];
-        e->seq = seq; e->no = dispatch_no; e->target = target;
+        e->seq = seq; e->no = dispatch_no; e->tid = host_tid();
+        e->target = target;
+        register_thread_cpu(cpu, dispatch_no, target, ret_addr);
         e->ret = ret_addr; e->rcx = g[1]; e->rdx = g[2];
         e->r8 = g[8]; e->r9 = g[9]; e->rsp = entry_rsp;
         e->rbx = g[3]; e->rdi = g[7];

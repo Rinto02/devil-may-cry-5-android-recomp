@@ -120,10 +120,26 @@ cat > "$LOG/harness.c" <<'EOF'
 #include <string.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <sys/syscall.h>
 static unsigned char *g_cpu;
 static void *g_lib;
 static void on_fault(int sig, siginfo_t *si, void *uc) {
-    (void)uc;
+    /* Host pc + faulting tid: the cpu regs below are the MAIN
+     * thread's struct, but the fault can be on the pak-load guest
+     * thread (dispatch #11950603 fault_addr=0x9 after patch_008);
+     * without tid/host-pc the dump named the wrong thread. */
+    uint64_t host_pc = 0, host_lr = 0;
+#if defined(__aarch64__)
+    if (uc) { host_pc = ((ucontext_t *)uc)->uc_mcontext.pc;
+              host_lr = ((ucontext_t *)uc)->uc_mcontext.regs[30]; }
+#elif defined(__x86_64__)
+    if (uc) host_pc = ((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
+#endif
+    long fault_tid = (long)syscall(SYS_gettid);
+    fprintf(stderr, "checkpoint FATAL host tid=%ld host_pc=0x%llx "
+            "host_lr=0x%llx si_code=%d\n", fault_tid,
+            (unsigned long long)host_pc, (unsigned long long)host_lr,
+            si ? si->si_code : 0);
     uint64_t *g = (uint64_t *)g_cpu;  // rax rcx rdx rbx rsp.. rip@+128
     fprintf(stderr, "checkpoint FATAL signal=%d fault_addr=%p "
             "guest_rip=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rsp=0x%llx\n",
@@ -149,6 +165,12 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
                 last_no ? last_no() : 0,
                 last_disp ? (unsigned long long)last_disp() : 0,
                 last_imp ? last_imp() : "-");
+        void (*dump_forensics)(long, uint64_t) =
+            (void (*)(long, uint64_t))dlsym(
+                g_lib, "recomp_dump_fault_forensics");
+        if (dump_forensics)
+            dump_forensics(fault_tid,
+                           (uint64_t)(uintptr_t)(si ? si->si_addr : 0));
         void (*dump_ring)(void) =
             (void (*)(void))dlsym(g_lib, "recomp_dump_dispatch_ring");
         if (dump_ring) dump_ring();
