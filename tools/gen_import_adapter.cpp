@@ -227,10 +227,10 @@ uint8_t *acquire_guest_stack() {
   std::lock_guard<std::mutex> g(g_stack_pool_m);
   if (!g_stack_pool.empty()) {
     uint8_t *s = g_stack_pool.back(); g_stack_pool.pop_back();
-    std::memset(s, 0, 1 << 20);
+    std::memset(s, 0, 16 << 20);
     return s;
   }
-  return (uint8_t *)std::calloc(1, 1 << 20);
+  return (uint8_t *)std::calloc(1, 16 << 20); /* guest stack 16MB: cleanup loop depth */
 }
 void release_guest_stack(uint8_t *s) {
   std::lock_guard<std::mutex> g(g_stack_pool_m);
@@ -243,7 +243,7 @@ uint64_t call_guest_va(uint64_t va, uint64_t rcx, uint64_t rdx,
   uint8_t *stack = acquire_guest_stack();
   if (!stack) return 0;
   GenCpu cpu{};
-  uint64_t rsp = ((uint64_t)(uintptr_t)(stack + (1 << 20)) &
+  uint64_t rsp = ((uint64_t)(uintptr_t)(stack + (16 << 20)) &
                   0x00FFFFFFFFFFFFFFull) - 0x28;  // untag: guest sign-bit ptr idiom
   rsp &= ~0xfull;
   rsp -= 8;

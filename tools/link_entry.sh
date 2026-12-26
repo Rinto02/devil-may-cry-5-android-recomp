@@ -121,6 +121,7 @@ cat > "$LOG/harness.c" <<'EOF'
 #include <ucontext.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <pthread.h>
 static unsigned char *g_cpu;
 static void *g_lib;
 /* Dump entry points resolved ONCE after dlopen: dlsym() inside a
@@ -226,6 +227,16 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
     fflush(stderr);
     _exit(sig == 6 ? 134 : 4);
 }
+struct recomp_entry_args { int (*run)(void *, void *); void *fn; void *cpu; int ret; };
+void *recomp_entry_tramp(void *a) {
+    struct recomp_entry_args *ea = a;
+    static unsigned char alt_stack[65536];
+    stack_t ss; ss.ss_sp = alt_stack; ss.ss_size = sizeof alt_stack;
+    ss.ss_flags = 0; sigaltstack(&ss, NULL);
+    ea->ret = ea->run ? ea->run(ea->fn, ea->cpu)
+                      : (((void (*)(void *))ea->fn)(ea->cpu), 0);
+    return NULL;
+}
 int main(int argc, char **argv) {
     /* Alt signal stack: a stack-overflow fault (deep lifted
      * recursion on a 1MB bionic thread stack) cannot run the
@@ -295,7 +306,7 @@ int main(int argc, char **argv) {
     if (fn && getenv("ENTRY_CALL")) {
         static unsigned char cpu[65536];
         g_cpu = cpu;
-        static unsigned char stack[1 << 20];
+        static unsigned char stack[16 << 20];
         /* CPU layout: rax,rcx,rdx,rbx,rsp,... rsp at offset 32.
          * Guest stack grows down from a real host buffer. */
         *(uint64_t *)(cpu + 32) = (uint64_t)(stack + sizeof stack - 64) & 0x00FFFFFFFFFFFFFFull;
@@ -303,8 +314,24 @@ int main(int argc, char **argv) {
         fflush(stdout);
         int (*run_entry)(void *, void *) =
             (int (*)(void *, void *))dlsym(h, "recomp_run_entry");
-        int returned = run_entry ? run_entry(fn, cpu)
+        /* Entry host stack 64MB via pthread (see guest threads):
+         * lifted recursion exhausted bionic 1MB default stack,
+         * fault_addr=cpu-0xf8288 at rip=0x1424cf394, 3x device. */
+        static struct { int (*run)(void *, void *); void *fn; void *cpu; int ret; } ea;
+        ea.run = run_entry; ea.fn = fn; ea.cpu = cpu; ea.ret = 0;
+        extern void *recomp_entry_tramp(void *);
+        pthread_attr_t attr; pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 64u << 20);
+        pthread_t eth;
+        int returned;
+        if (pthread_create(&eth, &attr, recomp_entry_tramp, &ea) == 0) {
+            printf("checkpoint entry host_stack=64MB\n"); fflush(stdout);
+            pthread_join(eth, NULL); returned = ea.ret;
+        } else {
+            returned = run_entry ? run_entry(fn, cpu)
                                  : (((void (*)(void *))fn)(cpu), 0);
+        }
+        pthread_attr_destroy(&attr);
         printf("checkpoint entry_call=%s\n",
                returned ? "returned" : "fell_through");
         /* Teardown: detached guest/timer threads may still be
@@ -336,7 +363,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-if "$CC" -O0 -g0 -w "$LOG/harness.c" -o "$LOG/harness" -ldl 2>"$LOG/harness-build.log"; then
+if "$CC" -O0 -g0 -w "$LOG/harness.c" -o "$LOG/harness" -ldl -lpthread 2>"$LOG/harness-build.log"; then
   HARNESS_RC=skip
 else
   HARNESS_RC=build_fail

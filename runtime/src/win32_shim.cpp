@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <deque>
+#include <functional>
 #include <vector>
 #if defined(__unix__) || defined(__ANDROID__)
 #include <csignal>
@@ -28,6 +29,7 @@
 #include <sys/syscall.h>
 #include <sched.h>
 #include <unistd.h>
+#include <pthread.h>
 #endif
 #include <memory>
 // M2 real shims for the census-pinned surface core. Args rcx,rdx,r8,r9
@@ -1537,7 +1539,13 @@ static void launch_thread(uint64_t h) {
   }
   auto obj = sync_at(h);
   diag_thread_delta(1);
-  std::thread([h, info, obj]() mutable {
+  // Host stack: lifted guest calls recurse as host calls, and the
+  // cleanup loop at rip=0x1424cf394 faulted 3x at fault_addr exactly
+  // cpu-0xf8288 (ends 1fb0) with r13 readable -- bionic's default
+  // 1MB pthread stack exhausted, guard page below it. Windows
+  // threads get 1MB guest stack but host frames here are far larger
+  // per guest frame, so guest threads run on a 64MB host stack.
+  std::function<void()> body = [h, info, obj]() mutable {
     tls_guest_tid = info.tid;
 #if defined(__unix__) || defined(__ANDROID__)
     // Per-thread alt signal stack (sigaltstack does not inherit):
@@ -1594,7 +1602,30 @@ static void launch_thread(uint64_t h) {
     { char d[64]; std::snprintf(d, sizeof d, "handle=0x%llx start=0x%llx",
         (unsigned long long)h, (unsigned long long)info.start);
       shutdown_trace("thread_exit", d, (int32_t)code); }
-  }).detach();
+  };
+#if defined(__unix__) || defined(__ANDROID__)
+  {
+    auto *fn = new std::function<void()>(std::move(body));
+    pthread_attr_t attr; pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64u << 20);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    int rc = pthread_create(&th, &attr,
+        [](void *a) -> void * {
+          auto *f = (std::function<void()> *)a; (*f)(); delete f;
+          return nullptr;
+        }, fn);
+    pthread_attr_destroy(&attr);
+    if (rc == 0) {
+      std::fprintf(stderr, "checkpoint thread host_stack=64MB handle=0x%llx\n",
+                   (unsigned long long)h);
+      return;
+    }
+    std::fprintf(stderr, "checkpoint thread host_stack=fallback rc=%d\n", rc);
+    body = std::move(*fn); delete fn;
+  }
+#endif
+  std::thread(std::move(body)).detach();
 }
 static void s_create_thread(GuestCtx& c) {
   // (attr, stackSize, startAddress, parameter, flags, threadIdOut)
