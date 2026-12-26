@@ -28,13 +28,24 @@ void dx11_present() { if (g_init) g_presents++; }
 void dx11_shutdown() { g_init = false; }
 uint64_t dx11_present_count() { return g_presents.load(); }
 static std::atomic<uint64_t> g_swapchains{0},g_devices{0},g_fatals{0},g_quits{0},g_destroys{0},g_exits{0};
+static std::atomic<uint64_t> g_getbuffer{0},g_rtv{0},g_dsv{0},g_shader{0},g_buffer{0},g_texture{0},g_view{0},g_state{0},g_create_fail{0},g_draw{0},g_clear{0};
 void milestone_note(const char* why){
   std::string w=why?why:"";
   if(w.rfind("swapchain",0)==0)g_swapchains++; else if(w.rfind("device",0)==0)g_devices++;
   else if(w.rfind("fatal",0)==0)g_fatals++; else if(w.rfind("quit",0)==0)g_quits++;
   else if(w.rfind("destroy",0)==0)g_destroys++; else if(w.rfind("exit",0)==0)g_exits++;
-  std::fprintf(stderr,"checkpoint milestone_summary why=%s devices=%llu swapchains=%llu presents=%llu fatals=%llu quits=%llu destroys=%llu exits=%llu\n",why,
+  else if(w=="getbuffer")g_getbuffer++; else if(w=="rtv")g_rtv++;
+  else if(w=="dsv")g_dsv++; else if(w=="shader")g_shader++;
+  else if(w=="buffer")g_buffer++; else if(w=="texture")g_texture++;
+  else if(w=="view")g_view++; else if(w=="state")g_state++;
+  else if(w=="create_fail")g_create_fail++; else if(w=="draw")g_draw++;
+  else if(w=="clear")g_clear++;
+  std::fprintf(stderr,"checkpoint milestone_summary why=%s devices=%llu swapchains=%llu presents=%llu getbuffer=%llu rtv=%llu dsv=%llu shader=%llu buffer=%llu texture=%llu view=%llu state=%llu create_fail=%llu draw=%llu clear=%llu fatals=%llu quits=%llu destroys=%llu exits=%llu\n",why,
    (unsigned long long)g_devices.load(),(unsigned long long)g_swapchains.load(),(unsigned long long)g_presents.load(),
+   (unsigned long long)g_getbuffer.load(),(unsigned long long)g_rtv.load(),(unsigned long long)g_dsv.load(),
+   (unsigned long long)g_shader.load(),(unsigned long long)g_buffer.load(),(unsigned long long)g_texture.load(),
+   (unsigned long long)g_view.load(),(unsigned long long)g_state.load(),(unsigned long long)g_create_fail.load(),
+   (unsigned long long)g_draw.load(),(unsigned long long)g_clear.load(),
    (unsigned long long)g_fatals.load(),(unsigned long long)g_quits.load(),(unsigned long long)g_destroys.load(),(unsigned long long)g_exits.load());
 }
 
@@ -700,8 +711,11 @@ void com_dispatch(GuestCtx& c, int slot) {
         if (!buf) { c.gpr[RAX] = kEFail; return; }
         guest_write(c, buf + 16, device);
         if (!write_out(c, c.gpr[9], buf, "GetBuffer pp")) {
-          c.gpr[RAX] = kEInvalidArg; return;
+          milestone_note("create_fail"); c.gpr[RAX] = kEInvalidArg; return;
         }
+        std::fprintf(stderr, "checkpoint dxgi GetBuffer index=%llu buf=0x%llx\n",
+                     (unsigned long long)c.gpr[RDX], (unsigned long long)buf);
+        milestone_note("getbuffer");
         c.gpr[RAX] = kSOk; return;
       }
       break;
@@ -735,6 +749,7 @@ void com_dispatch(GuestCtx& c, int slot) {
           std::fprintf(stderr, "checkpoint d3d11 CreateShader slot=%d E_INVALIDARG bytecode=0x%llx len=%llu\n",
                        slot, (unsigned long long)c.gpr[RDX],
                        (unsigned long long)c.gpr[8]);
+          milestone_note("create_fail");
           c.gpr[RAX] = kEInvalidArg; return;
         }
         uint64_t obj = make_object(c, slot == 27 ? kContext : kChild);
@@ -758,12 +773,36 @@ void com_dispatch(GuestCtx& c, int slot) {
         if (backing_size > (256ull << 20)) backing_size = 256ull << 20;
         guest_write(c, obj + 200, backing_size);
         if (slot == 5) set_field32(c, obj, 208, d0 * 4);  // row pitch
-        guest_write(c, pp, obj);
+        if (!write_out(c, pp, obj, "Create pp")) {
+          std::fprintf(stderr, "checkpoint d3d11 Create slot=%d FAIL bad pp=0x%llx\n",
+                       slot, (unsigned long long)pp);
+          milestone_note("create_fail");
+          c.gpr[RAX] = kEInvalidArg; return;
+        }
+        static const char* kCreateNames[] = {"","","","Buffer","Texture1D",
+          "Texture2D","Texture3D","ShaderResourceView","UnorderedAccessView",
+          "RenderTargetView","DepthStencilView","InputLayout","VertexShader",
+          "GeometryShader","GeometryShaderWithStreamOutput","PixelShader",
+          "HullShader","DomainShader","ComputeShader","ClassLinkage",
+          "BlendState","DepthStencilState","RasterizerState","SamplerState",
+          "Query","Predicate","Counter","DeferredContext","OpenSharedResource"};
         static std::atomic<uint64_t> create_logs{0};
-        if (create_logs++ < 64 || slot >= 12)
-          std::fprintf(stderr, "checkpoint d3d11 Create slot=%d obj=0x%llx size=%llu\n",
-                       slot, (unsigned long long)obj,
+        if (create_logs++ < 200)
+          std::fprintf(stderr, "checkpoint d3d11 Create%s slot=%d obj=0x%llx size=%llu\n",
+                       kCreateNames[slot], slot, (unsigned long long)obj,
                        (unsigned long long)backing_size);
+        // Category milestone: first of each kind prints summary,
+        // later ones only count (grep tail stays readable).
+        auto cat = [&](std::atomic<uint64_t>& ctr, const char* name) {
+          if (ctr.load() == 0) milestone_note(name); else ctr++;
+        };
+        if (slot == 3) cat(g_buffer, "buffer");
+        else if (slot >= 4 && slot <= 6) cat(g_texture, "texture");
+        else if (slot == 7 || slot == 8) cat(g_view, "view");
+        else if (slot == 9) cat(g_rtv, "rtv");
+        else if (slot == 10) cat(g_dsv, "dsv");
+        else if (slot >= 12 && slot <= 18) cat(g_shader, "shader");
+        else if (slot >= 20 && slot <= 23) cat(g_state, "state");
         c.gpr[RAX] = kSOk; return;
       }
       if (slot == 29) {  // CheckFormatSupport(format, pSupport)
@@ -851,10 +890,58 @@ void com_dispatch(GuestCtx& c, int slot) {
         guest_write(c, pp, ctx);
         c.gpr[RAX] = kSOk; return;
       }
-      if (slot >= 45 && slot <= 49 || slot >= 52 && slot <= 60 ||
-          slot >= 65 && slot <= 68) {
-        std::fprintf(stderr, "checkpoint d3d11 Device slot=%d E_NOTIMPL\n", slot);
-        c.gpr[RAX] = kENotImpl; return;
+      if (slot == 52) {  // GetResourceTiling: zeroed tiling struct
+        if (c.gpr[8] && guest_range(c, c.gpr[8], 32))
+          std::memset(guest_ptr(c, c.gpr[8]), 0, 32);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 53) {  // CheckMultisampleQualityLevels1
+        if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)1);
+        c.gpr[RAX] = c.gpr[9] ? kSOk : kEInvalidArg; return;
+      }
+      if (slot == 65) {  // RegisterDeviceRemovedEvent(handle, cookie*)
+        if (c.gpr[8]) guest_write(c, c.gpr[8], (uint32_t)1);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 66) { c.gpr[RAX] = kSOk; return; }  // Unregister
+      if ((slot >= 45 && slot <= 49) || (slot >= 54 && slot <= 60) ||
+          slot == 67 || slot == 68) {
+        // CreateBlend/RasterizerState1/2, CreateDeviceContextState,
+        // OpenSharedResource1/ByName, CreateTexture2D1/3D1,
+        // CreateSRV1/UAV1/RTV1, CreateQuery1, OpenSharedFence,
+        // CreateFence: all create a child object; pp position varies.
+        uint64_t pp = 0;
+        if (slot == 47) pp = stack_arg_at(2);
+        else if (slot == 68) pp = stack_arg_at(0);
+        else if (slot == 45 || slot == 46 || slot == 56 || slot == 60)
+          pp = c.gpr[8];            // desc, pp
+        else pp = c.gpr[9];         // desc/resource, init/desc, pp
+        if (!pp) { milestone_note("create_fail");
+                   c.gpr[RAX] = kEInvalidArg; return; }
+        uint64_t obj = make_object(c, kChild);
+        if (!obj) { milestone_note("create_fail");
+                    c.gpr[RAX] = kEFail; return; }
+        guest_write(c, obj + 16, self);
+        set_field32(c, obj, 212, (uint32_t)slot);
+        if (slot == 47) {  // pChosenFeatureLevel at stack1
+          uint64_t chosen = stack_arg_at(1);
+          if (chosen) guest_write(c, chosen, field32(c, self, 24));
+        }
+        if (!write_out(c, pp, obj, "Create1 pp")) {
+          milestone_note("create_fail");
+          c.gpr[RAX] = kEInvalidArg; return;
+        }
+        std::fprintf(stderr, "checkpoint d3d11 Create1 slot=%d obj=0x%llx\n",
+                     slot, (unsigned long long)obj);
+        if (slot == 59) { if (!g_rtv.load()) milestone_note("rtv"); else g_rtv++; }
+        else if (slot == 54 || slot == 55) {
+          if (!g_texture.load()) milestone_note("texture"); else g_texture++;
+        } else if (slot == 57 || slot == 58) {
+          if (!g_view.load()) milestone_note("view"); else g_view++;
+        } else if (slot == 45 || slot == 46 || slot == 56) {
+          if (!g_state.load()) milestone_note("state"); else g_state++;
+        }
+        c.gpr[RAX] = kSOk; return;
       }
       if (slot == 63 || slot == 64) {  // void subresource copy: logged
         std::fprintf(stderr, "checkpoint d3d11 Device slot=%d subresource no-op\n",
@@ -905,6 +992,12 @@ void com_dispatch(GuestCtx& c, int slot) {
                        (unsigned long long)res, (unsigned long long)bsize,
                        pitch);
         c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 12 || slot == 13 || slot == 38) {  // Draw*
+        if (!g_draw.load()) milestone_note("draw"); else g_draw++;
+      }
+      if (slot == 50 || slot == 53) {  // ClearRenderTarget/DepthStencilView
+        if (!g_clear.load()) milestone_note("clear"); else g_clear++;
       }
       // Remaining context methods: void state/draw, accept no-op
       // until Vulkan backend records them; never E_NOTIMPL for void ABI.

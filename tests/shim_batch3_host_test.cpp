@@ -665,7 +665,20 @@ int main() {
     uint64_t ic1 = 0; guest_read(ctx, F, ic1); CHECK(ic1 == context);
     CHECK(com_call(device, 50, F) == 0);
     CHECK(com_call(device, 61, F) == 0);
-    CHECK(com_call(device, 68) == 0x80004001u);  // CreateFence honest
+    stack(0, F);
+    CHECK(com_call(device, 68, 0, 0, A, F) == 0);  // CreateFence pp stack0
+    uint64_t fence = 0; guest_read(ctx, F, fence); CHECK(fence != 0);
+    // Device1-5 creation slots (were E_NOTIMPL between swapchain
+    // and first present): BlendState1 pp=r8, Texture2D1/RTV1 pp=r9
+    CHECK(com_call(device, 45, A, F) == 0);
+    uint64_t bs1 = 0; guest_read(ctx, F, bs1); CHECK(bs1 != 0);
+    CHECK(com_call(device, 54, A, 0, F) == 0);
+    uint64_t tex1 = 0; guest_read(ctx, F, tex1); CHECK(tex1 != 0);
+    CHECK(com_call(device, 59, tex1, 0, F) == 0);
+    uint64_t rtv1 = 0; guest_read(ctx, F, rtv1); CHECK(rtv1 != 0);
+    CHECK(com_call(device, 9, tex1, 0, F) == 0);   // CreateRenderTargetView
+    uint64_t rtv = 0; guest_read(ctx, F, rtv); CHECK(rtv != 0);
+    CHECK(com_call(device, 9, tex1, 0, 0x7ffffffff000ull) == 0x80070057u);  // bad pp honest
     // ID3D11DeviceContext1-4
     CHECK(qi_ok(context, {0xbbb2c6fa,0xb5fb,0x4082,{0x8e,0x6b,0x38,0x8b,0x8c,0xfa,0x90,0xe1}}));
     CHECK(qi_ok(context, {0x420d5b32,0xb90c,0x4da4,{0xbe,0xf0,0x35,0x9f,0x6a,0x24,0xa8,0x3a}}));
