@@ -612,6 +612,7 @@ static unsigned long g_callee_saved_restores;
  * instead of leaving a stale pending jump for an unrelated
  * later call on this thread. */
 static __thread uint64_t g_tail_target;
+static __thread int g_tail_from_jmp;
 static unsigned long g_tail_hops;
 static unsigned long g_tail_unwinds;
 struct tramp_frame {
@@ -620,8 +621,66 @@ struct tramp_frame {
     void *cpu;
     unsigned depth;
     struct tramp_frame *prev;
+    /* Callee-saved snapshot at frame entry (= caller values at
+     * dispatch): captured continuations restore these, since
+     * their dispatch call_target frames are longjmped over. */
+    uint64_t saved[8];
+    unsigned char xmm[10][16];
 };
 static __thread struct tramp_frame *g_tramp_top;
+/* Explicit continuation stack (device 2026-12-27, dispatch
+ * #12174243, rip=0x1424cf223, fault_addr exactly cpu-0x40002a8 =
+ * whole 64MB host stack again, tail_trampoline hops=1): the loop
+ * back-edge is NOT a dispatch_jmp shape on device -- link_entry
+ * never ran postprocess/compile, so dispatch+return chunks were
+ * never converted (fixed in link_entry.sh), and any remaining
+ * call-shape loop (push ret; dispatch; rip=next) still recurses
+ * one host chain per iteration. Root fix for every shape: when
+ * dispatch depth reaches 256, collapse the host chain to a
+ * shallow frame (depth <=32, same cpu) and capture every
+ * intermediate continuation ([entry_rsp] ret addr) plus this
+ * call's continuation on a heap stack; run_guest's loop then
+ * executes target, then continuations in LIFO order as guest
+ * rsp returns to each call level. Genuine deep recursion keeps
+ * exact semantics (continuations execute on unwind); loop leaks
+ * prune stale continuations when guest rsp has moved past them.
+ * Host depth is bounded regardless of guest transfer shape. */
+struct cont_frame {
+    uint64_t ret;
+    uint64_t call_rsp;
+    uint64_t saved[8];
+    unsigned char xmm[10][16];
+    int restore;
+    void *cpu;
+    void *owner; /* resume tramp_frame whose loop executes it */
+};
+static __thread struct cont_frame *g_cont;
+static __thread size_t g_cont_n, g_cont_cap;
+static unsigned long g_stack_collapses;
+static const int kContSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
+static void push_cont(void *cpu, uint64_t ret, uint64_t call_rsp,
+                      int restore, void *owner,
+                      const struct tramp_frame *snap) {
+    if (g_cont_n == g_cont_cap) {
+        size_t cap = g_cont_cap ? g_cont_cap * 2 : 1024;
+        struct cont_frame *p =
+            (struct cont_frame *)realloc(g_cont, cap * sizeof *p);
+        if (!p) { fprintf(stderr, "checkpoint FATAL cont stack OOM\n");
+                  fflush(stderr); abort(); }
+        g_cont = p; g_cont_cap = cap;
+    }
+    struct cont_frame *c = &g_cont[g_cont_n++];
+    uint64_t *g = (uint64_t *)cpu;
+    c->ret = ret; c->call_rsp = call_rsp; c->restore = restore;
+    c->cpu = cpu; c->owner = owner;
+    if (restore && snap) {
+        memcpy(c->saved, snap->saved, sizeof c->saved);
+        memcpy(c->xmm, snap->xmm, sizeof c->xmm);
+    } else if (restore) {
+        for (int i = 0; i < 8; i++) c->saved[i] = g[kContSaved[i]];
+        memcpy(c->xmm, (char *)cpu + 184 + 6 * 16, sizeof c->xmm);
+    }
+}
 static void call_target(void *cpu, uint64_t target, const char *kind);
 static void run_guest(gen_fn fn, void *cpu, uint64_t *last,
                       uint64_t entry_rsp) {
@@ -631,26 +690,90 @@ static void run_guest(gen_fn fn, void *cpu, uint64_t *last,
     frame.prev = g_tramp_top;
     frame.depth = frame.prev ? frame.prev->depth + 1 : 1;
     if (!frame.prev) g_tail_target = 0; /* drop stale */
+    {
+        uint64_t *g0 = (uint64_t *)cpu;
+        for (int i = 0; i < 8; i++) frame.saved[i] = g0[kContSaved[i]];
+        memcpy(frame.xmm, (char *)cpu + 184 + 6 * 16, sizeof frame.xmm);
+    }
     g_tramp_top = &frame;
     if (setjmp(frame.jb) == 0)
         fn(cpu);
-    /* Resumed by longjmp from dispatch_jmp: g_tail_target holds
-     * the jump to execute in this frame. */
-    while (g_tail_target) {
-        uint64_t t = g_tail_target;
-        g_tail_target = 0;
-        g_last_dispatch = t;
-        g_last_dispatch_no = g_dispatch_count;
-        if (last) *last = t;
-        ((uint64_t *)cpu)[16] = t;
-        unsigned long hops = __sync_fetch_and_add(&g_tail_hops, 1) + 1;
-        if (hops == 1 || hops % 1000000 == 0)
-            fprintf(stderr, "checkpoint tail_trampoline hops=%lu "
-                            "target=0x%llx\n", hops,
-                    (unsigned long long)t);
-        if (!route_special(cpu, t))
-            resolve(t, "dispatch_jmp")(cpu);
+    /* Resumed by longjmp from dispatch_jmp / stack collapse:
+     * g_tail_target holds the jump to execute in this frame, and
+     * the explicit continuation stack holds captured call
+     * continuations to execute as guest rsp returns to them. */
+    int cont_executed = 0;
+    for (;;) {
+        uint64_t *g = (uint64_t *)cpu;
+        if (g_tail_target) {
+            uint64_t t = g_tail_target;
+            g_tail_target = 0;
+            /* Jumped straight to a captured continuation: consume
+             * it, or it would execute a second time on return. */
+            if (g_tail_from_jmp && g_cont_n &&
+                g_cont[g_cont_n - 1].cpu == cpu &&
+                g_cont[g_cont_n - 1].ret == t &&
+                g[4] >= g_cont[g_cont_n - 1].call_rsp)
+                g_cont_n--;
+            g_tail_from_jmp = 0;
+            g_last_dispatch = t;
+            g_last_dispatch_no = g_dispatch_count;
+            if (last) *last = t;
+            g[16] = t;
+            unsigned long hops =
+                __sync_fetch_and_add(&g_tail_hops, 1) + 1;
+            if (hops == 1 || hops % 1000000 == 0)
+                fprintf(stderr, "checkpoint tail_trampoline hops=%lu "
+                                "target=0x%llx\n", hops,
+                        (unsigned long long)t);
+            if (!route_special(cpu, t))
+                resolve(t, "dispatch_jmp")(cpu);
+            continue;
+        }
+        if (!g_cont_n || g_cont[g_cont_n - 1].cpu != cpu) break;
+        if (g[16] == EXIT_SENTINEL) { g_cont_n = 0; break; }
+        struct cont_frame *top = &g_cont[g_cont_n - 1];
+        if (top->owner != &frame) {
+            /* Only the owning resume frame executes its captured
+             * continuations; nested loops returning normally must
+             * not consume them out of order. If the owner frame is
+             * no longer in the tramp chain (longjmp/SEH over it),
+             * the continuation is dead: prune. */
+            int alive = 0;
+            for (struct tramp_frame *f = &frame; f; f = f->prev)
+                if ((void *)f == top->owner) { alive = 1; break; }
+            if (alive) break;
+            g_cont_n--;
+            continue;
+        }
+        if (g[4] > top->call_rsp + 0x88 &&
+            g[4] >= frame.entry_rsp) {
+            g_cont_n--; /* guest unwound past owner level: stale */
+            continue;
+        }
+        /* Execute next captured continuation in LIFO order. Guest
+         * rsp may still be deeper than call_rsp (inline host
+         * unwind skipped captured levels): reset rsp to the
+         * continuation's level, ret slot popped. */
+        struct cont_frame c = *top;
+        g_cont_n--;
+        cont_executed = 1;
+        if (g[4] < c.call_rsp + 8) g[4] = c.call_rsp + 8;
+        if (c.restore) {
+            for (int i = 0; i < 8; i++) g[kContSaved[i]] = c.saved[i];
+            memcpy((char *)cpu + 184 + 6 * 16, c.xmm, sizeof c.xmm);
+        }
+        g_tail_target = c.ret;
+        g_tail_from_jmp = 0;
     }
+    /* Explicit machine drained in this frame: guest has returned
+     * to this frame's level, so rsp is its ret slot popped, even
+     * if captured continuations left rsp deeper. Parked callers
+     * below then unwind normally instead of leaking ret slots. */
+    if (cont_executed && !g_cont_n &&
+        ((uint64_t *)cpu)[4] < frame.entry_rsp + 8 &&
+        frame.entry_rsp - ((uint64_t *)cpu)[4] < 0x100000)
+        ((uint64_t *)cpu)[4] = frame.entry_rsp + 8;
     g_tramp_top = frame.prev;
 }
 static void call_target(void *cpu, uint64_t target, const char *kind) {
@@ -839,7 +962,11 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * frame, outside that window. */
     int normal = ret_addr && g[16] != EXIT_SENTINEL &&
                  g[4] >= entry_rsp + 8 && g[4] <= entry_rsp + 8 + 0x80;
-    int fallthrough = ret_addr && g[4] == entry_rsp && g[16] == last_target;
+    /* rsp back at the ret slot = callee returned to caller level
+     * without popping (fallthrough chunk, or explicit-stack
+     * machine drained in a collapsed frame): pop it here. rip
+     * need not equal last_target after captured continuations. */
+    int fallthrough = ret_addr && g[4] == entry_rsp;
     if (!normal && !fallthrough) return; /* longjmp/SEH: regs are theirs */
     if (fallthrough) {
         g[4] = entry_rsp + 8;
@@ -932,6 +1059,62 @@ void dispatch(void *cpu, uint64_t target) {
     ensure_tls_slot();
     guard_target(cpu, target, "dispatch");
     g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
+    /* Explicit-stack collapse: at depth 256, capture continuations
+     * and longjmp to a shallow frame instead of recursing host
+     * frames forever (call-shape loop, device #12174243). */
+    struct tramp_frame *top = g_tramp_top;
+    uint64_t *g = (uint64_t *)cpu;
+    if (top && top->cpu == cpu && top->depth >= 256) {
+        uint64_t rsp = g[4];
+        uint64_t ret = 0;
+        if (rsp > 0x10000) memcpy(&ret, (void *)(uintptr_t)rsp, 8);
+        if (ret && ret != EXIT_SENTINEL && target_plausible(ret)) {
+            while (g_cont_n && g_cont[g_cont_n - 1].cpu == cpu &&
+                   rsp > g_cont[g_cont_n - 1].call_rsp + 0x88)
+                g_cont_n--; /* stale continuations, guest moved past */
+            struct tramp_frame *resume = top;
+            while (resume->prev && resume->prev->cpu == cpu &&
+                   resume->depth > 32)
+                resume = resume->prev;
+            /* Intermediate frames above resume, innermost first in
+             * execution order after this call's continuation:
+             * push outermost-intermediate first (LIFO stack). */
+            unsigned n = 0;
+            for (struct tramp_frame *f = top; f != resume; f = f->prev)
+                n++;
+            struct tramp_frame **frames =
+                (struct tramp_frame **)malloc((n ? n : 1) * sizeof *frames);
+            if (!frames) abort();
+            unsigned i = 0;
+            for (struct tramp_frame *f = top; f != resume; f = f->prev)
+                frames[i++] = f; /* innermost .. outermost */
+            for (unsigned k = n; k-- > 0;) {
+                struct tramp_frame *f = frames[k];
+                uint64_t fret = 0;
+                if (f->entry_rsp > 0x10000)
+                    memcpy(&fret, (void *)(uintptr_t)f->entry_rsp, 8);
+                if (fret && fret != EXIT_SENTINEL &&
+                    target_plausible(fret))
+                    push_cont(cpu, fret, f->entry_rsp, 1, resume, f);
+            }
+            free(frames);
+            push_cont(cpu, ret, rsp, 1, resume, 0);
+            g_tail_target = target;
+            g_tail_from_jmp = 0;
+            unsigned long collapses =
+                __sync_fetch_and_add(&g_stack_collapses, 1) + 1;
+            if (collapses == 1 || collapses % 1000 == 0)
+                fprintf(stderr,
+                        "checkpoint stack_collapse collapses=%lu "
+                        "depth=%u resume_depth=%u cont=%zu "
+                        "target=0x%llx rsp=0x%llx\n",
+                        collapses, top->depth, resume->depth,
+                        g_cont_n, (unsigned long long)target,
+                        (unsigned long long)rsp);
+            g_tramp_top = resume;
+            longjmp(resume->jb, 1);
+        }
+    }
     call_target(cpu, target, "dispatch");
 }
 /* Call entry with a sentinel return address on the guest stack
@@ -953,8 +1136,10 @@ int recomp_run_entry(void *fn, void *cpu) {
         g_entry_armed = 0;
         g_tramp_top = 0;
         g_tail_target = 0;
+        g_cont_n = 0;
         return 1;
     }
+    if (!g_tramp_top || g_tramp_top->cpu != cpu) g_cont_n = 0;
     run_guest((gen_fn)fn, cpu, 0, *rsp);
     g_entry_armed = 0;
     return 0;
@@ -972,6 +1157,7 @@ void dispatch_jmp(void *cpu, uint64_t target) {
         return;
     }
     g_tail_target = target;
+    g_tail_from_jmp = 1;
     /* Guest rsp above a frame's entry_rsp means that guest frame
      * was already popped (callee jumped to a caller continuation):
      * unwind host frames to the innermost frame still live in

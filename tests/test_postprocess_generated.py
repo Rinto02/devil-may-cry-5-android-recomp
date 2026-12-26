@@ -74,6 +74,7 @@ void f_tail_lit(CPU *c) {
     dispatch(c, 0x14000B000ull); /* 000140001700: jmp 0x14000b000 */ return;
 }
 void f_tail_var(CPU *c) { dispatch(c, c->rax); return; }
+void f_tail_rip(CPU *c) { dispatch(c, 0x14000B300ull); c->rip = 0x14000B300ull; return; }
 void f_tail_cond(CPU *c) { if (c->zf) { dispatch(c, 0x14000B100ull); return; } }
 void f_call_shape(CPU *c) {
     push64(c, 0x140001800ull); dispatch(c, 0x14000B200ull); c->rip = 0x140001800ull;
@@ -267,7 +268,7 @@ def main():
         assert 'idiv128=3' in out and 'pmulld=1' in out, out
         assert 'div_narrow=6' in out and 'idiv_narrow=5' in out, out
         assert 'pmulld_mem=5' in out, out
-        assert 'tail_jmp=5' in out, out
+        assert 'tail_jmp=6' in out, out
         assert 'changed_files=2' in out, out
         # Only changed chunks lose their stamp.
         assert not os.path.exists(os.path.join(obj, 'chunk-0000.o.flags'))
@@ -279,6 +280,7 @@ def main():
         assert 'dispatch_jmp(c, 0x14000B000ull)' in text
         assert 'dispatch_jmp(c, c->rax)' in text
         assert 'dispatch_jmp(c, 0x14000B100ull)' in text
+        assert 'dispatch_jmp(c, 0x14000B300ull)' in text
         # Call shape (push + dispatch + rip=next) is NOT a tail jump.
         assert 'dispatch(c, 0x14000B200ull); c->rip' in text
         assert '__int128' in text

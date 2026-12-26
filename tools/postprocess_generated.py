@@ -413,8 +413,8 @@ TAIL_RE = re.compile(
     r'\bdispatch\((c|cpu),\s*'
     r'(0x[0-9A-Fa-f]+[uU][lL][lL]|c->[a-z][a-z0-9]*|cpu->[a-z][a-z0-9]*'
     r'|_[a-z][a-z0-9_]*|rd64\((?:[^()]|\([^()]*\))*\))\);'
-    r'((?:\s|/\*[^*]*\*/)*(?:ES3_EH_LEAVE\(\);'
-    r'(?:\s|/\*[^*]*\*/)*)?return\s*;)')
+    r'((?:\s|/\*[^*]*\*/|ES3_EH_LEAVE\(\);'
+    r'|(?:c|cpu)->rip\s*=\s*[^;]+;)*return\s*;)')
 
 
 def fix_tail(text, counts):

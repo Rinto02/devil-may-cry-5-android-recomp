@@ -43,7 +43,7 @@ if [ "${AUTO_CLOSURE:-1}" != "0" ] && [ -z "${_AUTO_CLOSURE_INNER:-}" ] \
     echo "auto-closure round $_round: unresolved $_tgt -> supplement lift + relink + rerun"
     grep -qix "$_tgt" "$_OUT/unresolved-targets.txt" 2>/dev/null || \
       echo "$_tgt" >> "$_OUT/unresolved-targets.txt"
-    if ! bash "$(dirname "$0")/supplement_lift.sh" "$EXE"; then
+    if ! LIFT_OUT="$_OUT" bash "$(dirname "$0")/supplement_lift.sh" "$EXE"; then
       echo "auto-closure STOP: supplement failed for $_tgt"
       break
     fi
@@ -53,6 +53,39 @@ fi
 OUT="${LIFT_OUT:-$HOME/dmc5-lift-local}"
 OBJ="$OUT/obj"; GEN="$OUT/generated"; LOG="$OUT/link-logs"
 mkdir -p "$LOG"
+# Postprocess + incremental recompile BEFORE linking (device
+# 2026-12-27 dispatch #12174243, tail_trampoline hops=1): link_entry
+# alone never ran postprocess, so dispatch+return chunks were never
+# converted to dispatch_jmp and the loop recursed host frames to the
+# 64MB guard. Only changed chunks lose their stamp and recompile
+# (compile_generated.sh skips valid chunks); no change = no compile.
+if [ "${SKIP_POSTPROCESS:-0}" != "1" ] && [ -d "$GEN" ]; then
+  _pp_root="$(cd "$(dirname "$0")/.." && pwd)"
+  _pp_out=$(python3 "$_pp_root/tools/postprocess_generated.py" \
+              "$GEN" "$OBJ" 'chunk-*.c') || {
+    echo "FAIL: postprocess chunk-*.c"; exit 1; }
+  echo "$_pp_out"
+  _pp_changed=$(printf '%s' "$_pp_out" |
+                sed -n 's/.*changed_files=\([0-9]*\).*/\1/p')
+  if [ "${_pp_changed:-0}" -gt 0 ]; then
+    echo "checkpoint postprocess changed=$_pp_changed recompiling changed chunks only"
+    LIFT_OUT="$OUT" bash "$_pp_root/tools/compile_generated.sh" || {
+      echo "FAIL: compile_generated after postprocess"; exit 1; }
+  fi
+  if ls "$GEN"/supp-*.c >/dev/null 2>&1; then
+    _pp_out=$(python3 "$_pp_root/tools/postprocess_generated.py" \
+                "$GEN" "$OBJ" 'supp-*.c') || {
+      echo "FAIL: postprocess supp-*.c"; exit 1; }
+    echo "$_pp_out"
+    _pp_changed=$(printf '%s' "$_pp_out" |
+                  sed -n 's/.*changed_files=\([0-9]*\).*/\1/p')
+    if [ "${_pp_changed:-0}" -gt 0 ] && [ -n "${EXE:-}" ]; then
+      echo "checkpoint postprocess supp changed=$_pp_changed recompiling supplement"
+      LIFT_OUT="$OUT" bash "$_pp_root/tools/supplement_lift.sh" "$EXE" || {
+        echo "FAIL: supplement compile after postprocess"; exit 1; }
+    fi
+  fi
+fi
 ls "$OBJ"/chunk-*.o >/dev/null 2>&1 || { echo "FAIL: no objects in $OBJ (compile first)"; exit 1; }
 shopt -s nullglob
 OBJ_ARR=("$OBJ"/chunk-*.o "$OBJ"/supp-*.o)

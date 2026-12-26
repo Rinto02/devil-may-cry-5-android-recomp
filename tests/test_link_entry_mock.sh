@@ -77,6 +77,67 @@ void L_000144494cd0(void *cpu) { /* callee C: pops B+C, jumps out */
   unsigned long long *g = (unsigned long long *)cpu;
   g[4] += 16; dispatch_jmp(cpu, 0x144494ca0ULL); return;
 }
+/* Explicit-stack collapse: genuine recursion 200k deep via call
+ * dispatch. Inline continuation (normal depth) and captured
+ * continuation chunk (collapsed depth) each count once per level. */
+void L_000144494ce0(void *cpu) {
+  unsigned long long *g = (unsigned long long *)cpu;
+  if (!g[0]) {
+    unsigned long long r = *(unsigned long long *)g[4];
+    g[4] += 8; g[16] = r; dispatch_jmp(cpu, r); return;
+  }
+  g[0]--;
+  g[4] -= 8; *(unsigned long long *)g[4] = 0x144494cf0ULL;
+  dispatch(cpu, 0x144494ce0ULL);
+  g[16] = 0x144494cf0ULL; return;
+}
+void L_000144494cf0(void *cpu) {
+  unsigned long long *g = (unsigned long long *)cpu;
+  unsigned long long r;
+  g[10]++;
+  r = *(unsigned long long *)g[4];
+  g[4] += 8; g[16] = r; dispatch_jmp(cpu, r); return;
+}
+void L_000144492280(void *cpu) {
+  unsigned long long *g = (unsigned long long *)cpu;
+  g[5] = 1; return;
+}
+/* Call-shape loop leak: loop head CALLS itself, continuation
+ * tail-jumps back to loop head (device #12174243 shape). Depth
+ * grows per iteration until collapse captures continuations. */
+void L_000144494d00(void *cpu) {
+  unsigned long long *g = (unsigned long long *)cpu;
+  if (!g[0]) {
+    unsigned long long r = *(unsigned long long *)g[4];
+    g[4] += 8; g[16] = r; dispatch_jmp(cpu, r); return;
+  }
+  g[0]--;
+  g[4] -= 8; *(unsigned long long *)g[4] = 0x144494d10ULL;
+  dispatch(cpu, 0x144494d00ULL);
+  g[16] = 0x144494d10ULL; return;
+}
+void L_000144494d10(void *cpu) {
+  unsigned long long *g = (unsigned long long *)cpu;
+  g[11]++; dispatch_jmp(cpu, 0x144494d00ULL); return;
+}
+void L_000144492290(void *cpu) {
+  unsigned long long *g = (unsigned long long *)cpu;
+  g[5] = 2; return;
+}
+/* Wrappers: continuation ret-jump tail-unwinds to the wrapper
+ * frame loop, not over the entry chunk. */
+void L_0001444922a0(void *cpu) {
+  unsigned long long *g = (unsigned long long *)cpu;
+  g[4] -= 8; *(unsigned long long *)g[4] = 0x144492280ULL;
+  dispatch(cpu, 0x144494ce0ULL);
+  g[16] = 0x144492280ULL; return;
+}
+void L_0001444922b0(void *cpu) {
+  unsigned long long *g = (unsigned long long *)cpu;
+  g[4] -= 8; *(unsigned long long *)g[4] = 0x144492290ULL;
+  dispatch(cpu, 0x144494d00ULL);
+  g[16] = 0x144492290ULL; return;
+}
 void sub_144492134(void *cpu) {
   RECOMP_TODO(div);
   {
@@ -178,6 +239,20 @@ void sub_144492134(void *cpu) {
     if (g[0] || g[4] != rsp0 || g[3] != 0x8888 || g[5] == 0xbad)
       __builtin_trap();
   }
+  /* Deep recursion + call-shape loop: explicit-stack collapse. */
+  {
+    unsigned long long *g = (unsigned long long *)cpu;
+    unsigned long long rsp0 = g[4];
+    g[0] = 200000; g[10] = 0; g[3] = 0x9999;
+    dispatch(cpu, 0x1444922a0ULL);
+    if (g[0] || g[10] != 200000 || g[4] != rsp0 || g[3] != 0x9999 ||
+        g[5] != 1)
+      __builtin_trap();
+    g[0] = 200000; g[11] = 0;
+    dispatch(cpu, 0x1444922b0ULL);
+    if (g[0] || g[11] != 200000 || g[4] != rsp0 || g[5] != 2)
+      __builtin_trap();
+  }
   recomp_dump_dispatch_ring();
   dispatch(cpu, 0x7f2000000000ULL); /* exit sentinel */
 }
@@ -257,6 +332,8 @@ grep -q 'checkpoint module GetProcAddress kernel32.dll!GetCurrentProcessId .* fo
 grep -q 'normalize_underflow_fix' "$TMP/out.txt"
 grep -q 'normalize_guard' "$TMP/out.txt"
 grep -q 'checkpoint tail_unwind unwinds=1 frames=2 target=0x144494ca0' "$TMP/out.txt"
+grep -q 'checkpoint stack_collapse collapses=1' "$TMP/out.txt"
+grep -q 'postprocess:.*tail_jmp=' "$TMP/out.txt"
 grep -q 'dispatch_ring' "$TMP/out.txt"
 grep -q 'VERDICT link_rc=0' "$TMP/out.txt"
 grep -q 'entry trace tail' "$TMP/out.txt"
