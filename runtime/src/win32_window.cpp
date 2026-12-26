@@ -17,6 +17,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace dmc5rt {
 namespace {
@@ -48,6 +49,8 @@ struct VirtualWindow {
   uint32_t ex_style = 0;
   int32_t x = 0, y = 0, width = 0, height = 0;
   bool visible = false;
+  uint32_t owner_tid = 0;
+  bool paint_dirty = false;
   std::unordered_map<std::string, uint64_t> props;
 };
 struct VirtualMessage {
@@ -63,7 +66,19 @@ std::mutex g_mutex;
 std::condition_variable g_message_cv;
 std::unordered_map<std::string, WindowClass> g_classes;
 std::unordered_map<uint64_t, VirtualWindow> g_windows;
-std::deque<VirtualMessage> g_messages;
+// Per-thread queues (Win32 semantics): PostMessage routes to the window
+// owner's queue, PostThreadMessage to that thread, PostQuitMessage to the
+// caller. One global queue let any pumper steal another thread's messages
+// and hid which thread main was actually waiting on.
+std::unordered_map<uint32_t, std::deque<VirtualMessage>> g_queues;
+struct TimerInfo { uint64_t hwnd=0,id=0,proc=0; uint32_t elapse=0,owner_tid=0; uint64_t gen=0; };
+std::unordered_map<uint64_t, TimerInfo> g_timers;  // key hwnd^id<<1
+uint64_t g_timer_gen = 0, g_next_timer_id = 0x10000;
+std::atomic<uint64_t> g_pump_post{0}, g_pump_get{0}, g_pump_dispatch{0},
+    g_pump_paint{0}, g_pump_timer{0}, g_pump_post_fail{0};
+uint64_t queue_depth_locked() {
+  uint64_t n=0; for (auto& kv: g_queues) n += kv.second.size(); return n;
+}
 std::atomic<uint64_t> g_next_window{kFirstWindowHandle};
 std::atomic<uint16_t> g_next_atom{kFirstClassAtom};
 // Phase F batch 2 USER32 state: cursor, keys, focus/capture, hooks.
@@ -130,14 +145,21 @@ bool matches(const VirtualMessage& m, uint64_t hwnd, uint32_t min_msg,
   }
   return true;
 }
-bool take_message(VirtualMessage& out, uint64_t hwnd, uint32_t min_msg,
-                  uint32_t max_msg, bool remove) {
-  auto it = std::find_if(g_messages.begin(), g_messages.end(),
+bool take_message(uint32_t tid, VirtualMessage& out, uint64_t hwnd,
+                  uint32_t min_msg, uint32_t max_msg, bool remove) {
+  auto& q = g_queues[tid];
+  auto it = std::find_if(q.begin(), q.end(),
       [&](const VirtualMessage& m) { return matches(m, hwnd, min_msg, max_msg); });
-  if (it == g_messages.end()) return false;
+  if (it == q.end()) return false;
   out = *it;
-  if (remove) { g_messages.erase(it); diag_msgq(g_messages.size()); }
+  if (remove) { q.erase(it); diag_msgq(queue_depth_locked()); }
   return true;
+}
+bool queue_has(uint32_t tid, uint64_t hwnd, uint32_t min_msg, uint32_t max_msg) {
+  auto it = g_queues.find(tid);
+  if (it == g_queues.end()) return false;
+  return std::any_of(it->second.begin(), it->second.end(),
+      [&](const VirtualMessage& m){ return matches(m,hwnd,min_msg,max_msg); });
 }
 extern "C" __attribute__((weak)) uint64_t recomp_call_guest_proc(
     uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9);
@@ -167,13 +189,43 @@ uint64_t call_window_proc(GuestCtx& c, uint64_t proc, const VirtualMessage& m) {
   c.gpr[RAX] = result;
   return result;
 }
-void enqueue(const VirtualMessage& m) {
+void enqueue_to(uint32_t tid, const VirtualMessage& m) {
   {
     std::lock_guard<std::mutex> lock(g_mutex);
-    g_messages.push_back(m);
-    diag_msgq(g_messages.size());
+    auto& q = g_queues[tid];
+    // WM_PAINT/WM_TIMER coalesce in Win32: one pending copy per window/id.
+    if (m.message == 0x000f || m.message == 0x0113) {
+      for (auto& e : q)
+        if (e.message == m.message && e.hwnd == m.hwnd &&
+            (m.message == 0x000f || e.wparam == m.wparam)) return;
+    }
+    q.push_back(m);
+    diag_msgq(queue_depth_locked());
   }
+  g_pump_post.fetch_add(1);
+  if (m.message == 0x000f) g_pump_paint.fetch_add(1);
+  if (m.message == 0x0113) g_pump_timer.fetch_add(1);
   g_message_cv.notify_all();
+}
+void enqueue(const VirtualMessage& m) {
+  uint32_t tid = guest_current_tid();
+  if (m.hwnd) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_windows.find(m.hwnd);
+    if (it != g_windows.end() && it->second.owner_tid) tid = it->second.owner_tid;
+  }
+  enqueue_to(tid, m);
+}
+void pump_summary_log(const char* why) {
+  std::fprintf(stderr,
+    "checkpoint pump_summary why=%s post=%llu get=%llu dispatch=%llu "
+    "paint=%llu timer=%llu post_fail=%llu\n", why,
+    (unsigned long long)g_pump_post.load(),
+    (unsigned long long)g_pump_get.load(),
+    (unsigned long long)g_pump_dispatch.load(),
+    (unsigned long long)g_pump_paint.load(),
+    (unsigned long long)g_pump_timer.load(),
+    (unsigned long long)g_pump_post_fail.load());
 }
 std::atomic<int> g_pump_log{0};
 bool pump_log_on() { return g_pump_log.fetch_add(1) < 64; }
@@ -235,6 +287,7 @@ void s_create_window(GuestCtx& c) {
   w.width = static_cast<int32_t>(width);
   w.height = static_cast<int32_t>(height);
   w.id = menu;
+  w.owner_tid = guest_current_tid();
   const uint64_t proc = w.wndproc;
   const int32_t win_w = w.width, win_h = w.height;
   g_windows.emplace(handle, std::move(w));
@@ -315,16 +368,31 @@ void s_is_visible(GuestCtx& c) {
 }
 void s_post_message(GuestCtx& c) {
   const uint64_t hwnd = c.gpr[RCX];
-  {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (hwnd && !g_windows.count(hwnd)) { c.gpr[RAX] = 0; return; }
+  VirtualMessage m{hwnd, static_cast<uint32_t>(c.gpr[RDX]), c.gpr[8], c.gpr[9]};
+  if (hwnd == 0xffff) {  // HWND_BROADCAST: every top-level window owner
+    std::vector<std::pair<uint32_t,uint64_t>> targets;
+    { std::lock_guard<std::mutex> lock(g_mutex);
+      for (auto& kv : g_windows)
+        if (!kv.second.parent) targets.emplace_back(kv.second.owner_tid, kv.first); }
+    for (auto& t : targets) { VirtualMessage b=m; b.hwnd=t.second; enqueue_to(t.first,b); }
+    c.gpr[RAX] = 1; return;
   }
-  enqueue(VirtualMessage{hwnd, static_cast<uint32_t>(c.gpr[RDX]),
-                         c.gpr[8], c.gpr[9]});
+  if (hwnd) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_windows.count(hwnd)) {
+      g_pump_post_fail.fetch_add(1); set_last_error(1400);
+      std::fprintf(stderr, "checkpoint pump post_fail hwnd=0x%llx msg=0x%x\n",
+                   (unsigned long long)hwnd, m.message);
+      c.gpr[RAX] = 0; return;
+    }
+  }
+  enqueue(m);
   c.gpr[RAX] = 1;
 }
 void s_post_thread_message(GuestCtx& c) {
-  enqueue(VirtualMessage{0, static_cast<uint32_t>(c.gpr[RDX]), c.gpr[8], c.gpr[9]});
+  uint32_t tid = (uint32_t)c.gpr[RCX];
+  if (!tid) { set_last_error(1444); c.gpr[RAX] = 0; return; }
+  enqueue_to(tid, VirtualMessage{0, static_cast<uint32_t>(c.gpr[RDX]), c.gpr[8], c.gpr[9]});
   c.gpr[RAX] = 1;
 }
 void s_peek_message(GuestCtx& c) {
@@ -334,7 +402,7 @@ void s_peek_message(GuestCtx& c) {
   const uint64_t max_value = c.gpr[9];
   VirtualMessage message;
   std::lock_guard<std::mutex> lock(g_mutex);
-  if (!take_message(message, c.gpr[RDX], static_cast<uint32_t>(min_value),
+  if (!take_message(guest_current_tid(), message, c.gpr[RDX], static_cast<uint32_t>(min_value),
                     static_cast<uint32_t>(max_value), (flags & PM_REMOVE) != 0)) {
     c.gpr[RAX] = 0;
     return;
@@ -347,21 +415,21 @@ void s_get_message(GuestCtx& c) {
   VirtualMessage message;
   uint64_t tok = diag_wait_begin("GetMessageW", c.gpr[RDX], 0xffffffffu);
   {
+    const uint32_t tid = guest_current_tid();
     std::unique_lock<std::mutex> lock(g_mutex);
     g_message_cv.wait(lock, [&] {
-      return std::any_of(g_messages.begin(), g_messages.end(),
-          [&](const VirtualMessage& m) {
-            return matches(m, c.gpr[RDX], static_cast<uint32_t>(min_value),
-                           static_cast<uint32_t>(max_value));
-          });
+      return queue_has(tid, c.gpr[RDX], static_cast<uint32_t>(min_value),
+                       static_cast<uint32_t>(max_value));
     });
-    take_message(message, c.gpr[RDX], static_cast<uint32_t>(min_value),
+    take_message(tid, message, c.gpr[RDX], static_cast<uint32_t>(min_value),
                  static_cast<uint32_t>(max_value), true);
   }
   diag_wait_end(tok, "message");
+  if ((g_pump_get.fetch_add(1) & 1023) == 1023) pump_summary_log("get1024");
   if (pump_log_on())
     std::fprintf(stderr,
-                 "checkpoint pump GetMessageW hwnd=0x%llx msg=0x%x\n",
+                 "checkpoint pump GetMessageW tid=%u hwnd=0x%llx msg=0x%x\n",
+                 guest_current_tid(),
                  (unsigned long long)message.hwnd, message.message);
   if (!write_message(c, c.gpr[RCX], message)) {
     c.gpr[RAX] = static_cast<uint64_t>(-1);
@@ -370,7 +438,7 @@ void s_get_message(GuestCtx& c) {
   }
 }
 void s_post_quit_message(GuestCtx& c) { milestone_note("quit_post"); shutdown_trace("PostQuitMessage","",(int64_t)c.gpr[RCX]);
-  enqueue(VirtualMessage{0, WM_QUIT, c.gpr[RCX], 0});
+  enqueue_to(guest_current_tid(), VirtualMessage{0, WM_QUIT, c.gpr[RCX], 0});
   c.gpr[RAX] = 0;
 }
 void s_translate_message(GuestCtx& c) { c.gpr[RAX] = 1; }
@@ -388,6 +456,7 @@ void s_dispatch_message(GuestCtx& c) {
                  "checkpoint pump DispatchMessageW hwnd=0x%llx msg=0x%x proc=0x%llx\n",
                  (unsigned long long)message.hwnd, message.message,
                  (unsigned long long)proc);
+  g_pump_dispatch.fetch_add(1);
   c.gpr[RAX] = call_window_proc(c, proc, message);
 }
 void s_def_window_proc(GuestCtx& c) { c.gpr[RAX] = 0; }
@@ -395,29 +464,108 @@ void s_invalidate_rect(GuestCtx& c) {  // (hwnd, rect, erase)
   bool known;
   { std::lock_guard<std::mutex> lock(g_mutex);
     known = !c.gpr[RCX] || g_windows.count(c.gpr[RCX]) != 0; }
-  if (known && c.gpr[RCX])
+  if (known && c.gpr[RCX]) {
+    { std::lock_guard<std::mutex> lock(g_mutex);
+      auto it=g_windows.find(c.gpr[RCX]); if(it!=g_windows.end()) it->second.paint_dirty=true; }
     enqueue(VirtualMessage{c.gpr[RCX], 0x000f /*WM_PAINT*/, 0, 0});
+  }
   c.gpr[RAX] = known ? 1 : 0;
 }
-void s_set_timer(GuestCtx& c) {  // (hwnd, id, elapse, proc): one WM_TIMER
-  uint64_t id = c.gpr[RDX] ? c.gpr[RDX] : 1;
-  uint32_t elapse = (uint32_t)c.gpr[8];
+void s_set_timer(GuestCtx& c) {  // (hwnd,id,elapse,proc): periodic WM_TIMER
   uint64_t hwnd = c.gpr[RCX];
-  std::thread([hwnd, id, elapse] {
-    std::this_thread::sleep_for(
-        std::chrono::milliseconds(elapse ? elapse : 1));
-    enqueue(VirtualMessage{hwnd, 0x0113 /*WM_TIMER*/, id, 0});
+  uint32_t elapse = (uint32_t)c.gpr[8]; if (!elapse) elapse = 1;
+  uint64_t proc = c.gpr[9];
+  uint32_t owner = guest_current_tid();
+  uint64_t id = c.gpr[RDX];
+  uint64_t gen;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (hwnd) { auto it=g_windows.find(hwnd);
+      if (it==g_windows.end()) { set_last_error(1400); c.gpr[RAX]=0; return; }
+      if (it->second.owner_tid) owner = it->second.owner_tid; }
+    if (!id) id = g_next_timer_id++;
+    gen = ++g_timer_gen;
+    g_timers[(hwnd<<1) ^ id] = TimerInfo{hwnd,id,proc,elapse,owner,gen};
+  }
+  std::thread([hwnd,id,proc,elapse,owner,gen] {
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(elapse));
+      { std::lock_guard<std::mutex> lock(g_mutex);
+        auto it=g_timers.find((hwnd<<1)^id);
+        if (it==g_timers.end() || it->second.gen!=gen) return; }
+      enqueue_to(owner, VirtualMessage{hwnd,0x0113,id,proc});
+    }
   }).detach();
+  std::fprintf(stderr,"checkpoint pump SetTimer hwnd=0x%llx id=%llu elapse=%u owner=%u\n",
+               (unsigned long long)hwnd,(unsigned long long)id,elapse,owner);
   c.gpr[RAX] = id;
 }
-void s_kill_timer(GuestCtx& c) { (void)c; c.gpr[RAX] = 1; }
+void s_kill_timer(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  c.gpr[RAX] = g_timers.erase((c.gpr[RCX]<<1) ^ c.gpr[RDX]) ? 1 : 0;
+}
+void s_begin_paint(GuestCtx& c) {  // (hwnd, PAINTSTRUCT*): hdc, fErase, rcPaint
+  int32_t w=0,h=0;
+  { std::lock_guard<std::mutex> lock(g_mutex);
+    auto it=g_windows.find(c.gpr[RCX]);
+    if (it==g_windows.end()) { c.gpr[RAX]=0; return; }
+    w=it->second.width; h=it->second.height; it->second.paint_dirty=false; }
+  for (int i=0;i<64;i+=8) guest_write(c,c.gpr[RDX]+i,(uint64_t)0);
+  uint64_t dc = 0x74000000ull | (c.gpr[RCX] & 0xffff);
+  guest_write(c,c.gpr[RDX],dc);
+  write_rect(c,c.gpr[RDX]+8,0,0,w,h);
+  c.gpr[RAX]=dc;
+}
+void s_end_paint(GuestCtx& c) { (void)c; c.gpr[RAX]=1; }
+void s_validate_rect(GuestCtx& c) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  auto it=g_windows.find(c.gpr[RCX]);
+  if (it==g_windows.end()) { c.gpr[RAX]=0; return; }
+  it->second.paint_dirty=false;
+  auto& q=g_queues[it->second.owner_tid];
+  q.erase(std::remove_if(q.begin(),q.end(),[&](const VirtualMessage& m){
+    return m.message==0x000f && m.hwnd==c.gpr[RCX]; }), q.end());
+  c.gpr[RAX]=1;
+}
+void s_get_update_rect(GuestCtx& c) {  // (hwnd,rect,erase)
+  int32_t w=0,h=0; bool dirty=false;
+  { std::lock_guard<std::mutex> lock(g_mutex);
+    auto it=g_windows.find(c.gpr[RCX]);
+    if (it==g_windows.end()) { c.gpr[RAX]=0; return; }
+    w=it->second.width; h=it->second.height; dirty=it->second.paint_dirty; }
+  if (c.gpr[RDX]) write_rect(c,c.gpr[RDX],0,0,dirty?w:0,dirty?h:0);
+  c.gpr[RAX]=dirty?1:0;
+}
+void s_wait_message(GuestCtx& c) {
+  const uint32_t tid=guest_current_tid();
+  std::unique_lock<std::mutex> lock(g_mutex);
+  g_message_cv.wait(lock,[&]{ return queue_has(tid,0,0,0); });
+  c.gpr[RAX]=1;
+}
+void s_msg_wait(GuestCtx& c) {  // (count,handles,waitAll,timeout,mask)
+  uint32_t count=(uint32_t)c.gpr[RCX];
+  uint64_t timeout=0,mask=0;
+  stack_arg(c,0x28,timeout); stack_arg(c,0x30,mask);
+  const uint32_t tid=guest_current_tid();
+  std::unique_lock<std::mutex> lock(g_mutex);
+  auto ready=[&]{ return queue_has(tid,0,0,0); };
+  bool got = timeout==0xffffffffull
+      ? (g_message_cv.wait(lock,ready), true)
+      : g_message_cv.wait_for(lock,std::chrono::milliseconds((uint32_t)timeout),ready);
+  // Message wake only; handle waits are not modelled here (logged).
+  std::fprintf(stderr,"checkpoint pump MsgWait count=%u timeout=%llu mask=0x%llx got=%d\n",
+               count,(unsigned long long)timeout,(unsigned long long)mask,got?1:0);
+  c.gpr[RAX]= got ? (uint64_t)(0x00000000u + count) : 258;  // WAIT_OBJECT_0+count / TIMEOUT
+}
 void s_send_message(GuestCtx& c) {
-  uint64_t proc = 0;
+  uint64_t proc = 0; uint32_t owner=0;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_windows.find(c.gpr[RCX]);
-    if (it != g_windows.end()) proc = it->second.wndproc;
+    if (it != g_windows.end()) { proc = it->second.wndproc; owner=it->second.owner_tid; }
   }
+  if (owner && owner != guest_current_tid())
+    std::fprintf(stderr,"checkpoint pump SendMessage cross owner=%u caller=%u msg=0x%x\n",owner,guest_current_tid(),(uint32_t)c.gpr[RDX]);
   c.gpr[RAX] = call_window_proc(c, proc, VirtualMessage{
       c.gpr[RCX], static_cast<uint32_t>(c.gpr[RDX]), c.gpr[8], c.gpr[9]});
 }
@@ -769,7 +917,8 @@ void reset_virtual_windows_for_test() {
   std::lock_guard<std::mutex> lock(g_mutex);
   g_classes.clear();
   g_windows.clear();
-  g_messages.clear();
+  g_queues.clear(); g_timers.clear(); ++g_timer_gen;
+  g_pump_post=g_pump_get=g_pump_dispatch=g_pump_paint=g_pump_timer=g_pump_post_fail=0;
   g_next_window.store(kFirstWindowHandle);
   g_next_atom.store(kFirstClassAtom);
   g_cursor_x = g_cursor_y = g_cursor_show = 0;
@@ -799,6 +948,13 @@ void register_user32_window_shims() {
   register_shim("user32.dll", "InvalidateRect", s_invalidate_rect);
   register_shim("user32.dll", "SetTimer", s_set_timer);
   register_shim("user32.dll", "KillTimer", s_kill_timer);
+  register_shim("user32.dll", "BeginPaint", s_begin_paint);
+  register_shim("user32.dll", "EndPaint", s_end_paint);
+  register_shim("user32.dll", "ValidateRect", s_validate_rect);
+  register_shim("user32.dll", "GetUpdateRect", s_get_update_rect);
+  register_shim("user32.dll", "WaitMessage", s_wait_message);
+  register_shim("user32.dll", "MsgWaitForMultipleObjects", s_msg_wait);
+  register_shim("user32.dll", "MsgWaitForMultipleObjectsEx", s_msg_wait);
   register_shim("user32.dll", "SendMessageW", s_send_message);
   register_shim("user32.dll", "GetWindowLongPtrW", s_get_window_long);
   register_shim("user32.dll", "GetWindowLongW", s_get_window_long);

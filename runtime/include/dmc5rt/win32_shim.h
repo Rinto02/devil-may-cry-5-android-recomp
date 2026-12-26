@@ -22,4 +22,5 @@ void set_last_error(uint32_t error);
 uint32_t last_error();
 // Signal a CreateEvent handle (overlapped-IO completion); false if unknown.
 bool signal_event_handle(uint64_t handle);
+uint32_t guest_current_tid();
 }  // namespace dmc5rt

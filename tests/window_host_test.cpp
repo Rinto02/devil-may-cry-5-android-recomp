@@ -3,6 +3,8 @@
 #include "dmc5rt/window.h"
 #include <cassert>
 #include <cstdio>
+#include <chrono>
+#include <thread>
 
 using namespace dmc5rt;
 static uint32_t g_seen_message = 0;
@@ -119,6 +121,41 @@ int main() {
   assert(guest_read(c, 0x5004, value) && value == 40);
   assert(guest_read(c, 0x5008, value) && value == 830);
   assert(guest_read(c, 0x500c, value) && value == 640);
+
+  // Periodic timer: fires repeatedly, KillTimer stops it.
+  auto set_timer = find_shim("user32.dll", "SetTimer");
+  auto kill_timer = find_shim("user32.dll", "KillTimer");
+  assert(set_timer && kill_timer);
+  c.gpr[RCX]=hwnd; c.gpr[RDX]=7; c.gpr[8]=5; c.gpr[9]=0; set_timer(c);
+  assert(c.gpr[RAX]==7);
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  int timers=0;
+  for (int i=0;i<20;i++) {
+    c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
+    c.gpr[RCX]=0x4000; c.gpr[RDX]=hwnd; c.gpr[8]=0x0113; c.gpr[9]=0x0113;
+    peek(c); if (!c.gpr[RAX]) break; timers++;
+  }
+  assert(timers>=1);
+  c.gpr[RCX]=hwnd; c.gpr[RDX]=7; kill_timer(c); assert(c.gpr[RAX]==1);
+  // Paint coalesces: two invalidates, one WM_PAINT; BeginPaint clears.
+  auto invalidate = find_shim("user32.dll", "InvalidateRect");
+  auto begin_paint = find_shim("user32.dll", "BeginPaint");
+  assert(invalidate && begin_paint);
+  c.gpr[RCX]=hwnd; c.gpr[RDX]=0; c.gpr[8]=1; invalidate(c); invalidate(c);
+  c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
+  c.gpr[RCX]=0x4000; c.gpr[RDX]=hwnd; c.gpr[8]=0x000f; c.gpr[9]=0x000f;
+  peek(c); assert(c.gpr[RAX]==1); peek(c); assert(c.gpr[RAX]==0);
+  c.gpr[RCX]=hwnd; c.gpr[RDX]=0x6000; begin_paint(c); assert(c.gpr[RAX]!=0);
+  // PostThreadMessage to main tid (0x1000) is peekable; bad hwnd fails.
+  auto post_thread = find_shim("user32.dll", "PostThreadMessageW");
+  assert(post_thread);
+  c.gpr[RCX]=0x1000; c.gpr[RDX]=0x0401; c.gpr[8]=3; c.gpr[9]=4; post_thread(c);
+  assert(c.gpr[RAX]==1);
+  c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
+  c.gpr[RCX]=0x4000; c.gpr[RDX]=0; c.gpr[8]=0x0401; c.gpr[9]=0x0401;
+  peek(c); assert(c.gpr[RAX]==1);
+  c.gpr[RCX]=0xdead; c.gpr[RDX]=0x0400; c.gpr[8]=0; c.gpr[9]=0; post(c);
+  assert(c.gpr[RAX]==0);
 
   auto destroy = find_shim("user32.dll", "DestroyWindow");
   assert(destroy); c.gpr[RCX] = hwnd; destroy(c);

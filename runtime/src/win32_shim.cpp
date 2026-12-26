@@ -100,6 +100,7 @@ static void s_tid(GuestCtx& c) {
   if (!tls_guest_tid) tls_guest_tid = 0x1000;  // main thread
   c.gpr[RAX] = tls_guest_tid;
 }
+uint32_t guest_current_tid() { if (!tls_guest_tid) tls_guest_tid = 0x1000; return tls_guest_tid; }
 static void s_pid(GuestCtx& c) { c.gpr[RAX] = 601150; }
 static void s_sleep(GuestCtx& c) {
   uint32_t ms = (uint32_t)c.gpr[RCX];
@@ -111,7 +112,14 @@ static void s_sleep(GuestCtx& c) {
   } else if (ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
   } else {
-    std::this_thread::yield();
+    // Sleep(0) spin loops (main trace: Sleep/0x1425824b0) can starve the
+    // task that would wake them on 8 cores; yield, and briefly park every
+    // 1024 spins so init/Term ordering is not pure scheduler luck.
+    static thread_local uint32_t spins = 0;
+    if ((++spins & 1023) == 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    else
+      std::this_thread::yield();
   }
   c.gpr[RAX] = 0;
 }
