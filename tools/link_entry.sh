@@ -88,6 +88,10 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
             g ? (unsigned long long)g[1] : 0,
             g ? (unsigned long long)g[2] : 0,
             g ? (unsigned long long)g[4] : 0);
+    if (g) fprintf(stderr, "checkpoint FATAL regs rbx=0x%llx rbp=0x%llx rsi=0x%llx rdi=0x%llx r8=0x%llx r9=0x%llx r10=0x%llx r11=0x%llx r12=0x%llx r13=0x%llx r14=0x%llx r15=0x%llx\n",
+            (unsigned long long)g[3],(unsigned long long)g[5],(unsigned long long)g[6],(unsigned long long)g[7],
+            (unsigned long long)g[8],(unsigned long long)g[9],(unsigned long long)g[10],(unsigned long long)g[11],
+            (unsigned long long)g[12],(unsigned long long)g[13],(unsigned long long)g[14],(unsigned long long)g[15]);
     if (g_lib) {
         uint64_t (*last_disp)(void) =
             (uint64_t (*)(void))dlsym(g_lib, "recomp_last_dispatch");

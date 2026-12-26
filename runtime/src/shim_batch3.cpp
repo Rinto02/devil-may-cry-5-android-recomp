@@ -1682,15 +1682,22 @@ void s_command_line_to_argv_w(GuestCtx& c) {  // (cmdline, argcOut)
     argv.push_back(arg);
   }
   if (argv.empty()) argv.push_back("C:\\Games\\DevilMayCry5\\DevilMayCry5.exe");
-  uint64_t table = alloc_guest(c, (argv.size() + 1) * 8);
-  if (!table) { c.gpr[RAX] = 0; return; }
+  // Single allocation, strings inline after table: guest argv scan can
+  // never see a null entry (dispatch 994 deref-null), LocalFree-safe.
+  size_t bytes = (argv.size() + 1) * 8;
+  for (auto& a : argv) bytes += (utf8_to_wide(a).size() + 1) * 2;
+  uint64_t table = alloc_guest(c, bytes);
+  if (!table) { set_last_error(8); c.gpr[RAX] = 0; return; }
+  uint64_t at = table + (argv.size() + 1) * 8;
   for (size_t i = 0; i < argv.size(); i++) {
     std::u16string w = utf8_to_wide(argv[i]);
-    uint64_t at = alloc_guest(c, (w.size() + 1) * 2);
-    if (at) write_wide(c, at, w);
+    write_wide(c, at, w);
     guest_write(c, table + i * 8, at);
+    at += (w.size() + 1) * 2;
   }
+  guest_write(c, table + argv.size() * 8, (uint64_t)0);
   if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (int32_t)argv.size());
+  std::fprintf(stderr, "checkpoint argv argc=%zu argv0=%s\n", argv.size(), argv[0].c_str());
   c.gpr[RAX] = table;
 }
 void s_drag_accept_files(GuestCtx& c) { c.gpr[RAX] = 0; }
