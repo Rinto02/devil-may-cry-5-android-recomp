@@ -8,6 +8,7 @@ __attribute__((weak)) int helper_ext(void);
 void dispatch(void *cpu, unsigned long long target);
 unsigned long long recomp_data_import(const char *dll, const char *name);
 unsigned long long recomp_synthetic_import(const char *dll, const char *name);
+void recomp_dump_dispatch_ring(void);
 /* Guest callee that clobbers callee-saved regs then rets normally:
  * dispatch must restore them (device #68: dest wstring this kept in
  * a callee-saved reg across the extract sequence arrived rcx=0x40). */
@@ -97,6 +98,21 @@ void sub_144492134(void *cpu) {
     dispatch(cpu, proc);
     if (!g[0] || g[4] != rsp0) __builtin_trap(); /* pid, stack balanced */
   }
+  /* Normalize underflow guard (device #5372): memmove(NULL, buf, 0)
+   * with ret 0x142533534 and rbx=-(buf) must fix rbx to the buffer
+   * length and fill the empty buffer, not fault on terminator. */
+  {
+    unsigned long long *g = (unsigned long long *)cpu;
+    static char nbuf[1024];
+    unsigned long long rsp0 = g[4];
+    g[1] = 0; g[2] = (unsigned long long)nbuf; g[8] = 0; g[9] = 0;
+    g[3] = 0ULL - (unsigned long long)nbuf;
+    g[4] -= 8; *(unsigned long long *)g[4] = 0x142533534ULL;
+    dispatch(cpu, recomp_synthetic_import("VCRUNTIME140.dll", "memmove"));
+    if (g[4] != rsp0) __builtin_trap();
+    if (!nbuf[0] || g[3] != __builtin_strlen(nbuf)) __builtin_trap();
+  }
+  recomp_dump_dispatch_ring();
   dispatch(cpu, 0x7f2000000000ULL); /* exit sentinel */
 }
 int use_it(void) { return helper_ext(); }
@@ -172,5 +188,8 @@ grep -q 'fallthrough_return dispatch #1 target=0x144494c60' "$TMP/out.txt"
 grep -q 'dispatch_regs dispatch #0 target=0x144494c50 rcx=' "$TMP/out.txt"
 grep -q 'argv_scan_null_fix count=1' "$TMP/out.txt"
 grep -q 'checkpoint module GetProcAddress kernel32.dll!GetCurrentProcessId .* found' "$TMP/out.txt"
+grep -q 'normalize_underflow_fix' "$TMP/out.txt"
+grep -q 'normalize_guard' "$TMP/out.txt"
+grep -q 'dispatch_ring' "$TMP/out.txt"
 grep -q 'VERDICT link_rc=0' "$TMP/out.txt"
 grep -q 'entry trace tail' "$TMP/out.txt"

@@ -104,6 +104,9 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
                 last_no ? last_no() : 0,
                 last_disp ? (unsigned long long)last_disp() : 0,
                 last_imp ? last_imp() : "-");
+        void (*dump_ring)(void) =
+            (void (*)(void))dlsym(g_lib, "recomp_dump_dispatch_ring");
+        if (dump_ring) dump_ring();
     }
     fflush(stderr);
     _exit(sig == 6 ? 134 : 4);

@@ -160,7 +160,7 @@ int main() {
   uint32_t req=0; guest_read(ctx,C,req); CHECK(req>2 && last_error()==122);
   stack(0,A); stack(1,256); stack(2,C);
   CHECK(call("setupapi.dll","SetupDiGetDeviceRegistryPropertyW",devs,B,1,0)==1);
-  uint16_t ch=0; guest_read(ctx,A,ch); CHECK(ch=='A');
+  uint16_t ch=0; guest_read(ctx,A,ch); CHECK(ch=='P');  // HARDWAREID multi-sz
   guest_write(ctx,C,(uint32_t)0); stack(0,C);
   CHECK(call("setupapi.dll","SetupDiGetDeviceInterfaceDetailW",devs,B,0,0)==0);
   guest_read(ctx,C,req); CHECK(req>8);
@@ -174,7 +174,15 @@ int main() {
   CHECK(ctx.mem[A+4]=='\\' && ctx.mem[A+5]=='\\' && ctx.mem[A+6]=='?');
   stack(0,A); stack(1,256); stack(2,C);
   CHECK(call("setupapi.dll","SetupDiGetDeviceRegistryPropertyA",devs,B,1,0)==1);
-  CHECK(ctx.mem[A]=='A' && ctx.mem[A+1]=='d');
+  CHECK(ctx.mem[A]=='P' && ctx.mem[A+1]=='C');
+  // Typed SPDRP: DRIVER key path + DWORD property (dispatch 5372)
+  stack(0,A); stack(1,256); stack(2,C);
+  CHECK(call("setupapi.dll","SetupDiGetDeviceRegistryPropertyW",devs,B,9,0)==1);
+  guest_read(ctx,A,ch); CHECK(ch=='{');
+  stack(0,A); stack(1,256); stack(2,C);
+  CHECK(call("setupapi.dll","SetupDiGetDeviceRegistryPropertyW",devs,B,15,0)==1);
+  uint32_t dwv=0; guest_read(ctx,A,dwv); CHECK(dwv==1);
+  guest_read(ctx,C,req); CHECK(req==4);
   CHECK(call("iphlpapi.dll","GetAdaptersAddresses",2,0,0,A)==232);
   guest_write(ctx,B,(uint64_t)0xdead);
   CHECK(call("mfplat.dll","MFCreateMediaType",B)==0x80004001ull);

@@ -684,10 +684,67 @@ void s_get_version_ex_a(GuestCtx& c) {
 }
 void s_get_version(GuestCtx& c) { c.gpr[RAX] = (19045ull << 16) | 10; }
 void s_d3dkmt_not_supported(GuestCtx& c) {
-  // No WDDM kernel adapter on Android: honest NTSTATUS failure, so the
-  // dynamic-load probe resolves and the caller takes its fallback path
-  // instead of a null proc pointer (dispatch 5341 area).
   c.gpr[RAX] = 0xC00000BBull;  // STATUS_NOT_SUPPORTED
+}
+// Synthetic WDDM adapter (dispatch 5372): NOT_SUPPORTED from
+// OpenAdapterFromDeviceName left the caller's driver-path string
+// empty, and its path-normalize length math underflowed every run
+// even after SetupDi/registry sources were fixed. Succeed with a
+// fake adapter handle + LUID (matching the synthetic SetupDi
+// adapter / DXGI LUID) so the caller builds a real path.
+constexpr uint32_t kKmtAdapter = 0x4B4D5401;  // 'KMT\1'
+unsigned long g_kmt_logs = 0;
+void kmt_log(const char* what, uint64_t a) {
+  if (g_kmt_logs++ < 32)
+    std::fprintf(stderr, "checkpoint d3dkmt %s arg=0x%llx ret=0\n", what,
+                 (unsigned long long)a);
+}
+void s_d3dkmt_open_adapter(GuestCtx& c) {
+  // D3DKMT_OPENADAPTERFROMDEVICENAME/HDC: {ptr @0, hAdapter u32 @8,
+  // AdapterLuid @16 (LowPart u32, HighPart i32), ...}
+  uint64_t at = c.gpr[RCX];
+  if (at) {
+    guest_write(c, at + 8, kKmtAdapter);
+    guest_write(c, at + 16, (uint32_t)0x8250);
+    guest_write(c, at + 20, (uint32_t)0);
+  }
+  kmt_log("OpenAdapter", at);
+  c.gpr[RAX] = 0;  // STATUS_SUCCESS
+}
+void s_d3dkmt_close_adapter(GuestCtx& c) {
+  kmt_log("CloseAdapter", c.gpr[RCX]);
+  c.gpr[RAX] = 0;
+}
+void s_d3dkmt_query_statistics(GuestCtx& c) {
+  // D3DKMT_QUERYSTATISTICS: Type @0, AdapterLuid @8, union @16...
+  // Zero the result area (counters read as 0, never garbage).
+  uint64_t at = c.gpr[RCX];
+  if (at && guest_range(c, at, 256))
+    std::memset(c.mem + at + 16, 0, 240);
+  kmt_log("QueryStatistics", at);
+  c.gpr[RAX] = 0;
+}
+void s_d3dkmt_query_adapter_info(GuestCtx& c) {
+  // D3DKMT_QUERYADAPTERINFO: {hAdapter u32 @0, Type u32 @4,
+  // pPrivateDriverData ptr @8, PrivateDriverDataSize u32 @16}
+  uint64_t at = c.gpr[RCX];
+  uint32_t type = 0, size = 0;
+  uint64_t data = 0;
+  if (at) {
+    guest_read(c, at + 4, type);
+    guest_read(c, at + 8, data);
+    guest_read(c, at + 16, size);
+  }
+  if (data && size && guest_range(c, data, size))
+    std::memset(c.mem + data, 0, size);
+  kmt_log("QueryAdapterInfo", type);
+  c.gpr[RAX] = 0;
+}
+void s_d3dkmt_create_device(GuestCtx& c) {
+  // D3DKMT_CREATEDEVICE: {hAdapter @0, Flags @4, hDevice @8, ...}
+  if (c.gpr[RCX]) guest_write(c, c.gpr[RCX] + 8, (uint32_t)0x4B4D5402);
+  kmt_log("CreateDevice", c.gpr[RCX]);
+  c.gpr[RAX] = 0;
 }
 void s_verify_version_info_w(GuestCtx& c) {  // (info, typeMask, condMask)
   uint32_t type_mask = (uint32_t)c.gpr[RDX];
@@ -2586,11 +2643,18 @@ void register_batch3_shims() {
   register_shim("winmm.dll", "timeBeginPeriod", s_time_period);
   register_shim("winmm.dll", "timeEndPeriod", s_time_period);
   register_shim("gdi32.dll", "GetStockObject", s_get_stock_object);
-  for (const char* n : {"D3DKMTOpenAdapterFromDeviceName",
-                        "D3DKMTOpenAdapterFromHdc", "D3DKMTCloseAdapter",
-                        "D3DKMTQueryStatistics", "D3DKMTQueryAdapterInfo",
-                        "D3DKMTCreateDevice", "D3DKMTDestroyDevice",
-                        "D3DKMTEscape", "D3DKMTGetContextSchedulingPriority"})
+  register_shim("gdi32.dll", "D3DKMTOpenAdapterFromDeviceName",
+                s_d3dkmt_open_adapter);
+  register_shim("gdi32.dll", "D3DKMTOpenAdapterFromHdc",
+                s_d3dkmt_open_adapter);
+  register_shim("gdi32.dll", "D3DKMTCloseAdapter", s_d3dkmt_close_adapter);
+  register_shim("gdi32.dll", "D3DKMTQueryStatistics",
+                s_d3dkmt_query_statistics);
+  register_shim("gdi32.dll", "D3DKMTQueryAdapterInfo",
+                s_d3dkmt_query_adapter_info);
+  register_shim("gdi32.dll", "D3DKMTCreateDevice", s_d3dkmt_create_device);
+  for (const char* n : {"D3DKMTDestroyDevice", "D3DKMTEscape",
+                        "D3DKMTGetContextSchedulingPriority"})
     register_shim("gdi32.dll", n, s_d3dkmt_not_supported);
   register_shim("imm32.dll", "ImmAssociateContext", s_imm_associate_context);
   register_shim("imm32.dll", "ImmGetDefaultIMEWnd", s_imm_get_default_ime_wnd);

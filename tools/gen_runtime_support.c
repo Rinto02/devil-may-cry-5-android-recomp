@@ -44,6 +44,52 @@ uint64_t recomp_last_dispatch(void) { return g_last_dispatch; }
 unsigned long recomp_last_dispatch_no(void) { return g_last_dispatch_no; }
 static void *g_self_handle;
 
+/* Dispatch ring: last 32 boundaries with args + caller return.
+ * Device faults past dispatch 256 had no trace of the caller chain
+ * (normalize underflow #5372: only last_import memmove named, the
+ * normalize entry/caller that fed it an empty string invisible).
+ * Harness fault handler dumps this via recomp_dump_dispatch_ring. */
+#define RING_SIZE 32
+static struct {
+    unsigned long seq, no;
+    uint64_t target, ret, rcx, rdx, r8, r9, rsp, rbx, rdi;
+} g_ring[RING_SIZE];
+static unsigned long g_ring_seq;
+void recomp_dump_dispatch_ring(void) {
+    unsigned long seq = g_ring_seq;
+    unsigned long start = seq > RING_SIZE ? seq - RING_SIZE : 0;
+    for (unsigned long i = start; i < seq; i++) {
+        __typeof__(g_ring[0]) *e = &g_ring[i % RING_SIZE];
+        if (e->seq != i) continue;
+        fprintf(stderr,
+                "checkpoint dispatch_ring #%lu target=0x%llx ret=0x%llx "
+                "rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx rsp=0x%llx "
+                "rbx=0x%llx rdi=0x%llx\n",
+                e->no, (unsigned long long)e->target,
+                (unsigned long long)e->ret, (unsigned long long)e->rcx,
+                (unsigned long long)e->rdx, (unsigned long long)e->r8,
+                (unsigned long long)e->r9, (unsigned long long)e->rsp,
+                (unsigned long long)e->rbx, (unsigned long long)e->rdi);
+    }
+    fflush(stderr);
+}
+static int ptr_plausible(uint64_t v) {
+    return v > 0x10000ULL && v < 0x800000000000ULL;
+}
+static void log_narrow(const char *what, uint64_t at) {
+    fprintf(stderr, "checkpoint %s=0x%llx \"", what,
+            (unsigned long long)at);
+    if (ptr_plausible(at)) {
+        for (int k = 0; k < 96; k++) {
+            unsigned char ch = 0;
+            memcpy(&ch, (void *)(uintptr_t)(at + k), 1);
+            if (!ch) break;
+            fputc(ch >= 0x20 && ch < 0x7f ? ch : '.', stderr);
+        }
+    }
+    fprintf(stderr, "\"\n");
+}
+
 void recomp_set_self_handle(void *handle) { g_self_handle = handle; }
 
 /* Own-library handle via dladdr on this function, cached. Works
@@ -273,6 +319,45 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
     uint64_t ret_addr = 0;
     if (entry_rsp) memcpy(&ret_addr, (void *)(uintptr_t)entry_rsp, 8);
     unsigned long dispatch_no = g_dispatch_count;
+    {
+        unsigned long seq = __sync_fetch_and_add(&g_ring_seq, 1);
+        __typeof__(g_ring[0]) *e = &g_ring[seq % RING_SIZE];
+        e->seq = seq; e->no = dispatch_no; e->target = target;
+        e->ret = ret_addr; e->rcx = g[1]; e->rdx = g[2];
+        e->r8 = g[8]; e->r9 = g[9]; e->rsp = entry_rsp;
+        e->rbx = g[3]; e->rdi = g[7];
+    }
+    /* Normalize entry candidate: faulting path-normalize body is
+     * 0x142533400..0x142533570 (supplied objdump), entry just below
+     * it. Log args + caller stack for dispatches into that window
+     * so one run names the entry and what string it was fed. */
+    static unsigned long g_norm_entry_logs;
+    if (target >= 0x142533000ULL && target < 0x142533400ULL &&
+        g_norm_entry_logs++ < 16) {
+        fprintf(stderr,
+                "checkpoint normalize_entry #%lu target=0x%llx ret=0x%llx "
+                "rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx rbx=0x%llx "
+                "rdi=0x%llx rsp=0x%llx\n",
+                dispatch_no, (unsigned long long)target,
+                (unsigned long long)ret_addr, (unsigned long long)g[1],
+                (unsigned long long)g[2], (unsigned long long)g[8],
+                (unsigned long long)g[9], (unsigned long long)g[3],
+                (unsigned long long)g[7], (unsigned long long)entry_rsp);
+        log_narrow("normalize_arg_rcx", g[1]);
+        log_narrow("normalize_arg_rdx", g[2]);
+        log_narrow("normalize_arg_r8", g[8]);
+        log_narrow("normalize_arg_r9", g[9]);
+        for (int i = 0; i < 16; i++) {
+            uint64_t v = 0;
+            if (entry_rsp) memcpy(&v, (void *)(uintptr_t)(entry_rsp + i * 8), 8);
+            fprintf(stderr, "checkpoint normalize_caller_stack[%d]=0x%llx%s\n",
+                    i, (unsigned long long)v,
+                    target_plausible(v) ? " plausible" : "");
+        }
+        fflush(stderr);
+    }
+    uint64_t entry_rcx = g[1], entry_rdx = g[2], entry_r8 = g[8],
+             entry_r9 = g[9];
     /* cpu rip (offset 128) is only updated by generated code at call
      * sites, so a fault inside a shim reported a stale guest_rip
      * (device #92: rip=0x1424a4cf7, long before the istream import).
@@ -380,6 +465,60 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                     "rsp popped, rip=0x%llx\n",
                     kind, dispatch_no, (unsigned long long)target,
                     (unsigned long long)ret_addr);
+    }
+    /* Normalize underflow guard (device #5341..#5372, same fault
+     * every run): memmove call at 0x14253352f, next insn
+     * mov [rsp+rbx+0x20],0 at 0x142533534. Empty input buffer makes
+     * the length math produce rbx=-(rsp+0x20), rcx=0, r8=0, fault
+     * writing the terminator at address 0. Registry/SetupDi sources
+     * are now correct yet input stays empty, so guard here: log
+     * args/buffer/caller stack, and when rbx is not a plausible
+     * buffer index, set it to the real buffer length (filling a
+     * synthetic driver-store path when empty, like the synthetic
+     * SetupDi adapter) so the terminator lands inside the buffer. */
+    if (ret_addr == 0x142533534ULL) {
+        static unsigned long g_norm_logs;
+        uint64_t buf = entry_rdx;
+        if (g_norm_logs++ < 8) {
+            fprintf(stderr,
+                    "checkpoint normalize_guard #%lu rcx=0x%llx rdx=0x%llx "
+                    "r8=0x%llx r9=0x%llx rbx=0x%llx rdi=0x%llx rsp=0x%llx\n",
+                    dispatch_no, (unsigned long long)entry_rcx,
+                    (unsigned long long)entry_rdx,
+                    (unsigned long long)entry_r8,
+                    (unsigned long long)entry_r9,
+                    (unsigned long long)saved[0],
+                    (unsigned long long)saved[3],
+                    (unsigned long long)entry_rsp);
+            log_narrow("normalize_buffer", buf);
+            for (int i = 0; i < 16; i++) {
+                uint64_t v = 0;
+                memcpy(&v, (void *)(uintptr_t)(entry_rsp + i * 8), 8);
+                fprintf(stderr,
+                        "checkpoint normalize_caller_stack[%d]=0x%llx%s\n",
+                        i, (unsigned long long)v,
+                        target_plausible(v) ? " plausible" : "");
+            }
+        }
+        if (saved[0] > 0x3ffULL && ptr_plausible(buf)) {
+            size_t len = 0;
+            while (len < 0x3ff &&
+                   ((unsigned char *)(uintptr_t)buf)[len]) len++;
+            if (!len) {
+                static const char synth[] =
+                    "C:/Windows/System32/DriverStore/FileRepository/"
+                    "adreno825";
+                memcpy((void *)(uintptr_t)buf, synth, sizeof synth);
+                len = sizeof synth - 1;
+            }
+            fprintf(stderr,
+                    "checkpoint normalize_underflow_fix rbx=0x%llx->%zu "
+                    "buffer=\"%s\"\n",
+                    (unsigned long long)saved[0], len,
+                    (const char *)(uintptr_t)buf);
+            saved[0] = len;
+        }
+        fflush(stderr);
     }
     for (int i = 0; i < 8; i++) {
         if (g[kSaved[i]] != saved[i]) {

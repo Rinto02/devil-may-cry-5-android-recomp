@@ -122,11 +122,17 @@ int main() {
   guest_write(ctx,E,(uint32_t)276);
   CHECK(call(K,"GetVersionExW",E)==1);
   CHECK(call(K,"GetVersion")==((19045ull<<16)|10));
-  // D3DKMT dynamic probe resolves, honest NTSTATUS failure
+  // D3DKMT synthetic adapter success (dispatch 5372: NOT_SUPPORTED
+  // left driver path empty -> normalize underflow)
   put8(A,"gdi32.dll"); uint64_t gmod=call(K,"LoadLibraryA",A); CHECK(gmod!=0);
   put8(B,"D3DKMTOpenAdapterFromDeviceName");
   uint64_t dproc=call(K,"GetProcAddress",gmod,B); CHECK(dproc!=0);
-  CHECK(call("gdi32.dll","D3DKMTQueryStatistics",E)==0xC00000BBull);
+  std::memset(ctx.mem+E,0,64);
+  CHECK(call("gdi32.dll","D3DKMTOpenAdapterFromDeviceName",E)==0);
+  uint32_t had=0,luid=0; guest_read(ctx,E+8,had); guest_read(ctx,E+16,luid);
+  CHECK(had!=0 && luid==0x8250);
+  CHECK(call("gdi32.dll","D3DKMTQueryStatistics",E)==0);
+  CHECK(call("gdi32.dll","D3DKMTCloseAdapter",E)==0);
   // File round trip through guest root
   put16(A,"save\\slot1.dat");
   stack(0,2); stack(1,0x80); stack(2,0);  // CREATE_ALWAYS

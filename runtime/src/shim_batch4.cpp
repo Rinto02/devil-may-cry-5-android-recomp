@@ -473,14 +473,55 @@ template <bool W> void s_setup_registry_property(GuestCtx& c) {
   // (list, devinfo, property, regType*, buffer, bufSize, requiredSize*)
   // A variant buffer is ANSI bytes, W is UTF-16: writing wide into an A
   // buffer reads back as a 1-char string and underflows path math.
+  // Typed by SPDRP id (dispatch 5372): one "Adreno 825" REG_SZ for
+  // every property breaks callers expecting DRIVER key path,
+  // HARDWAREID multi-sz, CLASSGUID, or DWORD fields -- an empty or
+  // wrong-typed value feeds the same path-normalize underflow.
+  uint32_t prop = (uint32_t)c.gpr[8];
   const char* val = "Adreno 825";
-  uint32_t need = (uint32_t)(std::strlen(val) + 1) * (W ? 2 : 1);
-  if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)1);  // REG_SZ
+  uint32_t type = 1;  // REG_SZ
+  uint32_t dw = 0;
+  switch (prop) {
+    case 0: val = "Adreno 825"; break;                    // DEVICEDESC
+    case 1: val = "PCI\\VEN_5143&DEV_8250"; type = 7; break;  // HARDWAREID multi
+    case 2: val = "PCI\\VEN_5143"; type = 7; break;      // COMPATIBLEIDS
+    case 4: val = "adreno825"; break;                     // SERVICE
+    case 7: val = "Display"; break;                       // CLASS
+    case 8: val = "{4d36e968-e325-11ce-bfc1-08002be10318}"; break;  // CLASSGUID
+    case 9: val = "{4d36e968-e325-11ce-bfc1-08002be10318}\\0000"; break;  // DRIVER
+    case 11: val = "Qualcomm"; break;                     // MFG
+    case 12: val = "Adreno 825"; break;                   // FRIENDLYNAME
+    case 13: val = "PCI bus 0, device 0, function 0"; break;  // LOCATION
+    case 14: val = "\\Device\\NTPNP_PCI0000"; break;   // PDO name
+    case 17: case 18: case 35: type = 7; val = ""; break;  // filters/paths multi
+    case 22: val = "PCI"; break;                          // ENUMERATOR_NAME
+    case 15: case 16: case 20: case 21: case 25: case 26:
+    case 27: case 28: case 31: case 32: case 33: case 34:
+      type = 4; dw = (prop == 34) ? 0 : 1; break;         // DWORD fields
+    default: break;
+  }
+  uint32_t need;
+  if (type == 4) need = 4;
+  else {
+    need = (uint32_t)(std::strlen(val) + 1) * (W ? 2 : 1);
+    if (type == 7) need += (W ? 2 : 1);  // multi-sz double NUL
+  }
+  if (c.gpr[9]) guest_write(c, c.gpr[9], type);
   if (sarg(c, 2)) guest_write(c, sarg(c, 2), need);
   if (!sarg(c, 0) || sarg(c, 1) < need) { set_last_error(122); ret(c, 0); return; }
-  if (W) write_wide(c, sarg(c, 0), val);
-  else for (size_t i = 0;; i++) { guest_write(c, sarg(c, 0) + i, (uint8_t)val[i]); if (!val[i]) break; }
-  setup_log(W ? "RegistryPropertyW" : "RegistryPropertyA", c.gpr[8], need, 1);
+  if (type == 4) {
+    guest_write(c, sarg(c, 0), dw);
+  } else if (W) {
+    write_wide(c, sarg(c, 0), val);
+    if (type == 7) guest_write(c, sarg(c, 0) + need - 2, (uint16_t)0);
+  } else {
+    for (size_t i = 0;; i++) { guest_write(c, sarg(c, 0) + i, (uint8_t)val[i]); if (!val[i]) break; }
+    if (type == 7) guest_write(c, sarg(c, 0) + need - 1, (uint8_t)0);
+  }
+  if (g_setup_logs++ < 32)
+    std::fprintf(stderr,
+        "checkpoint setupdi RegistryProperty%s prop=%u type=%u need=%u val=\"%s\"\n",
+        W ? "W" : "A", prop, type, need, type == 4 ? "" : val);
   ret(c, 1);
 }
 template <bool W> void s_setup_detail(GuestCtx& c) {
