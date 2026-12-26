@@ -946,6 +946,39 @@ bool post_virtual_message(uint64_t hwnd, uint32_t message,
   return true;
 }
 
+void window_thread_exit(uint32_t tid) {
+  size_t windows = 0, timers = 0, queued = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    // Windows owned by the dead thread die with it (Win32 semantics);
+    // queued messages for them must not dispatch during teardown.
+    std::vector<uint64_t> dead;
+    for (auto& kv : g_windows)
+      if (kv.second.owner_tid == tid) dead.push_back(kv.first);
+    windows = dead.size();
+    for (uint64_t h : dead) g_windows.erase(h);
+    for (auto it = g_timers.begin(); it != g_timers.end();) {
+      bool kill = it->second.owner_tid == tid ||
+          std::find(dead.begin(), dead.end(), it->second.hwnd) != dead.end();
+      if (kill) { it = g_timers.erase(it); timers++; }
+      else ++it;
+    }
+    auto q = g_queues.find(tid);
+    if (q != g_queues.end()) { queued = q->second.size(); g_queues.erase(q); }
+    for (auto& kv : g_queues) {
+      auto& qq = kv.second;
+      qq.erase(std::remove_if(qq.begin(), qq.end(), [&](const VirtualMessage& m) {
+        return std::find(dead.begin(), dead.end(), m.hwnd) != dead.end();
+      }), qq.end());
+    }
+    diag_msgq(queue_depth_locked());
+  }
+  g_message_cv.notify_all();
+  if (windows || timers || queued)
+    std::fprintf(stderr,
+      "checkpoint pump thread_exit tid=%u windows=%zu timers=%zu queued=%zu\n",
+      tid, windows, timers, queued);
+}
 extern "C" void recomp_dump_pump_summary() { pump_summary_log("fault"); }
 void reset_virtual_windows_for_test() {
   std::lock_guard<std::mutex> lock(g_mutex);

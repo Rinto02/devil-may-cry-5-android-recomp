@@ -2,7 +2,15 @@
 
 **Document purpose:** the working, end-to-end plan from the current repository state to a tested Android build that can attempt to start the player's own Devil May Cry 5 installation.
 
-**Reality check (2026-12-25):** this repository is a runtime/tooling skeleton, not a bootable port. The host runtime and its synthetic tests exist. The real executable is pinned by metadata, but the selected lifter is not yet validated against it. The Android app/frontend, real Vulkan renderer, complete import binding, generated game code, and game startup path do not exist yet. A first boot may take months. A one-to-two-month work period is a reasonable first engineering block, not a guaranteed boot deadline.
+**Reality check (2026-12-26):** not a bootable port yet, but far past
+skeleton. Whole-image lift + ARM64 compile are complete on the owner's
+phone (Gate B PASS), entry/init runs on device through window, pak
+load and D3D11 device/swapchain/backbuffer creation, dispatch past
+13.19M. Current gate: Wwise audio init/Term (audio shutdown runs,
+audio-device object never created, no WASAPI/XAudio2 attempt). Shader
+creation, first Present, real D3D11→Vulkan rendering, title (D5),
+gameplay (D6) and APK game integration are all still ⬜. No boot date
+is promised; rendering is the hardest remaining category.
 
 No game executable, game assets, generated game code, shader cache, Steam credentials, or signing key may be committed. All executable analysis and code generation remain local to the player's legally owned copy. Do not unpack, patch, defeat, or bypass protection. If the clean-room workflow cannot analyze or execute the required code without circumvention, stop and document the blocker.
 
@@ -30,16 +38,26 @@ Every report must name the highest level actually demonstrated. Never call D1/D2
 
 Verified from the current `main` branch files:
 
-- `README.md` says "plan + skeleton only. The game does not boot yet."
-- `PLAN.md` has M0–M8 milestones; M2 is on HOLD.
-- `docs/M2-REAL-EXE-ANALYSIS.md` records the pinned executable and the lifter compatibility risks.
-- `docs/M2-LIFTER.md` records host runtime work and the import coverage audit.
-- `runtime/CMakeLists.txt` builds a static C++17 library; Android currently only adds `log` and `android` libraries.
-- `android/README.md` is packaging notes, not an Android application. There is no implemented Activity/NativeActivity/JNI frontend in the repository tree.
-- `.github/workflows/build.yml` builds the host runtime and runs synthetic host tests. It does not build or install an APK.
-- `runtime/src/dx11_vulkan.cpp` is currently only present/present-accounting scaffolding; it is not a D3D11 implementation or a Vulkan renderer.
-- `runtime/src/audio.cpp` does not open AAudio.
-- The Raw Input virtual-device and device-change work is host-side. The Android frontend still needs to notify the runtime when virtual devices appear/disappear.
+- `README.md` status: lift/compile complete, init to D3D11
+  swapchain/backbuffer on device, Wwise gate, game does not boot yet.
+- `PLAN.md` execution status below is the evidence record; Gate B PASS.
+- `docs/M2-REAL-EXE-ANALYSIS.md` / `docs/M2-LIFTER.md` are the dated
+  M2 record; their HOLD claims are superseded by Gate B PASS.
+- `runtime/` is the hand-written Win32/COM/CRT shim surface (553/553
+  imports registered), device-proven through entry, global ctors,
+  window, pak load and D3D11 setup.
+- `android/` shell is D1/D3 device-proven (Vulkan clear/present);
+  game code is not integrated into the APK yet.
+- `.github/workflows/build.yml` builds host runtime + tests and the
+  shell APK (ccache, stable signing via secrets).
+- D3D11/DXGI COM objects (device/context/swapchain/resources/views)
+  exist and are device-proven to backbuffer RTV; shader translation
+  and real Vulkan rendering do not exist yet (dxvk-native candidate,
+  not integrated).
+- WASAPI/XAudio2 COM objects + PCM ring exist; AAudio audible output
+  is not open yet, and Wwise init never reaches device creation.
+- Raw Input virtual-device work is host-side; Android frontend
+  device-change notification is still ⬜.
 
 ### Pinned executable identity
 
@@ -57,7 +75,7 @@ Use only the exact build represented by the following metadata. If the local exe
 
 ---
 
-## Execution status (evidence ticks, 2026-12-25)
+## Execution status (evidence ticks, updated 2026-12-26)
 
 Tick rule: ✅ only with a command/test/CI artifact; ⬜ = not done or
 blocked, blocker named. No placeholder success.
@@ -211,8 +229,44 @@ parallel; prep only, gates unchanged):
   default all; mock test proves max concurrency >= 2.
 - ✅ Phase G prep: audio ring buffer + atomic private save write/read
   (host test); AAudio device open, save import/export UI, remap ⬜.
-- ⬜ Phase H title / Phase I gameplay: lift output done; need compile
-  + link + entry run + device proof.
+- ⬜ Phase H title / Phase I gameplay: lift/compile/link/entry done
+  and device-proven to the Wwise gate (below); title/gameplay ⬜.
+
+Entry/init on device (2026-12-26, owner Termux reruns, whole-category
+batches, CI green each; detail in `docs/ENGINEERING-LOG.md`):
+
+- ✅ MSVCP/locale/argv/network/WinHTTP categories; ordinal import
+  binding fixed (every ordinal import was unbound); Steam presence
+  detected, real DLL entry never executed, honest offline shims.
+- ✅ Global constructors: `_initterm` had silently skipped every
+  lifted `.CRT$XC*` ctor; fixed — `initterm called=2183
+  unresolved=0`, dispatch #5,485 → millions.
+- ✅ Auto-closure: missing indirect/mid-function targets lift locally
+  in Termux and rerun in one command (`AUTO_CLOSURE_ROUNDS=200`);
+  defined up to 181,678. Each round restarts the game; lifted
+  functions persist, game state does not.
+- ✅ Window 1922x1114; full game files tracked on phone; pak
+  (33,451,416,458 bytes) + patches through `patch_008` read;
+  overlapped async IO; `dmc5config.ini` DX11 config read.
+- ✅ D3D11/DXGI: device (level `0xb000`), QI family, frame latency,
+  GetParent/adapter/output, **swapchain**, backbuffer GetBuffer
+  1920x1080 format 28, backbuffer RTV; `rtv=30 dsv=128 buffer=114
+  texture=12 view=797 state=30 create_fail=0`.
+- ✅ Takedown-risk cleanup: game-derived disassembly/address maps
+  purged from tree and history; stripped metadata re-added; clean
+  tree checks block re-adding them.
+- ⏳ **Wwise audio gate (current):** Term destructors run, audio
+  device object `[this+0x68]` null, fault `rip=0x1427feb6b rcx=0`;
+  init flag sets but no WASAPI/XAudio2 attempt ever happens; WMI /
+  sync / scheduler / config / affinity proven side paths; init and
+  Term tasks concurrent, main parked `GetMessageW`, `shutdown=0`.
+  Message-pump (`c42ea82`) + host-fault-capture (`a51bc69`) batches
+  in; next rerun captured `host_fault sig11` in thread-exit
+  teardown — teardown + printf-throttle fix in, verdict pending.
+- ⬜ Shader creation (`shader=0`), input layout/OM/viewport/draw/
+  clear/flush, first Present (`presents=0`), real D3D11→Vulkan
+  rendering, first frame, audible audio, title D5, save, gameplay
+  D6, APK Prepare integration, touch/HUD, FPS/heat.
 
 ## 3. Work sequence and gates
 
@@ -460,10 +514,16 @@ Do not change the goal to emulation/JIT without an explicit project decision. Do
 
 **Do this next, in order:**
 
-1. Clone/pull the latest `main` in the Termux working directory and confirm `git status --short` is clean.
-2. Run the host build/tests from `.github/workflows/build.yml` and save exact output.
-3. Run the pinned-executable Capstone census and IAT-reference report locally; verify the SHA-256 still matches.
-4. Complete one small pcrecomp function lift/compile/differential test and write the result in `docs/M2-LIFTER.md`.
-5. Make the M2 GO/HOLD decision from that evidence. If HOLD, fix the specific failing semantic before building the Android shell.
+1. Device rerun of the message-pump + host-fault batches; proof
+   `pump_summary` post/get/dispatch climbing, no Wwise Term fault
+   (or `host_fault`/`fault_summary` naming the teardown fault).
+2. Close the Wwise gate: audio init completes, WASAPI/XAudio2 device
+   creation attempted and succeeding, `term_field68` non-null.
+3. Shader creation + context setup (input layout/OM/viewport), then
+   first Present and real D3D11→Vulkan rendering (dxvk-native
+   candidate) to a first game frame.
+4. Title screen (D5) with screenshot + log, then save/audio/input,
+   gameplay (D6), APK Prepare integration, touch/HUD, FPS/heat.
 
-The first Android app should be a diagnostics shell, not a fake DMC5 launcher. The first graphics milestone should be a real Vulkan clear/present test. The first game milestone should be the real DMC5 title screen. Keep those milestones distinct.
+Keep milestones distinct: shell clear/present (D3, done) is not a
+game frame; D3D11 setup is not rendering; Gate B is not boot.

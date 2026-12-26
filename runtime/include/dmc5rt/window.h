@@ -29,5 +29,9 @@ bool post_virtual_message(uint64_t hwnd, uint32_t message,
                           uint64_t wparam, uint64_t lparam);
 
 void register_user32_window_shims();
+// Guest-thread teardown: Win32 destroys the exiting thread's windows
+// and message queue. Without this, timers/queues for a dead owner tid
+// keep posting into teardown and dispatch to dead windows.
+void window_thread_exit(uint32_t tid);
 void reset_virtual_windows_for_test();
 }  // namespace dmc5rt

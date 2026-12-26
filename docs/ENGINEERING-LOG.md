@@ -440,3 +440,54 @@ target (not guest image / synthetic import / sentinel) aborts with
 full regs + stack dump naming the layout bug, never a guessed jump.
 Host: shim_batch2 144 checks + batch1/3/4 + link mock PASS.
 Device rerun pending (link only); D4/title not claimed.
+
+## 2026-12-26 entry/init to D3D11 swapchain; Wwise gate
+
+Owner Termux reruns all day, whole-category batches, CI green each,
+commits as Rinto02, nothing deleted except the takedown-risk purge
+below. Dispatch #92 → past 13.19M; defined up to 181,678.
+
+- ✅ MSVCP facet/getloc hidden-return ABI, callee-saved restore,
+  vbtable validation, VirtualAlloc identity mmap, argv/runtime-args,
+  GetProcAddress guest-fn routing, SetupDi/registry/path categories.
+- ✅ Network: ordinal import binding root-caused (image map `#115`
+  vs registration `ordinal:115` + DLL case — every ordinal unbound);
+  WS2_32 surface; WinHTTP honest offline (`CANNOT_CONNECT`); Steam
+  presence detected, real entry never executed.
+- ✅ Global constructors: `_initterm` resolved only the synthetic
+  registry and silently skipped all lifted ctors; dispatch-bridge
+  initializers + TLS fixed it (`called=2183 unresolved=0`).
+- ✅ Auto-closure automation: unresolved indirect/mid-function
+  targets harvest → supplement lift → relink → rerun locally.
+- ✅ Pak: game-folder tracking, case-insensitive resolve, 64-bit
+  overlapped async IO; pak + patches through `patch_008` read.
+- ✅ D3D11/DXGI categories: device, tagged-pointer COM writes, QI
+  family, GetParent IID-aware topology, adapter desc; swapchain,
+  backbuffer GetBuffer 1920x1080 format 28, backbuffer RTV.
+  Counters: `rtv=30 dsv=128 buffer=114 texture=12 view=797
+  state=30 create_fail=0 shader=0 presents=0`.
+- ✅ Takedown-risk cleanup: `text/` disassembly notes and
+  game-derived census/IAT address maps purged from tree + history;
+  stripped metadata re-added; `.gitignore`/clean-tree guards.
+- ✅ String/page-probe: `/proc/self/maps` permission probe replaces
+  mincore (PROT_NONE guard pages reported mapped); printf clamps.
+- ⏳ Wwise gate: WASAPI/XAudio2 + WMI + sync + scheduler/config +
+  affinity batches all proven side paths — no audio OS attempt ever
+  happens, init flag sets, Term destructors fault on null
+  `[this+0x68]` (`rip=0x1427feb6b rcx=0`), init/Term concurrent,
+  main parked `GetMessageW`, `shutdown_total=0`. Message-pump batch
+  `c42ea82` (per-thread queues/timers/paint) then host crash
+  `harness_rc=139` with no fault output; host-fault-capture batch
+  `a51bc69` (sigaltstack, async-signal-safe `host_fault` line, pump
+  teardown) device verdict pending. Next rerun captured
+  `host_fault sig11 fault_addr=0x6fc846bfb0` in thread-exit
+  teardown (`pump post=2 get=1 dispatch=1`): entry returned while
+  detached guest/timer threads were still exiting, so harness
+  `main` return ran static destruction underneath them. Fix in
+  this batch: harness waits for guest-thread drain then `_exit`
+  (no static dtors under live threads), guest-thread exit purges
+  its windows/queue/timers, fault forensics skips dead-thread CPU
+  structs, and `checkpoint printf` logging is throttled (first 8,
+  then 1/4096) after device log spam. Device verdict pending.
+- ⬜ Shader/Present/first frame/title/gameplay/APK integration.
+  No boot/title/frame/FPS claim.

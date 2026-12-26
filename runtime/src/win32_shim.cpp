@@ -1551,6 +1551,11 @@ static void launch_thread(uint64_t h) {
     } catch (const GuestExit& e) { code = (uint32_t)e.code; }
       catch (const GuestException& e) { code = e.code; }
     { GuestCtx tc = info.ctx; run_thread_local_atexit(tc); }
+    // Purge this thread's windows/queue/timers before signaling exit:
+    // teardown posters (timers, PostThreadMessage to a dead tid) must
+    // not dispatch into dead windows while the process winds down
+    // (host_fault sig11 during thread-exit teardown, 2026-12-26).
+    window_thread_exit(info.tid);
     {
       std::lock_guard<std::mutex> g(syncs_m());
       thread_infos()[h].exit_code = code;

@@ -435,7 +435,11 @@ void recomp_dump_fault_forensics(long fault_tid, uint64_t fault_addr) {
     for (int i = 0; i < MAX_THREAD_CPUS; i++) {
         long tid = g_thread_cpus[i].tid;
         uint64_t *g = (uint64_t *)g_thread_cpus[i].cpu;
-        if (!tid || !g) continue;
+        /* CPU structs live on guest-thread stacks/heap and are freed
+         * at thread exit; slots are never cleared. Dereferencing a
+         * dead thread's cpu in the fault dump is a teardown UAF
+         * (host_fault sig11 fault_addr=heap, threads exiting). */
+        if (!tid || !g || !page_mapped((uint64_t)(uintptr_t)g)) continue;
         fprintf(stderr,
                 "checkpoint fault_thread tid=%ld%s cpu=%p rip=0x%llx "
                 "last_dispatch=#%lu target=0x%llx ret=0x%llx "
@@ -484,7 +488,8 @@ void recomp_dump_fault_forensics(long fault_tid, uint64_t fault_addr) {
      * 0x140a8bac8 + non-faulting tids 10047-10054. Repeat the
      * faulting thread compactly LAST so one tail names it. */
     for (int i = 0; i < MAX_THREAD_CPUS; i++) {
-        if (g_thread_cpus[i].tid != fault_tid || !g_thread_cpus[i].cpu)
+        if (g_thread_cpus[i].tid != fault_tid || !g_thread_cpus[i].cpu ||
+            !page_mapped((uint64_t)(uintptr_t)g_thread_cpus[i].cpu))
             continue;
         uint64_t *g = (uint64_t *)g_thread_cpus[i].cpu;
         fprintf(stderr,

@@ -10,6 +10,7 @@ void diag_start_heartbeat();
 void diag_file_read(uint64_t bytes);
 void diag_file_write(uint64_t bytes);
 void diag_thread_delta(int delta);
+int diag_thread_count();  // live guest threads (teardown wait)
 void diag_msgq(uint64_t depth);
 uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t timeout_ms);
 void diag_wait_end(uint64_t token, const char* result);

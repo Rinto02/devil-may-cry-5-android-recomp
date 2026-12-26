@@ -307,6 +307,29 @@ int main(int argc, char **argv) {
                                  : (((void (*)(void *))fn)(cpu), 0);
         printf("checkpoint entry_call=%s\n",
                returned ? "returned" : "fell_through");
+        /* Teardown: detached guest/timer threads may still be
+         * exiting. Returning from main runs exit()/static dtors
+         * (mutexes, maps, CVs in the dlopened lib) underneath them
+         * -> host_fault sig11 fault_addr=heap during thread-exit
+         * teardown (device 2026-12-26, pump post=2 get=1
+         * dispatch=1). Wait for guest threads to drain (bounded),
+         * then _exit: no static destruction under live threads. */
+        {
+            int (*thread_count)(void) =
+                (int (*)(void))dlsym(h, "recomp_guest_thread_count");
+            int waited_ms = 0;
+            while (thread_count && thread_count() > 0 && waited_ms < 30000) {
+                if (waited_ms % 5000 == 0)
+                    printf("checkpoint teardown waiting guest_threads=%d\n",
+                           thread_count());
+                fflush(stdout);
+                usleep(100000); waited_ms += 100;
+            }
+            printf("checkpoint teardown guest_threads=%d waited_ms=%d\n",
+                   thread_count ? thread_count() : -1, waited_ms);
+            fflush(stdout); fflush(stderr);
+            _exit(0);
+        }
     } else {
         printf("checkpoint entry_call=skipped (ENTRY_CALL=1 to attempt)\n");
     }

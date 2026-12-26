@@ -2153,14 +2153,27 @@ std::string format_core(GuestCtx& c, const std::string& fmt, uint64_t va,
   }
   return out;
 }
+// Throttled printf logging: the game formats path/log strings in a hot
+// loop, so one checkpoint line per call floods the terminal and slows
+// the run it is meant to diagnose (device screenshot 2026-12-26).
+// Log the first calls, then one line per 4096 with the running total;
+// formatting itself is never throttled, only the diagnostic line.
+bool printf_log_on(std::atomic<uint64_t>& seq, uint64_t& n) {
+  n = seq.fetch_add(1) + 1;
+  return n <= 8 || (n % 4096) == 0;
+}
 void s_stdio_vsprintf(GuestCtx& c) {  // (buffer, format, va) via options arg
   // __stdio_common_vsprintf(options, buffer, count, format, locale, va)
   std::string fmt = read_narrow(c, c.gpr[9]);
   std::string out = format_core(c, fmt, stack_arg(c, 1), false);
   uint64_t count = c.gpr[8];
-  std::fprintf(stderr, "checkpoint printf fn=vsprintf count=%llu out=%zu buf=0x%llx\n",
-               (unsigned long long)count, out.size(),
-               (unsigned long long)c.gpr[RDX]);
+  static std::atomic<uint64_t> log_seq{0};
+  uint64_t log_n = 0;
+  if (printf_log_on(log_seq, log_n))
+    std::fprintf(stderr,
+                 "checkpoint printf fn=vsprintf seq=%llu count=%llu out=%zu buf=0x%llx\n",
+                 (unsigned long long)log_n, (unsigned long long)count,
+                 out.size(), (unsigned long long)c.gpr[RDX]);
   if (c.gpr[RDX] && count) {
     size_t n = std::min<size_t>(out.size(), count - 1);
     write_narrow(c, c.gpr[RDX], out.substr(0, n));
@@ -2172,9 +2185,13 @@ void s_stdio_vswprintf(GuestCtx& c) {
   std::string out = format_core(c, fmt, stack_arg(c, 1), true);
   std::u16string w = utf8_to_wide(out);
   uint64_t count = c.gpr[8];
-  std::fprintf(stderr, "checkpoint printf fn=vswprintf count=%llu out=%zu buf=0x%llx\n",
-               (unsigned long long)count, w.size(),
-               (unsigned long long)c.gpr[RDX]);
+  static std::atomic<uint64_t> log_seq{0};
+  uint64_t log_n = 0;
+  if (printf_log_on(log_seq, log_n))
+    std::fprintf(stderr,
+                 "checkpoint printf fn=vswprintf seq=%llu count=%llu out=%zu buf=0x%llx\n",
+                 (unsigned long long)log_n, (unsigned long long)count,
+                 w.size(), (unsigned long long)c.gpr[RDX]);
   if (c.gpr[RDX] && count) {
     size_t n = std::min<size_t>(w.size(), count - 1);
     write_wide(c, c.gpr[RDX], w.substr(0, n));

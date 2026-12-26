@@ -55,6 +55,7 @@ void wait_trace(const char* what, uint64_t handle, uint32_t timeout_ms,
 void diag_file_read(uint64_t b) { g_read_ops++; g_read_bytes += b; }
 void diag_file_write(uint64_t b) { g_write_ops++; g_write_bytes += b; }
 void diag_thread_delta(int d) { g_threads += d; }
+int diag_thread_count() { return g_threads.load(); }
 void diag_msgq(uint64_t n) { g_msgq = n; }
 uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t ms) {
   uint64_t tok = ++g_wait_seq;
@@ -176,6 +177,9 @@ void shutdown_trace(const char* what, const char* detail, int64_t code) {
   std::fflush(stderr);
 }
 }  // namespace dmc5rt
+extern "C" int recomp_guest_thread_count() {
+  return dmc5rt::diag_thread_count();
+}
 extern "C" void recomp_dump_shutdown() {
   uint64_t n = dmc5rt::g_shutdown_n.load();
   std::fprintf(stderr, "checkpoint shutdown_total=%llu\n",

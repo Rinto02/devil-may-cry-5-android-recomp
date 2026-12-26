@@ -177,6 +177,20 @@ int main() {
   c.gpr[RCX]=0x4000; c.gpr[RDX]=hwnd; c.gpr[8]=0; c.gpr[9]=0;
   peek(c); assert(c.gpr[RAX]==0);  // no WM_TIMER/0x0403 resurrection
 
+  // Thread-exit teardown: dead owner's queue + timers purged, no
+  // dispatch into teardown (host_fault sig11, threads exiting).
+  c.gpr[RCX]=0x1000; c.gpr[RDX]=0x0404; c.gpr[8]=0; c.gpr[9]=0;
+  post_thread(c); assert(c.gpr[RAX]==1);
+  c.gpr[RCX]=0; c.gpr[RDX]=11; c.gpr[8]=10; c.gpr[9]=0; set_timer(c);
+  assert(c.gpr[RAX]==11);
+  window_thread_exit(0x1000);
+  c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
+  c.gpr[RCX]=0x4000; c.gpr[RDX]=0; c.gpr[8]=0x0404; c.gpr[9]=0x0404;
+  peek(c); assert(c.gpr[RAX]==0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(35));
+  c.gpr[RCX]=0x4000; c.gpr[RDX]=0; c.gpr[8]=0x0113; c.gpr[9]=0x0113;
+  peek(c); assert(c.gpr[RAX]==0);  // timer did not resurrect queue
+
   guest_shutdown(c);
   std::puts("[user32-host-test] virtual handles, window state, queue and WndProc dispatch OK");
   return 0;
