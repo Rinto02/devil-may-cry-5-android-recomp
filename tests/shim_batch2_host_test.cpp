@@ -320,7 +320,7 @@ int main() {
     const uint64_t ios_at=0xf000, loc=0xf100, idobj=0xf120, idobj2=0xf140;
     std::memset(ctx.mem+ios_at,0,0x200);
     call(M,"??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",ios_at);
-    CHECK(call(M,"?getloc@ios_base@std@@QEBA?AVlocale@2@XZ",loc,ios_at)==loc);
+    CHECK(call(M,"?getloc@ios_base@std@@QEBA?AVlocale@2@XZ",ios_at,loc)==loc);
     uint64_t locimp=0; guest_read(ctx,loc+8,locimp); CHECK(locimp!=0);
     uint64_t vec=0,count=0;
     std::memcpy(&vec,(void*)(uintptr_t)(locimp+0x10),8);
