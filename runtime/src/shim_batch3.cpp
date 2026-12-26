@@ -797,7 +797,23 @@ std::filesystem::path translate_path(const std::string& raw) {
     if (s == "..") { rel = rel.parent_path(); continue; }  // clamp at root
     rel /= part;
   }
-  return guest_root() / rel;
+  std::filesystem::path under_root = guest_root() / rel;
+  std::error_code ec;
+  if (std::filesystem::exists(under_root, ec)) return under_root;
+  // Read fallback: game files live beside the exe (device dispatch
+  // #994: configs\runtime.args not found under ./guest_fs, guest fell
+  // back to embedded defaults with a null slot 0). Writes still go
+  // to guest_root: only an existing exe-dir file is returned here.
+  const char* exe_dir = std::getenv("DMC5RT_EXE_DIR");
+  std::filesystem::path dir;
+  if (exe_dir && *exe_dir) dir = exe_dir;
+  else if (const char* exe = std::getenv("EXE"); exe && *exe)
+    dir = std::filesystem::path(exe).parent_path();
+  if (!dir.empty()) {
+    std::filesystem::path beside = dir / rel;
+    if (std::filesystem::exists(beside, ec)) return beside;
+  }
+  return under_root;
 }
 // Bounded file forensics: device #994 scan ran over 103 wide-string
 // entries (first null) split from a buffer whose source was unknown.
@@ -861,8 +877,9 @@ void s_create_file_w(GuestCtx& c) {
     if (file_log_on())
       std::fprintf(stderr,
                    "checkpoint file op=CreateFileW path=%s access=0x%x "
-                   "disp=%u result=INVALID err=%u exists=%d\n",
-                   name.c_str(), access, disposition, err, (int)exists);
+                   "disp=%u result=INVALID err=%u exists=%d host=%s\n",
+                   name.c_str(), access, disposition, err, (int)exists,
+                   path.string().c_str());
   };
   if (name.empty()) { fail(kErrInvalidParameter); return; }
   if (is_dir) { fail(5); return; }  // ERROR_ACCESS_DENIED

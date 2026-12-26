@@ -132,6 +132,20 @@ int main() {
   CHECK(call(K,"GetFileAttributesW",A)==0x80);
   put16(A,"save\\missing.dat");
   CHECK(call(K,"GetFileAttributesW",A)==0xffffffffull);
+  // Exe-dir read fallback (dispatch #994 configs\runtime.args):
+  // file beside the exe is found even when guest root lacks it.
+  std::system("mkdir -p /tmp/dmc5rt-exe-dir/configs && "
+              "printf '/Wwise/Test\\n' > /tmp/dmc5rt-exe-dir/configs/runtime.args");
+  setenv("EXE", "/tmp/dmc5rt-exe-dir/DevilMayCry5.exe", 1);
+  put16(A,"configs\\runtime.args");
+  stack(0,3); stack(1,0x80); stack(2,0);  // OPEN_EXISTING
+  uint64_t afh = call(K,"CreateFileW",A,0x80000000ull,0,0);
+  CHECK(afh!=~0ull && afh!=0);
+  std::memset(ctx.mem+C,0,16);
+  CHECK(call(K,"ReadFile",afh,C,12,E)==1);
+  CHECK(std::memcmp(ctx.mem+C,"/Wwise/Test\n",12)==0);
+  CHECK(call(K,"CloseHandle",afh)==1);
+  unsetenv("EXE");
   // FindFirst/Next
   put16(A,"save\\*.dat");
   uint64_t find = call(K,"FindFirstFileW",A,D);
