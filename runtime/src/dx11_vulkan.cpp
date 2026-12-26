@@ -211,15 +211,25 @@ uint32_t private_data(GuestCtx& c, uint64_t obj, bool get) {
 }
 void fill_adapter_desc(GuestCtx& c, uint64_t desc, bool desc1) {
   if (!guest_range(c, desc, desc1 ? 312 : 304)) return;
-  std::memset(c.mem + desc, 0, desc1 ? 312 : 304);
-  const char* name = "Adreno 825 (dmc5rt Vulkan)";
+  std::memset(guest_ptr(c, desc), 0, desc1 ? 312 : 304);
+  const char* name = "Adreno 825";
   for (size_t i = 0; name[i]; i++)
     guest_write(c, desc + i * 2, (uint16_t)name[i]);
-  guest_write(c, desc + 256, (uint32_t)0x5143);
-  guest_write(c, desc + 260, (uint32_t)0x8250);
+  // DXGI_ADAPTER_DESC layout: Description[128] WCHAR @0, VendorId
+  // @256, DeviceId @260, SubSysId @264, Revision @268,
+  // DedicatedVideoMemory @272, DedicatedSystemMemory @280,
+  // SharedSystemMemory @288, AdapterLuid @296, Flags @304 (Desc1).
+  // Old code wrote memory at SharedSystemMemory and LUID=0x8250.
+  guest_write(c, desc + 256, (uint32_t)0x5143);  // Qualcomm
+  guest_write(c, desc + 260, (uint32_t)0x8250);  // Adreno 825
+  guest_write(c, desc + 264, (uint32_t)0);
+  guest_write(c, desc + 268, (uint32_t)1);
+  guest_write(c, desc + 272, (uint64_t)4ull << 30);
+  guest_write(c, desc + 280, (uint64_t)0);
   guest_write(c, desc + 288, (uint64_t)4ull << 30);
-  guest_write(c, desc + 296, (uint64_t)0x8250);
+  guest_write(c, desc + 296, (uint64_t)0x82500001ull);  // LUID
   if (desc1) guest_write(c, desc + 304, (uint32_t)0);
+  std::fprintf(stderr, "checkpoint dxgi GetDesc vendor=0x5143 device=0x8250 vram=4GiB luid=0x82500001\n");
 }
 uint64_t make_adapter(GuestCtx& c) { return make_object(c, kAdapter); }
 
@@ -231,6 +241,17 @@ void com_dispatch(GuestCtx& c, int slot) {
     c.gpr[RAX] = kEInvalidArg; return;
   }
   Kind kind = (Kind)field32(c, self, 12);
+  {  // Name every COM call once per kind+slot: after-latency fatal
+     // had no log between SetMaximumFrameLatency and FatalAppExitW.
+    static std::map<uint32_t, int> seen;
+    uint32_t key = (kind << 16) | (uint32_t)slot;
+    if (++seen[key] <= 2)
+      std::fprintf(stderr, "checkpoint com kind=%u slot=%d self=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx\n",
+                   kind, slot, (unsigned long long)self,
+                   (unsigned long long)c.gpr[RDX],
+                   (unsigned long long)c.gpr[8],
+                   (unsigned long long)c.gpr[9]);
+  }
   if (kind == kDead) { c.gpr[RAX] = kEFail; return; }
   if (slot == 0) {  // QueryInterface(riid, ppv)
     Guid g{};
@@ -376,7 +397,17 @@ void com_dispatch(GuestCtx& c, int slot) {
       if (slot == 31) { c.gpr[RAX] = kSOk; return; }
       break;
     case kAdapter:
-      if (slot == 7) { c.gpr[RAX] = kDxgiNotFound; return; }  // EnumOutputs
+      if (slot == 7) {  // EnumOutputs(index, ppOutput): one display
+        if ((uint32_t)c.gpr[RDX] != 0 || !c.gpr[8]) {
+          if (c.gpr[8]) guest_write(c, c.gpr[8], (uint64_t)0);
+          c.gpr[RAX] = kDxgiNotFound; return;
+        }
+        uint64_t out = make_object(c, kAdapter);
+        guest_write(c, c.gpr[8], out);
+        std::fprintf(stderr, "checkpoint dxgi EnumOutputs[0] output=0x%llx\n",
+                     (unsigned long long)out);
+        c.gpr[RAX] = out ? kSOk : kEFail; return;
+      }
       if (slot == 8 || slot == 10) {
         if (!c.gpr[RDX]) { c.gpr[RAX] = kEInvalidArg; return; }
         fill_adapter_desc(c, c.gpr[RDX], slot == 10);
@@ -620,6 +651,8 @@ void com_dispatch(GuestCtx& c, int slot) {
           c.gpr[RAX] = kEInvalidArg; return;
         }
         uint32_t in_fmt = 0; guest_read(c, c.gpr[8], in_fmt);
+        std::fprintf(stderr, "checkpoint d3d11 CheckFeatureSupport feature=%u size=%u in=%u\n",
+                     feature, size, in_fmt);
         std::memset(c.mem + c.gpr[8], 0, size);
         if (feature == 2 || feature == 3) guest_write(c, c.gpr[8], in_fmt);
         auto put32 = [&](uint32_t off, uint32_t v) {

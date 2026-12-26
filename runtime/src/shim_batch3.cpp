@@ -898,7 +898,17 @@ void s_debug_break(GuestCtx& c) {
   c.gpr[RAX] = 0;
 }
 void s_fatal_app_exit_w(GuestCtx& c) {
-  DMC5RT_LOG("guest", wide_to_utf8(read_wide(c, c.gpr[RDX], 1024)).c_str());
+  // Checkpoint line (not DMC5RT_LOG): entry trace tail only keeps
+  // checkpoint lines, so the guest message naming the failing check
+  // was invisible after SetMaximumFrameLatency -> FatalAppExitW.
+  std::fprintf(stderr, "checkpoint FatalAppExitW action=%u msg=\"%s\"\n",
+               (uint32_t)c.gpr[RCX],
+               wide_to_utf8(read_wide(c, c.gpr[RDX], 1024)).c_str());
+  throw GuestExit{1};
+}
+void s_fatal_app_exit_a(GuestCtx& c) {
+  std::fprintf(stderr, "checkpoint FatalAppExitA action=%u msg=\"%s\"\n",
+               (uint32_t)c.gpr[RCX], read_narrow(c, c.gpr[RDX], 1024).c_str());
   throw GuestExit{1};
 }
 static uint64_t g_unhandled_filter = 0;
@@ -2804,6 +2814,7 @@ void register_batch3_shims() {
   register_shim("kernel32.dll", "OutputDebugStringW", s_output_debug_string_w);
   register_shim("kernel32.dll", "DebugBreak", s_debug_break);
   register_shim("kernel32.dll", "FatalAppExitW", s_fatal_app_exit_w);
+  register_shim("kernel32.dll", "FatalAppExitA", s_fatal_app_exit_a);
   register_shim("kernel32.dll", "SetUnhandledExceptionFilter", s_set_unhandled_exception_filter);
   register_shim("kernel32.dll", "UnhandledExceptionFilter", s_unhandled_exception_filter);
   register_shim("kernel32.dll", "RaiseException", s_raise_exception);
