@@ -581,6 +581,13 @@ int main() {
   uint32_t sw=0; guest_read(ctx,G,sw); CHECK(sw==1280);
   CHECK(com_call(swap,9,0,A,F)==0);          // GetBuffer -> child object
   uint64_t back=0; guest_read(ctx,F,back); CHECK(back!=0);
+  std::memset(ctx.mem+G,0,64);
+  CHECK(com_call(back,8,G)==0);              // backbuffer GetDesc real
+  uint32_t bbw=0,bbh=0,bbf=0; guest_read(ctx,G,bbw);
+  guest_read(ctx,G+4,bbh); guest_read(ctx,G+16,bbf);
+  CHECK(bbw==1280&&bbh==720);
+  CHECK(com_call(device,9,back,0,F)==0);     // RTV from backbuffer
+  uint64_t rtvbb=0; guest_read(ctx,F,rtvbb); CHECK(rtvbb!=0);
   // QI IDXGIDevice -> wrapper -> GetAdapter (device fault path)
   const uint8_t dxdevd4[8]={0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c};
   put_guid(A,0x54ec77fa,0x1377,0x44e6,dxdevd4);
@@ -627,6 +634,13 @@ int main() {
   guest_write(ctx,E,(uint64_t)123); guest_write(ctx,F,(uint64_t)456);
   CHECK(call("d3dcompiler_47.dll","D3DCompile",B,4,0,0)==0x80004001u);
   uint64_t zc=1; guest_read(ctx,E,zc); CHECK(zc==0);
+  // DXBC input to D3DCompile: stored verbatim, S_OK; error blob on HLSL
+  uint64_t errb=0; guest_read(ctx,F,errb); CHECK(errb!=0);
+  std::memcpy(ctx.mem+B,"DXBC",4); std::memset(ctx.mem+B+4,0x5a,60);
+  stack(5,E); stack(6,F);
+  CHECK(call("d3dcompiler_47.dll","D3DCompile",B,64,0,0)==0);
+  uint64_t codeb=0; guest_read(ctx,E,codeb); CHECK(codeb!=0);
+  CHECK(com_call(codeb,4)==64);
   // Whole QI interface family (device FatalAppExitW after
   // QI IDXGIDevice1 E_NOINTERFACE): every version answers, extra
   // slots dispatch, MaximumFrameLatency is a real store.

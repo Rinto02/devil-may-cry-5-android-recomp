@@ -29,6 +29,7 @@ void dx11_shutdown() { g_init = false; }
 uint64_t dx11_present_count() { return g_presents.load(); }
 static std::atomic<uint64_t> g_swapchains{0},g_devices{0},g_fatals{0},g_quits{0},g_destroys{0},g_exits{0};
 static std::atomic<uint64_t> g_getbuffer{0},g_rtv{0},g_dsv{0},g_shader{0},g_buffer{0},g_texture{0},g_view{0},g_state{0},g_create_fail{0},g_draw{0},g_clear{0};
+static std::atomic<uint64_t> g_rtv_bb{0},g_compile_dxbc{0},g_compile_fail{0},g_shader_bytes{0};
 void milestone_note(const char* why){
   std::string w=why?why:"";
   if(w.rfind("swapchain",0)==0)g_swapchains++; else if(w.rfind("device",0)==0)g_devices++;
@@ -39,13 +40,15 @@ void milestone_note(const char* why){
   else if(w=="buffer")g_buffer++; else if(w=="texture")g_texture++;
   else if(w=="view")g_view++; else if(w=="state")g_state++;
   else if(w=="create_fail")g_create_fail++; else if(w=="draw")g_draw++;
-  else if(w=="clear")g_clear++;
-  std::fprintf(stderr,"checkpoint milestone_summary why=%s devices=%llu swapchains=%llu presents=%llu getbuffer=%llu rtv=%llu dsv=%llu shader=%llu buffer=%llu texture=%llu view=%llu state=%llu create_fail=%llu draw=%llu clear=%llu fatals=%llu quits=%llu destroys=%llu exits=%llu\n",why,
+  else if(w=="clear")g_clear++; else if(w=="rtv_bb")g_rtv_bb++;
+  else if(w=="compile_dxbc")g_compile_dxbc++; else if(w=="compile_fail")g_compile_fail++;
+  std::fprintf(stderr,"checkpoint milestone_summary why=%s devices=%llu swapchains=%llu presents=%llu getbuffer=%llu rtv=%llu dsv=%llu shader=%llu buffer=%llu texture=%llu view=%llu state=%llu create_fail=%llu draw=%llu clear=%llu rtv_bb=%llu compile_dxbc=%llu compile_fail=%llu shader_bytes=%llu fatals=%llu quits=%llu destroys=%llu exits=%llu\n",why,
    (unsigned long long)g_devices.load(),(unsigned long long)g_swapchains.load(),(unsigned long long)g_presents.load(),
    (unsigned long long)g_getbuffer.load(),(unsigned long long)g_rtv.load(),(unsigned long long)g_dsv.load(),
    (unsigned long long)g_shader.load(),(unsigned long long)g_buffer.load(),(unsigned long long)g_texture.load(),
    (unsigned long long)g_view.load(),(unsigned long long)g_state.load(),(unsigned long long)g_create_fail.load(),
    (unsigned long long)g_draw.load(),(unsigned long long)g_clear.load(),
+   (unsigned long long)g_rtv_bb.load(),(unsigned long long)g_compile_dxbc.load(),(unsigned long long)g_compile_fail.load(),(unsigned long long)g_shader_bytes.load(),
    (unsigned long long)g_fatals.load(),(unsigned long long)g_quits.load(),(unsigned long long)g_destroys.load(),(unsigned long long)g_exits.load());
 }
 
@@ -710,6 +713,23 @@ void com_dispatch(GuestCtx& c, int slot) {
         uint64_t buf = make_object(c, kChild);
         if (!buf) { c.gpr[RAX] = kEFail; return; }
         guest_write(c, buf + 16, device);
+        // Real backbuffer Texture2D desc from swapchain desc:
+        // zeroed desc (w/h/format=0) after GetBuffer is an init-abort
+        // candidate before shader/present. Classic swap desc:
+        // w@48 h@52 format@64 usage@84; Texture2D desc at obj+128.
+        uint32_t bw=0,bh=0,bfmt=0,busage=0;
+        guest_read(c,self+48,bw); guest_read(c,self+52,bh);
+        guest_read(c,self+64,bfmt); guest_read(c,self+84,busage);
+        if(!bw)bw=1920; if(!bh)bh=1080; if(!bfmt)bfmt=28;
+        set_field32(c,buf,212,5); set_field32(c,buf,224,1); // backbuffer mark
+        guest_write(c,buf+128,bw); guest_write(c,buf+132,bh);
+        guest_write(c,buf+136,(uint32_t)1); guest_write(c,buf+140,(uint32_t)1);
+        guest_write(c,buf+144,bfmt); guest_write(c,buf+148,(uint32_t)1);
+        guest_write(c,buf+156,(uint32_t)0); // Usage DEFAULT
+        guest_write(c,buf+160,(uint32_t)(0x20|0x8)); // RTV|SRV bind
+        guest_write(c,buf+200,(uint64_t)bw*bh*4);
+        set_field32(c,buf,208,bw*4);
+        std::fprintf(stderr,"checkpoint dxgi GetBuffer desc %ux%u format=%u usage=0x%x\n",bw,bh,bfmt,busage);
         if (!write_out(c, c.gpr[9], buf, "GetBuffer pp")) {
           milestone_note("create_fail"); c.gpr[RAX] = kEInvalidArg; return;
         }
@@ -772,6 +792,23 @@ void com_dispatch(GuestCtx& c, int slot) {
         else if (slot == 6) backing_size = (uint64_t)d0 * d1 * d2 * 4;
         if (backing_size > (256ull << 20)) backing_size = 256ull << 20;
         guest_write(c, obj + 200, backing_size);
+        if (shader) {  // store real DXBC bytecode, log magic/len
+          uint32_t magic=0; guest_read(c,c.gpr[RDX],magic);
+          uint64_t len=c.gpr[8];
+          uint64_t store=alloc_guest(c,len?len:1);
+          if(store&&guest_range(c,c.gpr[RDX],len))
+            std::memcpy(guest_ptr(c,store),guest_ptr(c,c.gpr[RDX]),(size_t)len);
+          guest_write(c,obj+24,store); guest_write(c,obj+200,len);
+          g_shader_bytes+=len;
+          std::fprintf(stderr,"checkpoint d3d11 shader slot=%d len=%llu dxbc=%d\n",
+            slot,(unsigned long long)len,magic==0x43425844u?1:0);
+        }
+        if (slot==9||slot==59) { uint64_t res=c.gpr[RDX];
+          if(res&&guest_range(c,res,228)&&field32(c,res,224)==1){
+            std::fprintf(stderr,"checkpoint d3d11 RTV from backbuffer res=0x%llx desc=0x%llx\n",
+              (unsigned long long)res,(unsigned long long)c.gpr[8]);
+            if(!g_rtv_bb.load())milestone_note("rtv_bb");else g_rtv_bb++;
+          } }
         if (slot == 5) set_field32(c, obj, 208, d0 * 4);  // row pitch
         if (!write_out(c, pp, obj, "Create pp")) {
           std::fprintf(stderr, "checkpoint d3d11 Create slot=%d FAIL bad pp=0x%llx\n",
@@ -1352,12 +1389,35 @@ void s_d3d_create_blob(GuestCtx& c) {  // (size, ppBlob)
   guest_write(c, c.gpr[RDX], blob);
   c.gpr[RAX] = kSOk;
 }
+uint64_t make_blob(GuestCtx& c, uint64_t src, uint64_t len) {
+  uint64_t blob = make_object(c, kBlob);
+  uint64_t backing = alloc_guest(c, len ? len : 1);
+  if (!blob || !backing) return 0;
+  if (src && len && guest_range(c, src, len))
+    std::memcpy(guest_ptr(c, backing), guest_ptr(c, src), (size_t)len);
+  guest_write(c, blob + 24, backing);
+  guest_write(c, blob + 200, len);
+  return blob;
+}
 void s_d3d_compile(GuestCtx& c) {
-  // No HLSL compiler yet: honest E_NOTIMPL, outs zeroed, entry/target
-  // logged so the shader category knows what the game asked for.
+  // DXBC container input: accept + store verbatim in a blob (real,
+  // no compilation claimed). HLSL source: no compiler yet, honest
+  // E_NOTIMPL + error blob, entry/target logged.
+  ensure_thunks();
   uint64_t pp_code = stack_arg(c, 5), pp_err = stack_arg(c, 6);
   if (pp_code) guest_write(c, pp_code, (uint64_t)0);
   if (pp_err) guest_write(c, pp_err, (uint64_t)0);
+  uint32_t magic = 0;
+  if (c.gpr[RCX] && c.gpr[RDX] >= 4) guest_read(c, c.gpr[RCX], magic);
+  if (magic == 0x43425844u && pp_code) {  // 'DXBC'
+    uint64_t blob = make_blob(c, c.gpr[RCX], c.gpr[RDX]);
+    if (!blob) { c.gpr[RAX] = kEFail; return; }
+    guest_write(c, pp_code, blob);
+    std::fprintf(stderr, "checkpoint d3d11 D3DCompile DXBC stored len=%llu\n",
+                 (unsigned long long)c.gpr[RDX]);
+    milestone_note("compile_dxbc");
+    c.gpr[RAX] = kSOk; return;
+  }
   char entry[64] = "?", target[64] = "?";
   auto read_str = [&](uint64_t at, char* out) {
     if (!at || !guest_range(c, at, 1)) return;
@@ -1369,8 +1429,16 @@ void s_d3d_compile(GuestCtx& c) {
   };
   read_str(stack_arg(c, 1), entry);
   read_str(stack_arg(c, 2), target);
+  if (pp_err) {
+    const char* msg = "HLSL compilation not implemented in recomp runtime";
+    uint64_t eb = make_blob(c, 0, std::strlen(msg) + 1);
+    if (eb) { uint64_t bp=0; guest_read(c, eb+24, bp);
+      if (bp) std::memcpy(guest_ptr(c,bp), msg, std::strlen(msg)+1);
+      guest_write(c, pp_err, eb); }
+  }
   std::fprintf(stderr, "checkpoint d3d11 D3DCompile E_NOTIMPL entry=%s target=%s len=%llu\n",
                entry, target, (unsigned long long)c.gpr[RDX]);
+  milestone_note("compile_fail");
   c.gpr[RAX] = kENotImpl;
 }
 }  // namespace
@@ -1384,5 +1452,10 @@ void register_dx_shims() {
                 s_d3d11_create_device_swap);
   register_shim("d3dcompiler_47.dll", "D3DCompile", s_d3d_compile);
   register_shim("d3dcompiler_47.dll", "D3DCreateBlob", s_d3d_create_blob);
+  register_shim("d3dcompiler_47.dll", "D3DCompile2", s_d3d_compile);
+  for (const char* dll : {"d3dcompiler_43.dll","d3dcompiler_46.dll"}) {
+    register_shim(dll, "D3DCompile", s_d3d_compile);
+    register_shim(dll, "D3DCreateBlob", s_d3d_create_blob);
+  }
 }
 }  // namespace dmc5rt
