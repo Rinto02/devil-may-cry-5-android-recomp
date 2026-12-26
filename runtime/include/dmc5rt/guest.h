@@ -2,6 +2,10 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#if defined(__unix__) || defined(__ANDROID__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 // Guest model for recompiled code: flat memory + register context.
 // Generated functions (player's machine only) take GuestCtx&.
 // Register order: rax rcx rdx rbx rsp rbp rsi rdi r8..r15.
@@ -39,12 +43,38 @@ inline bool guest_range(const GuestCtx& c, uint64_t a, size_t n) {
 inline uint8_t* guest_ptr(const GuestCtx& c, uint64_t a) {
   return c.mem ? c.mem + a : (uint8_t*)(uintptr_t)a;
 }
+// Identity mode: guest_range cannot know what is mapped, so a shim
+// scanning an unterminated guest buffer (wcsstr/strchr/unit_len after
+// pak patch_008, dispatch 11954180) walked into an unmapped page and
+// host-faulted instead of stopping. Probe the page with mincore
+// (untagging Android TBI pointers); last-page cache keeps per-unit
+// scans cheap. A page unmapped after a positive probe can still
+// fault -- generated code dereferences it directly anyway.
+inline bool guest_page_mapped(uint64_t a) {
+#if defined(__unix__) || defined(__ANDROID__)
+  static const long ps = sysconf(_SC_PAGESIZE);
+  uint64_t page = (a & 0x00FFFFFFFFFFFFFFull) & ~(uint64_t)(ps - 1);
+  thread_local uint64_t cached_page = ~0ull;
+  thread_local bool cached_ok = false;
+  if (page == cached_page) return cached_ok;
+  unsigned char vec = 0;
+  bool ok = mincore((void*)(uintptr_t)page, (size_t)ps, &vec) == 0;
+  cached_page = page; cached_ok = ok;
+  return ok;
+#else
+  (void)a; return true;
+#endif
+}
 template <typename T> bool guest_read(const GuestCtx& c, uint64_t a, T& v) {
   if (!guest_range(c, a, sizeof(T))) return false;
+  if (c.identity_mem && (!guest_page_mapped(a) ||
+      !guest_page_mapped(a + sizeof(T) - 1))) return false;
   std::memcpy(&v, guest_ptr(c, a), sizeof(T)); return true;
 }
 template <typename T> bool guest_write(GuestCtx& c, uint64_t a, const T& v) {
   if (!guest_range(c, a, sizeof(T))) return false;
+  if (c.identity_mem && (!guest_page_mapped(a) ||
+      !guest_page_mapped(a + sizeof(T) - 1))) return false;
   std::memcpy(guest_ptr(c, a), &v, sizeof(T)); return true;
 }
 // EFLAGS helpers for lifted cmp/test.

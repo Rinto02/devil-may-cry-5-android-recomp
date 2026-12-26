@@ -262,15 +262,31 @@ static void s_memset(GuestCtx& c) {
   std::memset(c.mem + c.gpr[RCX], (int)c.gpr[RDX], (size_t)c.gpr[8]);
   c.gpr[RAX] = c.gpr[RCX];
 }
+// Bounded string scans (dispatch 11954180): unterminated guest
+// buffers stop at the cap / first unmapped page and log.
+constexpr uint64_t kStrScanCap = 1ull << 20;
+static void str_scan_stop(const char* fn, uint64_t at, uint64_t scanned) {
+  static unsigned long logs = 0;
+  if (logs++ < 64)
+    std::fprintf(stderr,
+        "checkpoint string_scan_stop fn=%s at=0x%llx scanned=%llu "
+        "(unterminated/unmapped guest buffer)\n",
+        fn, (unsigned long long)at, (unsigned long long)scanned);
+}
 static void s_strlen(GuestCtx& c) {
   uint64_t n = 0; uint8_t b = 1;
-  while (guest_read(c, c.gpr[RCX] + n, b) && b) n++;
+  while (n < kStrScanCap && guest_read(c, c.gpr[RCX] + n, b) && b) n++;
+  if (n >= kStrScanCap) str_scan_stop("strlen", c.gpr[RCX], n);
   c.gpr[RAX] = n;
 }
 static void s_strcmp(GuestCtx& c) {
-  for (uint64_t i = 0;; i++) { uint8_t a = 0, b = 0;
-    guest_read(c, c.gpr[RCX] + i, a); guest_read(c, c.gpr[RDX] + i, b);
+  for (uint64_t i = 0; i < kStrScanCap; i++) { uint8_t a = 0, b = 0;
+    bool oka = guest_read(c, c.gpr[RCX] + i, a);
+    bool okb = guest_read(c, c.gpr[RDX] + i, b);
+    if (!oka || !okb) { str_scan_stop("strcmp", c.gpr[RCX], i);
+      c.gpr[RAX] = (uint64_t)(int64_t)((int)a - (int)b); return; }
     if (a != b || !a) { c.gpr[RAX] = (uint64_t)(int64_t)((int)a - (int)b); return; } }
+  str_scan_stop("strcmp", c.gpr[RCX], kStrScanCap); c.gpr[RAX] = 0;
 }
 struct SyncObj {
   std::mutex m; std::condition_variable cv;  // event/semaphore/condvar state
@@ -491,9 +507,13 @@ static bool put_unit(GuestCtx& c, uint64_t addr, uint64_t i, Unit v) {
 template <typename Unit>
 static uint64_t unit_len(GuestCtx& c, uint64_t addr, uint64_t max_units) {
   if (!addr || addr >= c.mem_size) return 0;
-  uint64_t cap = std::min(max_units, (uint64_t)(c.mem_size - addr) / sizeof(Unit));
+  // Identity mem_size is 2^48: cap the scan itself, guest_read
+  // stops at the first unmapped page.
+  uint64_t cap = std::min({max_units, kStrScanCap,
+                           (uint64_t)(c.mem_size - addr) / sizeof(Unit)});
   uint64_t n = 0; Unit v = 1;
   while (n < cap && get_unit(c, addr, n, v) && v) n++;
+  if (n >= cap && cap >= kStrScanCap) str_scan_stop("unit_len", addr, n);
   return n;
 }
 template <typename Unit>
@@ -589,13 +609,17 @@ template <typename Unit>
 static int64_t cmp_units(GuestCtx& c, uint64_t a, uint64_t b,
                          uint64_t n, bool fold) {
   if (!a || !b) return (!a && !b) ? 0 : (!a ? -1 : 1);
-  for (uint64_t i = 0; i < n; i++) {
+  uint64_t cap = std::min(n, kStrScanCap);
+  for (uint64_t i = 0; i < cap; i++) {
     Unit x = 0, y = 0;
-    get_unit(c, a, i, x); get_unit(c, b, i, y);
+    bool okx = get_unit(c, a, i, x), oky = get_unit(c, b, i, y);
+    if (!okx || !oky) { str_scan_stop("cmp_units", a, i);
+      return (int64_t)x - (int64_t)y; }
     if (fold) { x = fold_unit(x); y = fold_unit(y); }
     if (x != y) return (int64_t)x - (int64_t)y;
     if (!x) return 0;
   }
+  if (n > cap) str_scan_stop("cmp_units", a, cap);
   return 0;
 }
 static void s_strncmp(GuestCtx& c) { c.gpr[RAX] = (uint64_t)cmp_units<uint8_t>(c, c.gpr[RCX], c.gpr[RDX], c.gpr[8], false); }

@@ -84,6 +84,29 @@ int main() {
   CHECK(call("vcruntime140.dll","memchr",A,'w',11)==A+6);
   put8(B,"hello worle");
   CHECK((int64_t)call("vcruntime140.dll","memcmp",A,B,11)<0);
+  // Bounded string scans: unterminated buffer at guest-mem end and
+  // unmapped identity pointer stop + return not-found, no host fault.
+  put16(A,"hello world"); put16(B,"wor");
+  CHECK(call("vcruntime140.dll","wcsstr",A,B)==A+12);
+  CHECK(call("vcruntime140.dll","wcschr",A,'o')==A+8);
+  CHECK(call("vcruntime140.dll","wcsrchr",A,'o')==A+14);
+  uint64_t tail = (8<<20) - 8;
+  std::memset(ctx.mem+tail,'x',8);  // no NUL before mem end
+  CHECK(call("vcruntime140.dll","strchr",tail,'q')==0);
+  CHECK(call("vcruntime140.dll","strrchr",tail,'q')==0);
+  put8(B,"qqq");
+  CHECK(call("vcruntime140.dll","strstr",tail,B)==0);
+  CHECK(call("vcruntime140.dll","memchr",tail,'x',1ull<<40)==0);
+  CHECK(call("vcruntime140.dll","memcmp",tail,A,1ull<<40)==0);
+  { // identity mode: unmapped page scan stops via mincore probe
+    GuestCtx id; id.identity_mem = true; id.mem_size = (size_t)(1ULL<<48);
+    ShimFn fn = find_shim("vcruntime140.dll","wcsstr");
+    id.gpr[RCX] = 0x00007f0000000000ull; id.gpr[RDX] = 0x00007f0000001000ull;
+    fn(id); CHECK(id.gpr[RAX]==0);
+    fn = find_shim("vcruntime140.dll","wcschr");
+    id.gpr[RCX] = 0x00007f0000000000ull; id.gpr[RDX] = 'x';
+    fn(id); CHECK(id.gpr[RAX]==0);
+  }
   // Module / proc
   put8(A,"kernel32.dll");
   uint64_t mod = call(K,"LoadLibraryA",A); CHECK(mod!=0);

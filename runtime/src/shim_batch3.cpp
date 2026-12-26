@@ -60,6 +60,17 @@ uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
   c.bump = at + size;
   return at;
 }
+// Buffer for bulk IO: range + first/last page actually mapped in
+// identity mode, so fread/ReadFile into a bad guest buffer fails
+// honestly instead of host-faulting mid-pak-load.
+bool guest_buf_ok(GuestCtx& c, uint64_t at, uint64_t n) {
+  if (!n) return true;
+  if (!guest_range(c, at, (size_t)n)) return false;
+  if (c.identity_mem &&
+      (!guest_page_mapped(at) || !guest_page_mapped(at + n - 1)))
+    return false;
+  return true;
+}
 std::string read_narrow(GuestCtx& c, uint64_t at, size_t max = 4096) {
   std::string s;
   for (size_t i = 0; i < max; i++) {
@@ -253,68 +264,108 @@ void s_setusermatherr(GuestCtx& c) {
 }
 
 // ---- VCRUNTIME string search ----
+// Bounded scans: an unterminated guest buffer must stop at the cap /
+// first unmapped page and log, never walk the host into a fault
+// (dispatch 11954180 after pak patch_008). Not-found is honest.
+constexpr uint64_t kStrScanCap = 1ull << 20;  // units
+void str_scan_stop(const char* fn, uint64_t at, uint64_t scanned) {
+  static unsigned long logs = 0;
+  if (logs++ < 64)
+    std::fprintf(stderr,
+        "checkpoint string_scan_stop fn=%s at=0x%llx scanned=%llu "
+        "(unterminated/unmapped guest buffer, returning not-found)\n",
+        fn, (unsigned long long)at, (unsigned long long)scanned);
+}
 void s_strchr(GuestCtx& c) {
   uint8_t want = (uint8_t)c.gpr[RDX];
-  for (uint64_t i = 0;; i++) {
+  for (uint64_t i = 0; i < kStrScanCap; i++) {
     uint8_t b = 0;
-    if (!guest_read(c, c.gpr[RCX] + i, b)) { c.gpr[RAX] = 0; return; }
+    if (!guest_read(c, c.gpr[RCX] + i, b)) { str_scan_stop("strchr", c.gpr[RCX], i); c.gpr[RAX] = 0; return; }
     if (b == want) { c.gpr[RAX] = c.gpr[RCX] + i; return; }
     if (!b) { c.gpr[RAX] = 0; return; }
   }
+  str_scan_stop("strchr", c.gpr[RCX], kStrScanCap); c.gpr[RAX] = 0;
 }
 void s_strrchr(GuestCtx& c) {
   uint8_t want = (uint8_t)c.gpr[RDX];
   uint64_t found = 0;
-  for (uint64_t i = 0;; i++) {
+  for (uint64_t i = 0; i < kStrScanCap; i++) {
     uint8_t b = 0;
-    if (!guest_read(c, c.gpr[RCX] + i, b)) break;
+    if (!guest_read(c, c.gpr[RCX] + i, b)) { str_scan_stop("strrchr", c.gpr[RCX], i); break; }
     if (b == want) found = c.gpr[RCX] + i;
-    if (!b) break;
+    if (!b) { c.gpr[RAX] = found; return; }
   }
+  if (!found) str_scan_stop("strrchr", c.gpr[RCX], kStrScanCap);
   c.gpr[RAX] = found;
 }
 void s_memchr(GuestCtx& c) {
   uint8_t want = (uint8_t)c.gpr[RDX];
-  if (!guest_range(c, c.gpr[RCX], (size_t)c.gpr[8])) { c.gpr[RAX] = 0; return; }
-  const void* p = std::memchr(c.mem + c.gpr[RCX], want, (size_t)c.gpr[8]);
-  c.gpr[RAX] = p ? c.gpr[RCX] + (uint64_t)((const uint8_t*)p - (c.mem + c.gpr[RCX])) : 0;
+  uint64_t n = c.gpr[8];
+  if (n > (64ull << 20) || !guest_range(c, c.gpr[RCX], (size_t)n) ||
+      (c.identity_mem && n && (!guest_page_mapped(c.gpr[RCX]) ||
+                               !guest_page_mapped(c.gpr[RCX] + n - 1)))) {
+    str_scan_stop("memchr", c.gpr[RCX], n); c.gpr[RAX] = 0; return;
+  }
+  const void* p = std::memchr(guest_ptr(c, c.gpr[RCX]), want, (size_t)n);
+  c.gpr[RAX] = p ? c.gpr[RCX] + (uint64_t)((const uint8_t*)p - guest_ptr(c, c.gpr[RCX])) : 0;
 }
 void s_memcmp(GuestCtx& c) {
-  if (!guest_range(c, c.gpr[RCX], (size_t)c.gpr[8]) ||
-      !guest_range(c, c.gpr[RDX], (size_t)c.gpr[8])) { c.gpr[RAX] = 0; return; }
-  int r = std::memcmp(c.mem + c.gpr[RCX], c.mem + c.gpr[RDX], (size_t)c.gpr[8]);
+  uint64_t n = c.gpr[8];
+  if (n > (64ull << 20) || !guest_range(c, c.gpr[RCX], (size_t)n) ||
+      !guest_range(c, c.gpr[RDX], (size_t)n) ||
+      (c.identity_mem && n && (!guest_page_mapped(c.gpr[RCX]) ||
+          !guest_page_mapped(c.gpr[RCX] + n - 1) ||
+          !guest_page_mapped(c.gpr[RDX]) ||
+          !guest_page_mapped(c.gpr[RDX] + n - 1)))) {
+    str_scan_stop("memcmp", c.gpr[RCX], n); c.gpr[RAX] = 0; return;
+  }
+  int r = std::memcmp(guest_ptr(c, c.gpr[RCX]), guest_ptr(c, c.gpr[RDX]), (size_t)n);
   c.gpr[RAX] = (uint64_t)(int64_t)r;
 }
 void s_strstr(GuestCtx& c) {
-  std::string hay = read_narrow(c, c.gpr[RCX], 1 << 20);
+  uint8_t probe = 0;
+  if (!guest_read(c, c.gpr[RCX], probe) || !guest_read(c, c.gpr[RDX], probe)) {
+    str_scan_stop("strstr", c.gpr[RCX], 0); c.gpr[RAX] = 0; return;
+  }
+  std::string hay = read_narrow(c, c.gpr[RCX], (size_t)kStrScanCap);
   std::string needle = read_narrow(c, c.gpr[RDX], 1 << 16);
   size_t pos = needle.empty() ? 0 : hay.find(needle);
+  if (pos == std::string::npos && hay.size() >= kStrScanCap)
+    str_scan_stop("strstr", c.gpr[RCX], hay.size());
   c.gpr[RAX] = pos == std::string::npos ? 0 : c.gpr[RCX] + pos;
 }
 void s_wcschr(GuestCtx& c) {
   uint16_t want = (uint16_t)c.gpr[RDX];
-  for (uint64_t i = 0;; i++) {
+  for (uint64_t i = 0; i < kStrScanCap; i++) {
     uint16_t v = 0;
-    if (!guest_read(c, c.gpr[RCX] + i * 2, v)) { c.gpr[RAX] = 0; return; }
+    if (!guest_read(c, c.gpr[RCX] + i * 2, v)) { str_scan_stop("wcschr", c.gpr[RCX], i); c.gpr[RAX] = 0; return; }
     if (v == want) { c.gpr[RAX] = c.gpr[RCX] + i * 2; return; }
     if (!v) { c.gpr[RAX] = 0; return; }
   }
+  str_scan_stop("wcschr", c.gpr[RCX], kStrScanCap); c.gpr[RAX] = 0;
 }
 void s_wcsrchr(GuestCtx& c) {
   uint16_t want = (uint16_t)c.gpr[RDX];
   uint64_t found = 0;
-  for (uint64_t i = 0;; i++) {
+  for (uint64_t i = 0; i < kStrScanCap; i++) {
     uint16_t v = 0;
-    if (!guest_read(c, c.gpr[RCX] + i * 2, v)) break;
+    if (!guest_read(c, c.gpr[RCX] + i * 2, v)) { str_scan_stop("wcsrchr", c.gpr[RCX], i); break; }
     if (v == want) found = c.gpr[RCX] + i * 2;
-    if (!v) break;
+    if (!v) { c.gpr[RAX] = found; return; }
   }
+  if (!found) str_scan_stop("wcsrchr", c.gpr[RCX], kStrScanCap);
   c.gpr[RAX] = found;
 }
 void s_wcsstr(GuestCtx& c) {
-  std::u16string hay = read_wide(c, c.gpr[RCX], 1 << 20);
+  uint16_t probe = 0;
+  if (!guest_read(c, c.gpr[RCX], probe) || !guest_read(c, c.gpr[RDX], probe)) {
+    str_scan_stop("wcsstr", c.gpr[RCX], 0); c.gpr[RAX] = 0; return;
+  }
+  std::u16string hay = read_wide(c, c.gpr[RCX], (size_t)kStrScanCap);
   std::u16string needle = read_wide(c, c.gpr[RDX], 1 << 16);
   size_t pos = needle.empty() ? 0 : hay.find(needle);
+  if (pos == std::u16string::npos && hay.size() >= kStrScanCap)
+    str_scan_stop("wcsstr", c.gpr[RCX], hay.size());
   c.gpr[RAX] = pos == std::u16string::npos ? 0 : c.gpr[RCX] + pos * 2;
 }
 
@@ -1279,7 +1330,7 @@ void s_read_file(GuestCtx& c) {  // (handle, buffer, bytes, readOut, overlapped)
   auto o = file_at(c.gpr[RCX]);
   if (!o || !o->f) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return; }
   uint32_t want = (uint32_t)c.gpr[8];
-  if (want && !guest_range(c, c.gpr[RDX], want)) {
+  if (want && !guest_buf_ok(c, c.gpr[RDX], want)) {
     set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
   }
   uint64_t overlapped = stack_arg(c, 0);
@@ -1319,7 +1370,7 @@ void s_write_file(GuestCtx& c) {
   auto o = file_at(c.gpr[RCX]);
   if (!o || !o->f) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return; }
   uint32_t want = (uint32_t)c.gpr[8];
-  if (want && !guest_range(c, c.gpr[RDX], want)) {
+  if (want && !guest_buf_ok(c, c.gpr[RDX], want)) {
     set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
   }
   uint64_t overlapped = stack_arg(c, 0);
@@ -1893,8 +1944,9 @@ void s_ferror(GuestCtx& c) {
 void s_fread(GuestCtx& c) {  // (ptr, size, count, stream)
   auto o = file_at(c.gpr[9]);
   if (!o || !o->f || !c.gpr[RDX]) { c.gpr[RAX] = 0; return; }
+  if (c.gpr[8] && c.gpr[RDX] > ~0ull / c.gpr[8]) { c.gpr[RAX] = 0; return; }
   uint64_t bytes = c.gpr[RDX] * c.gpr[8];
-  if (bytes && !guest_range(c, c.gpr[RCX], (size_t)bytes)) { c.gpr[RAX] = 0; return; }
+  if (bytes && !guest_buf_ok(c, c.gpr[RCX], bytes)) { c.gpr[RAX] = 0; return; }
   c.gpr[RAX] = std::fread(c.mem + c.gpr[RCX], (size_t)c.gpr[RDX],
                           (size_t)c.gpr[8], o->f);
   diag_file_read(c.gpr[RAX] * c.gpr[RDX]);  // heartbeat reads= honesty:
@@ -1913,8 +1965,9 @@ void s_fread(GuestCtx& c) {  // (ptr, size, count, stream)
 void s_fwrite(GuestCtx& c) {
   auto o = file_at(c.gpr[9]);
   if (!o || !o->f || !c.gpr[RDX]) { c.gpr[RAX] = 0; return; }
+  if (c.gpr[8] && c.gpr[RDX] > ~0ull / c.gpr[8]) { c.gpr[RAX] = 0; return; }
   uint64_t bytes = c.gpr[RDX] * c.gpr[8];
-  if (bytes && !guest_range(c, c.gpr[RCX], (size_t)bytes)) { c.gpr[RAX] = 0; return; }
+  if (bytes && !guest_buf_ok(c, c.gpr[RCX], bytes)) { c.gpr[RAX] = 0; return; }
   c.gpr[RAX] = std::fwrite(c.mem + c.gpr[RCX], (size_t)c.gpr[RDX],
                            (size_t)c.gpr[8], o->f);
   diag_file_write(c.gpr[RAX] * c.gpr[RDX]);
