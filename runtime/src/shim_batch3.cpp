@@ -2166,10 +2166,102 @@ void s_get_user_name_w(GuestCtx& c) {  // (buffer, sizeInOut)
   c.gpr[RAX] = 1;
 }
 void s_reg_open_key_ex_w(GuestCtx& c) {
-  // No Windows registry on Android: honest ERROR_FILE_NOT_FOUND.
-  c.gpr[RAX] = kErrFileNotFound;
+  // (root, subkey, options, sam, keyOut stack0) Synthetic key: returning
+  // NOT_FOUND left path-building callers with an empty string, whose
+  // normalize length math underflows (dispatch 5364).
+  uint64_t out = stack_arg(c, 0);
+  if (out) guest_write(c, out, (uint64_t)0x52454731);  // 'REG1'
+  std::fprintf(stderr, "checkpoint path RegOpenKeyExW subkey=\"%s\"\n",
+               wide_to_utf8(read_wide(c, c.gpr[RDX], 256)).c_str());
+  c.gpr[RAX] = 0;
 }
-void s_reg_query_value_ex_w(GuestCtx& c) { c.gpr[RAX] = kErrFileNotFound; }
+void s_reg_query_value_ex_w(GuestCtx& c) {
+  // (key, valueName, reserved, type*, data stack0, size* stack1)
+  std::string name = wide_to_utf8(read_wide(c, c.gpr[RDX], 256));
+  const char* val = "C:\\Windows\\System32\\DriverStore\\FileRepository\\adreno825";
+  uint32_t need = (uint32_t)(std::strlen(val) + 1) * 2;
+  if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)1);  // REG_SZ
+  uint64_t data = stack_arg(c, 0), size_ptr = stack_arg(c, 1);
+  uint32_t cap = 0;
+  if (size_ptr) guest_read(c, size_ptr, cap);
+  if (size_ptr) guest_write(c, size_ptr, need);
+  std::fprintf(stderr,
+               "checkpoint path RegQueryValueExW name=\"%s\" cap=%u need=%u\n",
+               name.c_str(), cap, need);
+  if (!data || cap < need) { c.gpr[RAX] = 234; return; }  // MORE_DATA
+  write_wide(c, data, utf8_to_wide(val));
+  c.gpr[RAX] = 0;
+}
+const char* env_value_for(const std::string& n) {
+  if (n == "SystemRoot" || n == "windir") return "C:\\Windows";
+  if (n == "SystemDrive") return "C:";
+  if (n == "ProgramFiles" || n == "ProgramW6432") return "C:\\Program Files";
+  if (n == "ProgramFiles(x86)") return "C:\\Program Files (x86)";
+  if (n == "ProgramData" || n == "ALLUSERSPROFILE") return "C:\\ProgramData";
+  if (n == "USERPROFILE" || n == "HOME") return "C:\\Users\\Player";
+  if (n == "APPDATA") return "C:\\Users\\Player\\AppData\\Roaming";
+  if (n == "LOCALAPPDATA") return "C:\\Users\\Player\\AppData\\Local";
+  if (n == "TEMP" || n == "TMP")
+    return "C:\\Users\\Player\\AppData\\Local\\Temp";
+  if (n == "USERNAME") return "Player";
+  if (n == "COMPUTERNAME") return "DMC5RT";
+  if (n == "PATH") return "C:\\Windows\\System32;C:\\Windows";
+  return "C:\\Games\\DevilMayCry5";  // never empty: empty path underflows
+}
+void s_get_env_var_w(GuestCtx& c) {  // (name, buffer, sizeChars)
+  std::string n = wide_to_utf8(read_wide(c, c.gpr[RCX], 256));
+  const char* v = env_value_for(n);
+  std::fprintf(stderr, "checkpoint path GetEnvironmentVariableW %s=\"%s\"\n",
+               n.c_str(), v);
+  uint64_t need = std::strlen(v) + 1;
+  if (!c.gpr[RDX] || c.gpr[8] < need) { c.gpr[RAX] = need; return; }
+  write_wide(c, c.gpr[RDX], utf8_to_wide(v));
+  c.gpr[RAX] = need - 1;
+}
+void s_get_env_var_a(GuestCtx& c) {
+  std::string n = read_narrow(c, c.gpr[RCX], 256);
+  const char* v = env_value_for(n);
+  uint64_t need = std::strlen(v) + 1;
+  if (!c.gpr[RDX] || c.gpr[8] < need) { c.gpr[RAX] = need; return; }
+  for (size_t i = 0;; i++) {
+    guest_write(c, c.gpr[RDX] + i, (uint8_t)v[i]);
+    if (!v[i]) break;
+  }
+  c.gpr[RAX] = need - 1;
+}
+void s_expand_env_w(GuestCtx& c) {  // (src, dst, sizeChars) %VAR% expand
+  std::string src = wide_to_utf8(read_wide(c, c.gpr[RCX], 1024));
+  std::string out;
+  for (size_t i = 0; i < src.size();) {
+    if (src[i] == '%') {
+      size_t j = src.find('%', i + 1);
+      if (j != std::string::npos && j > i + 1) {
+        out += env_value_for(src.substr(i + 1, j - i - 1));
+        i = j + 1;
+        continue;
+      }
+    }
+    out.push_back(src[i++]);
+  }
+  std::fprintf(stderr, "checkpoint path ExpandEnvironmentStringsW \"%s\"\n",
+               out.c_str());
+  uint64_t need = out.size() + 1;
+  if (!c.gpr[RDX] || c.gpr[8] < need) { c.gpr[RAX] = need; return; }
+  write_wide(c, c.gpr[RDX], utf8_to_wide(out));
+  c.gpr[RAX] = need;
+}
+void s_sh_get_known_folder_path(GuestCtx& c) {
+  // (folderId, flags, token, pathOut*) CoTaskMem wide string out.
+  uint64_t at = alloc_guest(c, 512);
+  if (at)
+    write_wide(c, at, utf8_to_wide("C:\\Users\\Player\\AppData\\Local"));
+  if (c.gpr[9]) guest_write(c, c.gpr[9], at);
+  std::fprintf(stderr, "checkpoint path SHGetKnownFolderPath out=0x%llx\n",
+               (unsigned long long)at);
+  c.gpr[RAX] = at ? 0 : 0x8007000Eu;
+}
+void s_get_drive_type(GuestCtx& c) { c.gpr[RAX] = 3; }  // DRIVE_FIXED
+void s_get_logical_drives(GuestCtx& c) { c.gpr[RAX] = 1u << 2; }  // C:
 void s_reg_close_key(GuestCtx& c) { c.gpr[RAX] = 0; }
 void s_hid_get_hid_guid(GuestCtx& c) {
   // {4D1E55B2-F16F-11CF-88CB-001111000030}
@@ -2389,6 +2481,13 @@ void register_batch3_shims() {
   register_shim("ole32.dll", "CoCreateGuid", s_co_create_guid);
   register_shim("shell32.dll", "SHGetFolderPathW", s_sh_get_folder_path_w);
   register_shim("shell32.dll", "SHGetFolderPathA", s_sh_get_folder_path_a);
+  register_shim("shell32.dll", "SHGetKnownFolderPath", s_sh_get_known_folder_path);
+  register_shim("kernel32.dll", "GetEnvironmentVariableW", s_get_env_var_w);
+  register_shim("kernel32.dll", "GetEnvironmentVariableA", s_get_env_var_a);
+  register_shim("kernel32.dll", "ExpandEnvironmentStringsW", s_expand_env_w);
+  register_shim("kernel32.dll", "GetDriveTypeW", s_get_drive_type);
+  register_shim("kernel32.dll", "GetDriveTypeA", s_get_drive_type);
+  register_shim("kernel32.dll", "GetLogicalDrives", s_get_logical_drives);
   register_shim("shell32.dll", "CommandLineToArgvW", s_command_line_to_argv_w);
   register_shim("shell32.dll", "DragAcceptFiles", s_drag_accept_files);
   register_shim("advapi32.dll", "GetUserNameW", s_get_user_name_w);
@@ -2415,7 +2514,7 @@ void register_batch3_shims() {
   register_shim("dbghelp.dll", "ImageDirectoryEntryToData",
                 s_image_directory_entry_to_data);
   register_shim("hid.dll", "HidD_GetHidGuid", s_hid_get_hid_guid);
-  register_shim("setupapi.dll", "SetupDiGetClassDevsW", s_setup_di_get_class_devs_w);
+  // SetupDiGetClassDevsW: batch4 synthetic adapter (duplicate removed)
   register_shim("setupapi.dll", "SetupDiDestroyDeviceInfoList", s_setup_di_destroy);
   register_shim("mfplat.dll", "MFStartup", s_mf_startup);
   register_shim("mfplat.dll", "MFShutdown", s_mf_shutdown);

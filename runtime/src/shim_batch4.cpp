@@ -503,6 +503,11 @@ template <bool W> void s_setup_detail(GuestCtx& c) {
   g_setup_logs++;
   if (sarg(c, 0)) guest_write(c, sarg(c, 0), need);
   if (!c.gpr[8] || c.gpr[9] < need) { set_last_error(122); ret(c, 0); return; }
+  if (sarg(c, 1)) {  // devinfo out: caller may read GUID/DevInst after
+    guest_write(c, sarg(c, 1), (uint32_t)32);
+    guest_write(c, sarg(c, 1) + 20, (uint32_t)1);
+    guest_write(c, sarg(c, 1) + 24, (uint64_t)0);
+  }
   guest_write(c, c.gpr[8], (uint32_t)8);  // cbSize (x64 detail struct)
   if (W) write_wide(c, c.gpr[8] + 4, kDevPath);
   else for (size_t i = 0;; i++) { guest_write(c, c.gpr[8] + 4 + i, (uint8_t)kDevPath[i]); if (!kDevPath[i]) break; }

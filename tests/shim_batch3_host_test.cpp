@@ -289,6 +289,22 @@ int main() {
   CHECK(std::strstr((const char*)ctx.mem+F,"DevilMayCry5.exe")!=nullptr);
   CHECK(call(K,"GetCurrentDirectoryA",260,F)>0);
   CHECK(call(K,"GetTempPathW",260,F)>0 && get16(F).size()>3);
+  // Registry/environment path sources never empty (dispatch 5364).
+  put16(A,"SystemRoot");
+  CHECK(call(K,"GetEnvironmentVariableW",A,F,260)>3);
+  CHECK(get16(F)=="C:\\Windows");
+  put16(A,"%SystemRoot%\\System32");
+  CHECK(call(K,"ExpandEnvironmentStringsW",A,F,260)>10);
+  CHECK(get16(F)=="C:\\Windows\\System32");
+  stack(0,G);
+  CHECK(call("advapi32.dll","RegOpenKeyExW",0,A,0,0)==0);
+  uint64_t key=0; guest_read(ctx,G,key); CHECK(key!=0);
+  put16(A,"DriverPath"); guest_write(ctx,H,(uint32_t)512);
+  stack(0,F); stack(1,H);
+  CHECK(call("advapi32.dll","RegQueryValueExW",key,A,0,G)==0);
+  CHECK(get16(F).size()>10);
+  CHECK(call("shell32.dll","SHGetKnownFolderPath",A,0,0,G)==0);
+  uint64_t kp=0; guest_read(ctx,G,kp); CHECK(kp!=0 && get16(kp).size()>3);
   put8(A,"configs\\runtime.args");
   CHECK(call(K,"GetFullPathNameA",A,260,F,G)>0);
   CHECK(std::strstr((const char*)ctx.mem+F,"runtime.args")!=nullptr);
