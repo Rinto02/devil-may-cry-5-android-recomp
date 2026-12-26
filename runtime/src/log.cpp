@@ -7,6 +7,9 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <cstring>
+#include "dmc5rt/guest.h"
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
@@ -55,6 +58,39 @@ void diag_wait_end(uint64_t tok, const char* result) {
         w.what.c_str(), (unsigned long long)w.handle, w.timeout_ms,
         (long long)ms, result);
 }
+void diag_fail(const char* kind, const char* name) {
+  static std::mutex m; static std::unordered_set<std::string> seen;
+  std::string key = std::string(kind) + ":" + name;
+  { std::lock_guard<std::mutex> g(m);
+    if (!seen.insert(key).second) return; }
+  std::fprintf(stderr, "checkpoint fail kind=%s name=%s dispatch=%lu\n",
+      kind, name, recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0ul);
+  std::fflush(stderr);
+}
+// Wwise init watchpoint: objdump 0x1427f8380 checks byte
+// [*(0x147d7c8c0)+0x3cd]; 0 -> Term 0x1427f8500 -> null [rdi+0x68]
+// fault. Poll flag + Term object field, log every transition with
+// dispatch so the run names when/if init ever sets it.
+static void wwise_watch() {
+  static uint64_t last_ptr = ~0ull; static int last_flag = -1;
+  static uint64_t last_field = ~0ull;
+  uint64_t ptr = 0; int flag = -1; uint64_t field = 0;
+  if (guest_page_mapped(0x147d7c8c0ull)) {
+    std::memcpy(&ptr, (void*)(uintptr_t)0x147d7c8c0ull, 8);
+    if (ptr >= 0x10000 && guest_page_mapped(ptr + 0x3cd))
+      flag = *(volatile uint8_t*)(uintptr_t)(ptr + 0x3cd);
+  }
+  if (guest_page_mapped(0x147e67860ull + 0x68))
+    std::memcpy(&field, (void*)(uintptr_t)(0x147e67860ull + 0x68), 8);
+  if (ptr != last_ptr || flag != last_flag || field != last_field) {
+    std::fprintf(stderr,
+        "checkpoint wwise_watch ptr=0x%llx flag=%d term_field68=0x%llx dispatch=%lu\n",
+        (unsigned long long)ptr, flag, (unsigned long long)field,
+        recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0ul);
+    std::fflush(stderr);
+    last_ptr = ptr; last_flag = flag; last_field = field;
+  }
+}
 void diag_start_heartbeat() {
   static std::once_flag once;
   std::call_once(once, [] {
@@ -64,7 +100,10 @@ void diag_start_heartbeat() {
     std::thread([sec] {
       auto t0 = std::chrono::steady_clock::now();
       for (;;) {
-        std::this_thread::sleep_for(std::chrono::seconds(sec));
+        for (int i = 0; i < sec * 4; i++) {
+          wwise_watch();
+          std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
         auto up = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr,

@@ -417,6 +417,7 @@ void load_library_impl(GuestCtx& c, const std::string& raw) {
   if (!known_module(leaf)) {
     std::fprintf(stderr, "checkpoint module LoadLibrary %s NOT_FOUND\n",
                  leaf.c_str());
+    diag_fail("loadlibrary", leaf.c_str());
     set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return;
   }
   c.gpr[RAX] = module_base(leaf);
@@ -508,7 +509,8 @@ void s_get_proc_address(GuestCtx& c) {  // (module, nameOrOrdinal)
                  module.c_str(), name.c_str(),
                  (unsigned long long)c.gpr[RCX],
                  fn ? "found" : "NOT_FOUND");
-  if (!fn) { set_last_error(kErrProcNotFound); c.gpr[RAX] = 0; return; }
+  if (!fn) { diag_fail("getproc", (module + "!" + name).c_str());
+             set_last_error(kErrProcNotFound); c.gpr[RAX] = 0; return; }
   static std::mutex m;
   static std::unordered_map<ShimFn, uint64_t> addrs;
   std::lock_guard<std::mutex> g(m);
@@ -1238,6 +1240,7 @@ void s_create_file_w(GuestCtx& c) {
   bool is_dir = exists && std::filesystem::is_directory(path, ec);
   auto fail = [&](uint32_t err) {
     set_last_error(err); c.gpr[RAX] = ~0ull;  // INVALID_HANDLE_VALUE
+    diag_fail("open", name.c_str());
     if (file_log_on())
       std::fprintf(stderr,
                    "checkpoint file op=CreateFileW path=%s access=0x%x "
