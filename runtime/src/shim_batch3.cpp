@@ -433,6 +433,8 @@ void s_get_proc_address(GuestCtx& c) {  // (module, nameOrOrdinal)
   c.gpr[RAX] = it->second;
 }
 void s_get_module_file_name_w(GuestCtx& c) {  // (module, buffer, size)
+  std::fprintf(stderr, "checkpoint path GetModuleFileNameW size=%llu\n",
+               (unsigned long long)c.gpr[8]);
   c.gpr[RAX] = return_wide_string(
       c, c.gpr[RDX], c.gpr[8],
       utf8_to_wide("C:\\Games\\DevilMayCry5\\DevilMayCry5.exe"));
@@ -782,6 +784,17 @@ void s_wide_char_to_multi_byte(GuestCtx& c) {
   }
   std::memcpy(c.mem + dst, out.data(), out.size());
   c.gpr[RAX] = out.size();
+  // Path forensics (dispatch 5364 normalize underflow on empty/short
+  // input): name every wide->narrow conversion result, bounded.
+  static unsigned long wc_logs = 0;
+  if (wc_logs++ < 48) {
+    std::string prev = out.substr(0, 96);
+    for (char& ch : prev) if (!ch) ch = '.';
+    std::fprintf(stderr,
+        "checkpoint path WideCharToMultiByte cp=%u src_len=%d dst_len=%d "
+        "ret=%zu text=\"%s\"\n", cp, src_len, dst_len, out.size(),
+        prev.c_str());
+  }
 }
 void s_lstrcmpi_a(GuestCtx& c) {
   std::string a = read_narrow(c, c.gpr[RCX]), b = read_narrow(c, c.gpr[RDX]);

@@ -3,6 +3,7 @@
 #include "dmc5rt/log.h"
 #include <atomic>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -31,7 +32,7 @@ namespace {
 constexpr uint32_t kSOk = 0, kEFail = 0x80004005u, kENotImpl = 0x80004001u,
                    kEInvalidArg = 0x80070057u, kENoInterface = 0x80004002u,
                    kDxgiNotFound = 0x887A0002u, kDxgiUnsupported = 0x887A0004u;
-enum Kind : uint32_t { kDead = 0, kFactory, kAdapter, kSwapChain, kDevice, kContext };
+enum Kind : uint32_t { kDead = 0, kFactory, kAdapter, kSwapChain, kDevice, kContext, kChild };
 constexpr uint64_t kComBase = 0x7FF100000000ull;
 constexpr int kSlots = 160;
 
@@ -89,6 +90,7 @@ bool iid_allowed(Kind kind, const Guid& g) {
     case kSwapChain: return guid_eq(g, kIidSwapChain);
     case kDevice: return guid_eq(g, kIidDevice);
     case kContext: return guid_eq(g, kIidContext);
+    case kChild: return true;
     default: return false;
   }
 }
@@ -130,9 +132,11 @@ void fill_adapter_desc(GuestCtx& c, uint64_t desc, bool desc1) {
   const char* name = "Adreno 825 (dmc5rt Vulkan)";
   for (size_t i = 0; name[i]; i++)
     guest_write(c, desc + i * 2, (uint16_t)name[i]);
-  guest_write(c, desc + 256, (uint32_t)0x5143);  // Qualcomm vendor id
-  // DeviceId/SubSys/Revision/memory sizes stay 0: shared-memory GPU,
-  // no dedicated VRAM to report honestly yet.
+  guest_write(c, desc + 256, (uint32_t)0x5143);
+  guest_write(c, desc + 260, (uint32_t)0x8250);
+  guest_write(c, desc + 288, (uint64_t)4ull << 30);
+  guest_write(c, desc + 296, (uint64_t)0x8250);
+  if (desc1) guest_write(c, desc + 304, (uint32_t)0);
 }
 uint64_t make_adapter(GuestCtx& c) { return make_object(c, kAdapter); }
 
@@ -191,6 +195,24 @@ void com_dispatch(GuestCtx& c, int slot) {
         c.gpr[RAX] = kSOk; return;
       }
       if (slot == 13) { c.gpr[RAX] = 1; return; }  // IsCurrent
+      if (slot == 14) { c.gpr[RAX] = 0; return; }
+      if (slot == 15 || slot == 24) {
+        uint64_t pp = 0;
+        guest_read(c, c.gpr[RSP] + 0x28 + (slot == 15 ? 16 : 0), pp);
+        if (!pp) { c.gpr[RAX] = kEInvalidArg; return; }
+        uint64_t sc = make_object(c, kSwapChain);
+        if (!sc) { c.gpr[RAX] = kEFail; return; }
+        guest_write(c, sc + 16, c.gpr[RDX]);
+        uint64_t desc = slot == 15 ? c.gpr[9] : c.gpr[8];
+        if (desc && guest_range(c, desc, 36)) {
+          std::memcpy(c.mem + sc + 48, c.mem + desc, 20);
+          uint32_t cnt = 0; guest_read(c, desc + 24, cnt);
+          guest_write(c, sc + 48 + 40, cnt);
+        }
+        guest_write(c, pp, sc);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot >= 16 && slot <= 23) { c.gpr[RAX] = kSOk; return; }
       break;
     case kAdapter:
       if (slot == 7) { c.gpr[RAX] = kDxgiNotFound; return; }  // EnumOutputs
@@ -246,33 +268,116 @@ void com_dispatch(GuestCtx& c, int slot) {
         if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)dx11_present_count());
         c.gpr[RAX] = kSOk; return;
       }
-      break;  // GetBuffer (9) -> E_NOTIMPL below
-    case kDevice:
-      if (slot >= 38 && slot <= 40) { c.gpr[RAX] = private_data(c, self, slot); return; }
-      if (slot == 41) { c.gpr[RAX] = field32(c, self, 24); return; }  // feature level
-      if (slot == 42) { c.gpr[RAX] = field32(c, self, 28); return; }  // creation flags
-      if (slot == 43) { c.gpr[RAX] = kSOk; return; }  // device not removed
-      if (slot == 44) {  // GetImmediateContext(ppContext)
-        if (!c.gpr[RDX]) { c.gpr[RAX] = kEInvalidArg; return; }
-        uint64_t ctx = device;  // context object stored at +16
-        if (!ctx) { c.gpr[RAX] = kEFail; return; }
-        add_ref(c, ctx);
-        guest_write(c, c.gpr[RDX], ctx);
+      if (slot == 9) {  // GetBuffer(index, riid, ppSurface)
+        if (!c.gpr[9]) { c.gpr[RAX] = kEInvalidArg; return; }
+        uint64_t buf = make_object(c, kChild);
+        if (!buf) { c.gpr[RAX] = kEFail; return; }
+        guest_write(c, buf + 16, device);
+        guest_write(c, c.gpr[9], buf);
         c.gpr[RAX] = kSOk; return;
       }
-      if (slot == 45) { set_field32(c, self, 36, (uint32_t)c.gpr[RDX]);
-                         c.gpr[RAX] = kSOk; return; }
-      if (slot == 46) { c.gpr[RAX] = field32(c, self, 36); return; }
-      break;  // Create*/Check* -> E_NOTIMPL below
-    case kContext:
-      if (slot == 3) {  // GetDevice(ppDevice)
+      break;
+    case kDevice: {
+      // ID3D11Device inherits IUnknown only: Create* start at slot 3
+      // (old mapping was +4, GetFeatureLevel etc. landed wrong).
+      auto stack_arg_at = [&](int i) {
+        uint64_t v = 0;
+        guest_read(c, c.gpr[RSP] + 0x28 + (uint64_t)i * 8, v);
+        return v;
+      };
+      if (slot >= 3 && slot <= 28) {  // Create*/OpenSharedResource
+        uint64_t pp = 0;
+        if (slot == 11) pp = stack_arg_at(0);              // InputLayout
+        else if (slot == 14) pp = stack_arg_at(4);         // GSWithSO
+        else if (slot >= 12 && slot <= 18) pp = c.gpr[9];  // shaders
+        else pp = c.gpr[8];
+        if (!pp) { c.gpr[RAX] = kEInvalidArg; return; }
+        uint64_t obj = make_object(c, slot == 27 ? kContext : kChild);
+        if (!obj) { c.gpr[RAX] = kEFail; return; }
+        guest_write(c, obj + 16, self);
+        guest_write(c, pp, obj);
+        std::fprintf(stderr, "checkpoint d3d11 Create slot=%d obj=0x%llx\n",
+                     slot, (unsigned long long)obj);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 29) {  // CheckFormatSupport(format, pSupport)
+        if (c.gpr[8]) guest_write(c, c.gpr[8], (uint32_t)0x3FFFF);
+        c.gpr[RAX] = c.gpr[8] ? kSOk : kEInvalidArg; return;
+      }
+      if (slot == 30) {  // CheckMultisampleQualityLevels
+        if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)1);
+        c.gpr[RAX] = c.gpr[9] ? kSOk : kEInvalidArg; return;
+      }
+      if (slot == 31) {  // CheckCounterInfo: zeroed
+        if (c.gpr[RDX] && guest_range(c, c.gpr[RDX], 16))
+          std::memset(c.mem + c.gpr[RDX], 0, 16);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot == 32) { c.gpr[RAX] = kSOk; return; }  // CheckCounter
+      if (slot == 33) {  // CheckFeatureSupport(feature, pData, size)
+        uint32_t size = (uint32_t)c.gpr[9];
+        if (c.gpr[8] && size && guest_range(c, c.gpr[8], size))
+          std::memset(c.mem + c.gpr[8], 0, size);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot >= 34 && slot <= 36) {
+        c.gpr[RAX] = private_data(c, self, slot == 34 ? 5 : 3); return;
+      }
+      if (slot == 37) { c.gpr[RAX] = field32(c, self, 24); return; }
+      if (slot == 38) { c.gpr[RAX] = field32(c, self, 28); return; }
+      if (slot == 39) { c.gpr[RAX] = kSOk; return; }
+      if (slot == 40) {  // GetImmediateContext
         if (!c.gpr[RDX] || !device) { c.gpr[RAX] = kEInvalidArg; return; }
         add_ref(c, device);
         guest_write(c, c.gpr[RDX], device);
         c.gpr[RAX] = kSOk; return;
       }
-      if (slot >= 4 && slot <= 6) { c.gpr[RAX] = private_data(c, self, slot); return; }
-      break;  // draw/state methods -> E_NOTIMPL in rax (void in ABI)
+      if (slot == 41) { set_field32(c, self, 36, (uint32_t)c.gpr[RDX]);
+                        c.gpr[RAX] = kSOk; return; }
+      if (slot == 42) { c.gpr[RAX] = field32(c, self, 36); return; }
+      break;
+    }
+    case kContext: {
+      if (slot == 3) {  // GetDevice
+        if (!c.gpr[RDX] || !device) { c.gpr[RAX] = kEInvalidArg; return; }
+        add_ref(c, device);
+        guest_write(c, c.gpr[RDX], device);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot >= 4 && slot <= 6) {
+        c.gpr[RAX] = private_data(c, self, slot); return;
+      }
+      if (slot == 14) {  // Map(resource,sub,type,flags,pMapped@stack0)
+        uint64_t mapped = 0;
+        guest_read(c, c.gpr[RSP] + 0x28, mapped);
+        if (!mapped || !guest_range(c, mapped, 24)) {
+          c.gpr[RAX] = kEInvalidArg; return;
+        }
+        uint64_t backing = alloc_guest(c, 1 << 20);
+        if (!backing) { c.gpr[RAX] = kEFail; return; }
+        guest_write(c, mapped, backing);
+        guest_write(c, mapped + 8, (uint32_t)4096);
+        guest_write(c, mapped + 12, (uint32_t)(1 << 20));
+        c.gpr[RAX] = kSOk; return;
+      }
+      // Remaining context methods: void state/draw, accept no-op
+      // until Vulkan backend records them; never E_NOTIMPL for void ABI.
+      c.gpr[RAX] = kSOk; return;
+    }
+    case kChild: {
+      if (slot == 3) {  // ID3D11DeviceChild::GetDevice
+        if (!c.gpr[RDX] || !device) { c.gpr[RAX] = kEInvalidArg; return; }
+        add_ref(c, device);
+        guest_write(c, c.gpr[RDX], device);
+        c.gpr[RAX] = kSOk; return;
+      }
+      if (slot >= 4 && slot <= 6) {
+        c.gpr[RAX] = private_data(c, self, slot); return;
+      }
+      if (c.gpr[RDX] && guest_range(c, c.gpr[RDX], 64))
+        std::memset(c.mem + c.gpr[RDX], 0, 64);
+      c.gpr[RAX] = kSOk; return;
+    }
     default: break;
   }
   if (slot >= 3 && slot <= 6 && kind != kDevice && kind != kContext) {

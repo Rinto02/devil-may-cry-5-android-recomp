@@ -469,33 +469,55 @@ void s_setup_enum_info(GuestCtx& c) {  // (list, index, devinfo*)
   guest_write(c, at + 24, (uint64_t)0);
   ret(c, 1);
 }
-void s_setup_registry_property(GuestCtx& c) {
+template <bool W> void s_setup_registry_property(GuestCtx& c) {
   // (list, devinfo, property, regType*, buffer, bufSize, requiredSize*)
+  // A variant buffer is ANSI bytes, W is UTF-16: writing wide into an A
+  // buffer reads back as a 1-char string and underflows path math.
   const char* val = "Adreno 825";
-  uint32_t need = (uint32_t)(std::strlen(val) + 1) * 2;
+  uint32_t need = (uint32_t)(std::strlen(val) + 1) * (W ? 2 : 1);
   if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)1);  // REG_SZ
   if (sarg(c, 2)) guest_write(c, sarg(c, 2), need);
   if (!sarg(c, 0) || sarg(c, 1) < need) { set_last_error(122); ret(c, 0); return; }
-  write_wide(c, sarg(c, 0), val);
-  setup_log("RegistryProperty", c.gpr[8], need, 1);
+  if (W) write_wide(c, sarg(c, 0), val);
+  else for (size_t i = 0;; i++) { guest_write(c, sarg(c, 0) + i, (uint8_t)val[i]); if (!val[i]) break; }
+  setup_log(W ? "RegistryPropertyW" : "RegistryPropertyA", c.gpr[8], need, 1);
   ret(c, 1);
 }
-void s_setup_detail(GuestCtx& c) {
+template <bool W> void s_setup_detail(GuestCtx& c) {
   // (list, iface, detail, detailSize, requiredSize*, devinfo)
-  uint32_t need = 8 + (uint32_t)(std::strlen(kDevPath) + 1) * 2;
+  // SP_DEVICE_INTERFACE_DETAIL_DATA: cbSize u32 @0, DevicePath @4.
+  // A path is ANSI, W path UTF-16 (dispatch 5364: detail size 92 was
+  // correct for W; log every arg so the caller input is named).
+  uint32_t need = 4 + (uint32_t)(std::strlen(kDevPath) + 1) * (W ? 2 : 1);
+  if (W) need += 4;  // keep historic W required size (92)
+  uint32_t cb_in = 0;
+  if (c.gpr[8]) guest_read(c, c.gpr[8], cb_in);
+  if (g_setup_logs < 32)
+    std::fprintf(stderr,
+        "checkpoint setupdi Detail%s list=0x%llx iface=0x%llx detail=0x%llx "
+        "cb_in=%u size=%llu need=%u req_ptr=0x%llx path=%s\n",
+        W ? "W" : "A", (unsigned long long)c.gpr[RCX],
+        (unsigned long long)c.gpr[RDX], (unsigned long long)c.gpr[8], cb_in,
+        (unsigned long long)c.gpr[9], need, (unsigned long long)sarg(c, 0),
+        kDevPath);
+  g_setup_logs++;
   if (sarg(c, 0)) guest_write(c, sarg(c, 0), need);
   if (!c.gpr[8] || c.gpr[9] < need) { set_last_error(122); ret(c, 0); return; }
   guest_write(c, c.gpr[8], (uint32_t)8);  // cbSize (x64 detail struct)
-  write_wide(c, c.gpr[8] + 4, kDevPath);
-  setup_log("InterfaceDetail", c.gpr[9], need, 1);
+  if (W) write_wide(c, c.gpr[8] + 4, kDevPath);
+  else for (size_t i = 0;; i++) { guest_write(c, c.gpr[8] + 4 + i, (uint8_t)kDevPath[i]); if (!kDevPath[i]) break; }
   ret(c, 1);
 }
-void s_setup_instance_id(GuestCtx& c) {  // (list, devinfo, buffer, bufSize, required*)
+template <bool W> void s_setup_instance_id(GuestCtx& c) {
+  // (list, devinfo, buffer, bufSize, required*) bufSize/required are in
+  // characters for both variants; A writes ANSI, W writes UTF-16.
   const char* val = "PCI\\VEN_5143&DEV_8250\\5&1";
   uint32_t need = (uint32_t)std::strlen(val) + 1;
   if (sarg(c, 0)) guest_write(c, sarg(c, 0), need);
   if (!c.gpr[8] || c.gpr[9] < need) { set_last_error(122); ret(c, 0); return; }
-  write_wide(c, c.gpr[8], val); ret(c, 1);
+  if (W) write_wide(c, c.gpr[8], val);
+  else for (size_t i = 0;; i++) { guest_write(c, c.gpr[8] + i, (uint8_t)val[i]); if (!val[i]) break; }
+  ret(c, 1);
 }
 void s_iphlp_no_data(GuestCtx& c) {
   if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)0);
@@ -633,12 +655,12 @@ void register_batch4_shims() {
   register_shim("setupapi.dll", "SetupDiGetClassDevsA", s_setup_get_class_devs);
   register_shim("setupapi.dll", "SetupDiEnumDeviceInterfaces", s_setup_enum_interfaces);
   register_shim("setupapi.dll", "SetupDiEnumDeviceInfo", s_setup_enum_info);
-  register_shim("setupapi.dll", "SetupDiGetDeviceInterfaceDetailW", s_setup_detail);
-  register_shim("setupapi.dll", "SetupDiGetDeviceInterfaceDetailA", s_setup_detail);
-  register_shim("setupapi.dll", "SetupDiGetDeviceInstanceIdW", s_setup_instance_id);
-  register_shim("setupapi.dll", "SetupDiGetDeviceInstanceIdA", s_setup_instance_id);
-  register_shim("setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", s_setup_registry_property);
-  register_shim("setupapi.dll", "SetupDiGetDeviceRegistryPropertyA", s_setup_registry_property);
+  register_shim("setupapi.dll", "SetupDiGetDeviceInterfaceDetailW", s_setup_detail<true>);
+  register_shim("setupapi.dll", "SetupDiGetDeviceInterfaceDetailA", s_setup_detail<false>);
+  register_shim("setupapi.dll", "SetupDiGetDeviceInstanceIdW", s_setup_instance_id<true>);
+  register_shim("setupapi.dll", "SetupDiGetDeviceInstanceIdA", s_setup_instance_id<false>);
+  register_shim("setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", s_setup_registry_property<true>);
+  register_shim("setupapi.dll", "SetupDiGetDeviceRegistryPropertyA", s_setup_registry_property<false>);
   register_shim("iphlpapi.dll", "GetAdaptersAddresses", s_iphlp_no_data);
   register_shim("iphlpapi.dll", "GetAdaptersInfo", s_iphlp_no_data);
   register_shim("iphlpapi.dll", "GetIfEntry", s_get_if_entry);

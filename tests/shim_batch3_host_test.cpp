@@ -364,9 +364,25 @@ int main() {
   uint64_t device=0, context=0; uint32_t level=0;
   guest_read(ctx,E,device); guest_read(ctx,G,context); guest_read(ctx,F,level);
   CHECK(device!=0 && context!=0 && level==0xb000);
-  CHECK(com_call(device,41)==0xb000);        // GetFeatureLevel
-  CHECK(com_call(device,43)==0);             // GetDeviceRemovedReason
-  CHECK(com_call(device,7)==0x80004001u);    // CreateBuffer E_NOTIMPL honest
+  CHECK(com_call(device,37)==0xb000);        // GetFeatureLevel (IUnknown+34)
+  CHECK(com_call(device,39)==0);             // GetDeviceRemovedReason
+  // CreateBuffer(desc, init, ppBuffer) slot 3 -> real child object
+  std::memset(ctx.mem+A,0,64);
+  CHECK(com_call(device,3,A,F)==0);
+  uint64_t buffer=0; guest_read(ctx,F,buffer); CHECK(buffer!=0);
+  CHECK(com_call(buffer,3,E)==0);            // child GetDevice
+  uint64_t dev3=0; guest_read(ctx,E,dev3); CHECK(dev3==device);
+  // CheckFormatSupport / CheckFeatureSupport fill outs
+  guest_write(ctx,E,(uint32_t)0);
+  CHECK(com_call(device,29,28,E)==0);
+  uint32_t sup=0; guest_read(ctx,E,sup); CHECK(sup!=0);
+  std::memset(ctx.mem+E,0xff,32);
+  CHECK(com_call(device,33,0,E,32)==0); CHECK(ctx.mem[E]==0);
+  // Context Map slot 14 fills pData; void draw slot is no-op S_OK
+  std::memset(ctx.mem+E,0,24);
+  CHECK(com_call(context,14,buffer,0,2,E)==0);
+  uint64_t pdata=0; guest_read(ctx,E,pdata); CHECK(pdata!=0);
+  CHECK(com_call(context,13,3,0)==0);        // Draw void no-op
   CHECK(com_call(context,3,F)==0);           // context GetDevice
   uint64_t dev2=0; guest_read(ctx,F,dev2); CHECK(dev2==device);
   // SwapChain via factory slot 10
@@ -384,7 +400,8 @@ int main() {
   std::memset(ctx.mem+G,0,72);
   CHECK(com_call(swap,12,G)==0);             // GetDesc
   uint32_t sw=0; guest_read(ctx,G,sw); CHECK(sw==1280);
-  CHECK(com_call(swap,9)==0x80004001u);      // GetBuffer E_NOTIMPL honest
+  CHECK(com_call(swap,9,0,A,F)==0);          // GetBuffer -> child object
+  uint64_t back=0; guest_read(ctx,F,back); CHECK(back!=0);
   // QueryInterface bad IID -> E_NOINTERFACE, AddRef/Release counts
   std::memset(ctx.mem+A,0,16); guest_write(ctx,A,(uint32_t)0xdeadbeef);
   CHECK(com_call(device,0,A,F)==0x80004002u);

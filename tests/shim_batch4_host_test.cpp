@@ -168,6 +168,13 @@ int main() {
   CHECK(call("setupapi.dll","SetupDiGetDeviceInterfaceDetailW",devs,B,A,512)==1);
   guest_read(ctx,A,cbs); CHECK(cbs==8);
   guest_read(ctx,A+4,ch); CHECK(ch=='\\');
+  // A variant: ANSI path bytes, not UTF-16 (1-char readback underflow)
+  stack(0,C);
+  CHECK(call("setupapi.dll","SetupDiGetDeviceInterfaceDetailA",devs,B,A,512)==1);
+  CHECK(ctx.mem[A+4]=='\\' && ctx.mem[A+5]=='\\' && ctx.mem[A+6]=='?');
+  stack(0,A); stack(1,256); stack(2,C);
+  CHECK(call("setupapi.dll","SetupDiGetDeviceRegistryPropertyA",devs,B,1,0)==1);
+  CHECK(ctx.mem[A]=='A' && ctx.mem[A+1]=='d');
   CHECK(call("iphlpapi.dll","GetAdaptersAddresses",2,0,0,A)==232);
   guest_write(ctx,B,(uint64_t)0xdead);
   CHECK(call("mfplat.dll","MFCreateMediaType",B)==0x80004001ull);
