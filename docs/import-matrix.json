@@ -1,0 +1,5546 @@
+{
+ "schema": "dmc5-recomp-import-matrix/1",
+ "summary": {
+  "pinned_sha256": "1ba17bb03b4666be03e42fe04f214bea23898765a2d37934da73b045320ac6d5",
+  "total_imports": 553,
+  "referenced": null,
+  "implemented_exact_pairs": 553,
+  "referenced_not_implemented": null,
+  "registered_pairs_total": 690,
+  "iat_total_instruction_references": null,
+  "iat_slots_with_no_function_attribution": null,
+  "note": "Static classification only; reference != reachable, registered != semantics-validated, path_class unknown until traced."
+ },
+ "imports": [
+  {
+   "dll": "ADVAPI32.dll",
+   "name": "GetUserNameW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "ADVAPI32.dll",
+   "name": "RegCloseKey",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "ADVAPI32.dll",
+   "name": "RegOpenKeyExW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "ADVAPI32.dll",
+   "name": "RegQueryValueExW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsDeInit",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsDriverExtensionsDX11_BeginUAVOverlap",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsDriverExtensionsDX11_CreateDevice",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsDriverExtensionsDX11_DestroyDevice",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsDriverExtensionsDX11_EndUAVOverlap",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsDriverExtensionsDX11_MultiDrawIndexedInstancedIndirect",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsDriverExtensionsDX11_MultiDrawIndexedInstancedIndirectCountIndirect",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsDriverExtensionsDX11_SetDepthBounds",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsDriverExtensionsDX11_WriteBreadcrumb",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsDriverExtensionsDX12_CreateDevice",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsDriverExtensionsDX12_DestroyDevice",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsDriverExtensionsDX12_PopMarker",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsDriverExtensionsDX12_PushMarker",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsInit",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "amd_ags_x64.dll",
+   "name": "agsSetDisplayMode",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-convert-l1-1-0.dll",
+   "name": "_itow_s",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-convert-l1-1-0.dll",
+   "name": "_strtoui64",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-convert-l1-1-0.dll",
+   "name": "_wcstoi64",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-convert-l1-1-0.dll",
+   "name": "_wcstoui64",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-convert-l1-1-0.dll",
+   "name": "_wtof",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-convert-l1-1-0.dll",
+   "name": "atof",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-convert-l1-1-0.dll",
+   "name": "atoi",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-convert-l1-1-0.dll",
+   "name": "atol",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-convert-l1-1-0.dll",
+   "name": "strtol",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-convert-l1-1-0.dll",
+   "name": "strtoul",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-convert-l1-1-0.dll",
+   "name": "wcstol",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-convert-l1-1-0.dll",
+   "name": "wcstoul",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-filesystem-l1-1-0.dll",
+   "name": "remove",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-heap-l1-1-0.dll",
+   "name": "_set_new_mode",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-heap-l1-1-0.dll",
+   "name": "calloc",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-heap-l1-1-0.dll",
+   "name": "free",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-heap-l1-1-0.dll",
+   "name": "malloc",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-heap-l1-1-0.dll",
+   "name": "realloc",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-locale-l1-1-0.dll",
+   "name": "_configthreadlocale",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "__setusermatherr",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "_finite",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "_fpclass",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "acos",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "acosf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "asin",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "asinf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "atan",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "atan2",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "atan2f",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "atanf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "ceil",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "ceilf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "cos",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "cosf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "cosh",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "coshf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "exp",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "expf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "floor",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "floorf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "fmod",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "fmodf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "frexp",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "log",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "log10",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "log10f",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "log2f",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "logf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "modf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "pow",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "powf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "sin",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "sinf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "sinh",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "sinhf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "sqrt",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "sqrtf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "tan",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "tanf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "tanh",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "name": "tanhf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_c_exit",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_cexit",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_configure_narrow_argv",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_crt_atexit",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_errno",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_exit",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_get_narrow_winmain_command_line",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_initialize_narrow_environment",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_initialize_onexit_table",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_initterm",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_initterm_e",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_invalid_parameter_noinfo_noreturn",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_register_onexit_function",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_register_thread_local_exe_atexit_callback",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_seh_filter_exe",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "_set_app_type",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "abort",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "exit",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "raise",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "strerror",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "name": "terminate",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "__acrt_iob_func",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "__p__commode",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "__stdio_common_vfprintf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "__stdio_common_vsprintf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "__stdio_common_vsprintf_s",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "__stdio_common_vswprintf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "__stdio_common_vswprintf_s",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "__stdio_common_vswscanf",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "_set_fmode",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "fclose",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "ferror",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "fflush",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "fopen",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "fread",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "name": "fwrite",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "_stricmp",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "_strnicmp",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "_wcsicmp",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "_wcslwr",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "_wcsnicmp",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "_wcsupr",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "isalpha",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "isdigit",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "iswspace",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "strcat_s",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "strcmp",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "strcpy_s",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "strncmp",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "strncpy",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "strncpy_s",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "strnlen",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "toupper",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "towlower",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "towupper",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "wcscat_s",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "wcscpy_s",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "wcsncat",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "wcsncat_s",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "wcsncmp",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "wcsncpy",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "wcsncpy_s",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "name": "wcsnlen",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-time-l1-1-0.dll",
+   "name": "_gmtime64",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-time-l1-1-0.dll",
+   "name": "_time64",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-utility-l1-1-0.dll",
+   "name": "bsearch",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-utility-l1-1-0.dll",
+   "name": "ldiv",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-utility-l1-1-0.dll",
+   "name": "qsort",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "api-ms-win-crt-utility-l1-1-0.dll",
+   "name": "rand",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "CONCRT140.dll",
+   "name": "??0_Concurrent_queue_base_v4@details@Concurrency@@IEAA@_K@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "CONCRT140.dll",
+   "name": "??1_Concurrent_queue_base_v4@details@Concurrency@@MEAA@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "CONCRT140.dll",
+   "name": "?_Internal_empty@_Concurrent_queue_base_v4@details@Concurrency@@IEBA_NXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "CONCRT140.dll",
+   "name": "?_Internal_finish_clear@_Concurrent_queue_base_v4@details@Concurrency@@IEAAXXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "CONCRT140.dll",
+   "name": "?_Internal_pop_if_present@_Concurrent_queue_base_v4@details@Concurrency@@IEAA_NPEAX@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "CONCRT140.dll",
+   "name": "?_Internal_push@_Concurrent_queue_base_v4@details@Concurrency@@IEAAXPEBX@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "CONCRT140.dll",
+   "name": "?_Internal_throw_exception@_Concurrent_queue_base_v4@details@Concurrency@@IEBAXXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "d3d11.dll",
+   "name": "D3D11CreateDevice",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "d3d12.dll",
+   "name": "D3D12SerializeVersionedRootSignature",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "d3d12.dll",
+   "name": "ordinal:101",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "dbghelp.dll",
+   "name": "ImageDirectoryEntryToData",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "dbghelp.dll",
+   "name": "SymCleanup",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "dbghelp.dll",
+   "name": "SymInitializeW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "DINPUT8.dll",
+   "name": "DirectInput8Create",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "dxgi.dll",
+   "name": "CreateDXGIFactory1",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "GDI32.dll",
+   "name": "GetStockObject",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "HID.DLL",
+   "name": "HidD_FreePreparsedData",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "HID.DLL",
+   "name": "HidD_GetAttributes",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "HID.DLL",
+   "name": "HidD_GetHidGuid",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "HID.DLL",
+   "name": "HidD_GetPreparsedData",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "HID.DLL",
+   "name": "HidP_GetCaps",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "IMM32.dll",
+   "name": "ImmAssociateContext",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "IMM32.dll",
+   "name": "ImmGetDefaultIMEWnd",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "IPHLPAPI.DLL",
+   "name": "GetAdaptersAddresses",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "IPHLPAPI.DLL",
+   "name": "GetAdaptersInfo",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "IPHLPAPI.DLL",
+   "name": "GetIfEntry",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "AcquireSRWLockExclusive",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "AcquireSRWLockShared",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "CloseHandle",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "CopyFileW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "CreateDirectoryW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "CreateEventW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "CreateFileW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "CreateProcessW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "CreateSemaphoreW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "CreateThread",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "CreateToolhelp32Snapshot",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "DebugBreak",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "DeleteCriticalSection",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "DeleteFileW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "DuplicateHandle",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "EnterCriticalSection",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "ExitProcess",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "FatalAppExitW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "FileTimeToLocalFileTime",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "FileTimeToSystemTime",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "FindClose",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "FindFirstFileW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "FindNextFileW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "FormatMessageW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "FreeLibrary",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetCommandLineW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetComputerNameW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetCurrentDirectoryW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetCurrentProcess",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetCurrentProcessId",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetCurrentThread",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetCurrentThreadId",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetDiskFreeSpaceExW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetExitCodeProcess",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetExitCodeThread",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetFileAttributesW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetFileSize",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetFileSizeEx",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetFullPathNameW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetLastError",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetLocaleInfoEx",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetLocaleInfoW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetModuleFileNameW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetModuleHandleA",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetModuleHandleExA",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetModuleHandleW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetPrivateProfileStringW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetProcAddress",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetProcessAffinityMask",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetStartupInfoW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetSystemDirectoryW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetSystemInfo",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetSystemTimeAsFileTime",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetTimeZoneInformation",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GetUserDefaultLangID",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "GlobalMemoryStatusEx",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "InitializeConditionVariable",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "InitializeCriticalSection",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "InitializeCriticalSectionAndSpinCount",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "InitializeSListHead",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "InitializeSRWLock",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "IsDebuggerPresent",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "IsProcessorFeaturePresent",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "LeaveCriticalSection",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "LoadLibraryA",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "LoadLibraryExA",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "LoadLibraryExW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "LoadLibraryW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "LocalAlloc",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "LocalFileTimeToFileTime",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "LocalFree",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "Module32FirstW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "Module32NextW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "MoveFileW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "MultiByteToWideChar",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "OpenProcess",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "OutputDebugStringA",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "OutputDebugStringW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "QueryPerformanceCounter",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "QueryPerformanceFrequency",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "RaiseException",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "ReadFile",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "ReleaseSRWLockExclusive",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "ReleaseSRWLockShared",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "ReleaseSemaphore",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "RemoveDirectoryW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "ReplaceFileW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "ResetEvent",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "RtlCaptureContext",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "RtlLookupFunctionEntry",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "RtlVirtualUnwind",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "SetEvent",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "SetFilePointer",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "SetLastError",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "SetProcessAffinityMask",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "SetThreadAffinityMask",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "SetThreadPriority",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "SetThreadPriorityBoost",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "SetUnhandledExceptionFilter",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "Sleep",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "SleepConditionVariableCS",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "SleepEx",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "TerminateProcess",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "TryEnterCriticalSection",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "UnhandledExceptionFilter",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "VerSetConditionMask",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "VerifyVersionInfoW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "VirtualAlloc",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "VirtualFree",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "VirtualProtect",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "VirtualQuery",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "WaitForMultipleObjectsEx",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "WaitForSingleObject",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "WaitForSingleObjectEx",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "WakeAllConditionVariable",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "WakeConditionVariable",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "WideCharToMultiByte",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "WriteFile",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "WritePrivateProfileStringW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "WriteProcessMemory",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "KERNEL32.dll",
+   "name": "lstrcmpiA",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MFPlat.DLL",
+   "name": "MFCreateAttributes",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MFPlat.DLL",
+   "name": "MFCreateMFByteStreamOnStream",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MFPlat.DLL",
+   "name": "MFCreateMediaType",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MFPlat.DLL",
+   "name": "MFShutdown",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MFPlat.DLL",
+   "name": "MFStartup",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MFReadWrite.dll",
+   "name": "MFCreateSourceReaderFromByteStream",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??0_Lockit@std@@QEAA@H@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??1?$basic_ostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??1_Lockit@std@@QEAA@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAM@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAN@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??Bid@locale@std@@QEAA_KXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??Bios_base@std@@QEBA_NXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "??_D?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Ipfx@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA_N_N@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Osfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Xbad_function_call@std@@YAXXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Xlength_error@std@@YAXPEBD@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?_Xout_of_range@std@@YAXPEBD@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?eback@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?egptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?epptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?fail@ios_base@std@@QEBA_NXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?flags@ios_base@std@@QEBAHXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?gbump@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXH@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?get@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAGXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?getloc@ios_base@std@@QEBA?AVlocale@2@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?good@ios_base@std@@QEBA_NXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?gptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?id@?$ctype@D@std@@2V0locale@2@A",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?id@?$ctype@_W@std@@2V0locale@2@A",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?is@?$ctype@D@std@@QEBA_NFD@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?is@?$ctype@_W@std@@QEBA_NF_W@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?overflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGG@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?pbackfail@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGG@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?pptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?precision@ios_base@std@@QEAA_J_J@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?rdbuf@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBAPEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@2@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?setg@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W0@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?sgetc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAGXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?snextc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAGXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?sputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA_JPEB_W_J@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?tie@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBAPEAV?$basic_ostream@_WU?$char_traits@_W@std@@@2@XZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?underflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?unsetf@ios_base@std@@QEAAXH@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?width@ios_base@std@@QEAA_J_J@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?width@ios_base@std@@QEBA_JXZ",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "name": "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "ole32.dll",
+   "name": "CoCreateGuid",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "ole32.dll",
+   "name": "CoCreateInstance",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "ole32.dll",
+   "name": "CoInitializeEx",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "ole32.dll",
+   "name": "CoInitializeSecurity",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "ole32.dll",
+   "name": "CoSetProxyBlanket",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "ole32.dll",
+   "name": "CoTaskMemAlloc",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "ole32.dll",
+   "name": "CoTaskMemFree",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "ole32.dll",
+   "name": "CoUninitialize",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "ole32.dll",
+   "name": "PropVariantClear",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "OLEAUT32.dll",
+   "name": "ordinal:2",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "OLEAUT32.dll",
+   "name": "ordinal:6",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "SETUPAPI.dll",
+   "name": "SetupDiDestroyDeviceInfoList",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "SETUPAPI.dll",
+   "name": "SetupDiEnumDeviceInterfaces",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "SETUPAPI.dll",
+   "name": "SetupDiGetClassDevsW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "SETUPAPI.dll",
+   "name": "SetupDiGetDeviceInstanceIdW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "SETUPAPI.dll",
+   "name": "SetupDiGetDeviceInterfaceDetailW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "SHELL32.dll",
+   "name": "CommandLineToArgvW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "SHELL32.dll",
+   "name": "DragAcceptFiles",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "SHELL32.dll",
+   "name": "SHGetFolderPathW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "steam_api64.dll",
+   "name": "SteamAPI_GetHSteamPipe",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "steam_api64.dll",
+   "name": "SteamAPI_GetHSteamUser",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "steam_api64.dll",
+   "name": "SteamAPI_Init",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "steam_api64.dll",
+   "name": "SteamAPI_IsSteamRunning",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "steam_api64.dll",
+   "name": "SteamAPI_RegisterCallResult",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "steam_api64.dll",
+   "name": "SteamAPI_RegisterCallback",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "steam_api64.dll",
+   "name": "SteamAPI_RestartAppIfNecessary",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "steam_api64.dll",
+   "name": "SteamAPI_RunCallbacks",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "steam_api64.dll",
+   "name": "SteamAPI_Shutdown",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "steam_api64.dll",
+   "name": "SteamAPI_UnregisterCallResult",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "steam_api64.dll",
+   "name": "SteamAPI_UnregisterCallback",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "steam_api64.dll",
+   "name": "SteamInternal_CreateInterface",
+   "source": "delay_imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "AdjustWindowRect",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "CallNextHookEx",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "CallWindowProcW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "ClientToScreen",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "ClipCursor",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "CreateWindowExW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "DefWindowProcW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "DestroyWindow",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "DispatchMessageW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "EnumDisplaySettingsW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetActiveWindow",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetAsyncKeyState",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetClientRect",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetCursorPos",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetDesktopWindow",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetForegroundWindow",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetKeyState",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetLastActivePopup",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetMessageW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetParent",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetPropW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetRawInputData",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetRawInputDeviceInfoW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetRawInputDeviceList",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetRegisteredRawInputDevices",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetWindow",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetWindowLongPtrW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetWindowLongW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "GetWindowRect",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "IsIconic",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "IsWindow",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "IsWindowEnabled",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "IsWindowVisible",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "LoadCursorW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "LoadIconW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "MapVirtualKeyW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "MessageBoxW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "PeekMessageW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "PostMessageW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "PostThreadMessageW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "RegisterClassExW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "RegisterDeviceNotificationW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "RegisterRawInputDevices",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "ReleaseCapture",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "ScreenToClient",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "SendInput",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "SendMessageW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "SetActiveWindow",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "SetCapture",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "SetCursorPos",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "SetDlgItemTextW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "SetPropW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "SetRect",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "SetWindowLongPtrW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "SetWindowLongW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "SetWindowPos",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "SetWindowsHookExW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "ShowCursor",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "ShowWindow",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "SystemParametersInfoW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "TranslateMessage",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "UnhookWindowsHookEx",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "UnregisterDeviceNotification",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "USER32.dll",
+   "name": "UpdateWindow",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "__C_specific_handler",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "__CxxFrameHandler3",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "__intrinsic_setjmp",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "__std_terminate",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "__std_type_info_compare",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "_purecall",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "longjmp",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "memchr",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "memcmp",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "memcpy",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "memmove",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "memset",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "strchr",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "strrchr",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "strstr",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "wcschr",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "wcsrchr",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "name": "wcsstr",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "name": "WinHttpCheckPlatform",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "name": "WinHttpCloseHandle",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "name": "WinHttpConnect",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "name": "WinHttpCrackUrl",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "name": "WinHttpOpen",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "name": "WinHttpOpenRequest",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "name": "WinHttpQueryHeaders",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "name": "WinHttpReadData",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "name": "WinHttpReceiveResponse",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "name": "WinHttpSendRequest",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "name": "WinHttpSetOption",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "name": "WinHttpSetStatusCallback",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "name": "WinHttpSetTimeouts",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINMM.dll",
+   "name": "timeBeginPeriod",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WINMM.dll",
+   "name": "timeEndPeriod",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "InetPtonW",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "freeaddrinfo",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "getaddrinfo",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "inet_pton",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:1",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:10",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:111",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:115",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:116",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:13",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:15",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:151",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:16",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:17",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:18",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:19",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:2",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:20",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:21",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:23",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:3",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:4",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:6",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:7",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "name": "ordinal:9",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "XINPUT1_3.dll",
+   "name": "ordinal:2",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "XINPUT1_3.dll",
+   "name": "ordinal:3",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "XINPUT1_3.dll",
+   "name": "ordinal:4",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  },
+  {
+   "dll": "XINPUT1_3.dll",
+   "name": "ordinal:5",
+   "source": "imports",
+   "instruction_references": null,
+   "attributed_functions": null,
+   "referenced": null,
+   "implemented": true,
+   "path_class": "unknown"
+  }
+ ]
+}
