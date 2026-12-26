@@ -192,7 +192,18 @@ void init_tables() {
   g_locale_obj[2] = (uint64_t)(uintptr_t)g_facetvec;
   g_locale_obj[3] = 64;
 }
+/* Shared log budget for stream-ctor forensics: first 64 lines, then
+ * quiet (dispatch_regs already stops at 256; these did not). */
+bool msvcp_log_budget() {
+  static unsigned long n = 0;
+  return n++ < 64;
+}
 void dump_obj(const char* kind, uint64_t self, int qwords) {
+  /* Bounded: stream ctors repeat thousands of times past dispatch
+   * 256 and the dumps drowned the device log (dispatch #5300 run).
+   * First 32 dumps keep the layout forensics; then quiet. */
+  static unsigned long dumps = 0;
+  if (dumps++ >= 32) return;
   if (!self) { std::fprintf(stderr, "checkpoint msvcp_dump %s this=0x0 (null, skipped)\n", kind); return; }
   std::fprintf(stderr, "checkpoint msvcp_dump %s this=0x%llx:", kind,
                (unsigned long long)self);
@@ -347,7 +358,7 @@ uint64_t stream_ios_guest(GuestCtx& c, uint64_t self, bool most_derived,
     // Stale reused-stack qword, not a guest vbptr: clear the stream
     // header (vbptr + _Chcount/_Tiestr slot) and fall through to the
     // fallback install below instead of dereferencing it.
-    std::fprintf(stderr,
+    if (msvcp_log_budget()) std::fprintf(stderr,
         "checkpoint msvcp_stale_vbptr_clear %s this=0x%llx stale=0x%llx sb=0x%llx\n",
         istream ? "istream" : "ostream", (unsigned long long)self,
         (unsigned long long)vbptr, (unsigned long long)sb);
@@ -370,7 +381,7 @@ uint64_t stream_ios_guest(GuestCtx& c, uint64_t self, bool most_derived,
     g_vb_pool[slot][0] = 0;
     g_vb_pool[slot][1] = (int32_t)(g_last_ios_ctor - self);
     wr64g(c, self, (uint64_t)(uintptr_t)g_vb_pool[slot]);
-    std::fprintf(stderr,
+    if (msvcp_log_budget()) std::fprintf(stderr,
         "checkpoint msvcp_vbptr_fallback this=0x%llx ios=0x%llx off=0x%llx sb=0x%llx most=%d\n",
         (unsigned long long)self, (unsigned long long)g_last_ios_ctor,
         (unsigned long long)(g_last_ios_ctor - self),
@@ -389,7 +400,7 @@ uint64_t stream_ios_guest(GuestCtx& c, uint64_t self, bool most_derived,
                                                  : g_ostream_vbtable));
     uint64_t ios_at = self + (istream ? 16 : 8);
     if (!rd64g(c, ios_at)) wr64g(c, ios_at, (uint64_t)(uintptr_t)g_ios_vtbl);
-    std::fprintf(stderr,
+    if (msvcp_log_budget()) std::fprintf(stderr,
         "checkpoint msvcp_vbptr_install %s this=0x%llx ios=0x%llx off=%d sb=0x%llx most=%d%s\n",
         istream ? "istream" : "ostream", (unsigned long long)self,
         (unsigned long long)ios_at, istream ? 16 : 8,
@@ -587,7 +598,7 @@ void s_stream_ctor(GuestCtx& c) {  // (streambuf*, bool _MostDerived)
   uint64_t self = c.gpr[RCX], sb = c.gpr[RDX];
   uint64_t vb_before = rd64g(c, self);
   uint64_t ios_at = stream_ios_guest(c, self, c.gpr[8] != 0, ISTREAM, sb);
-  std::fprintf(stderr,
+  if (msvcp_log_budget()) std::fprintf(stderr,
       "checkpoint msvcp_stream_ctor %s this=0x%llx sb=0x%llx most=%llu vbptr_before=0x%llx vbptr_after=0x%llx ios=0x%llx last_ios=0x%llx\n",
       ISTREAM ? "istream" : "ostream", (unsigned long long)self,
       (unsigned long long)sb, (unsigned long long)c.gpr[8],
@@ -596,7 +607,7 @@ void s_stream_ctor(GuestCtx& c) {  // (streambuf*, bool _MostDerived)
   if (ios_at) {
     ios_init_guest(c, ios_at, sb);
     wr64g(c, ios_at + 0x48, sb);  // _Mystrbuf explicit (dump was pre-ctor)
-    std::fprintf(stderr,
+    if (msvcp_log_budget()) std::fprintf(stderr,
         "checkpoint msvcp_mystrbuf ios=0x%llx sb=0x%llx readback=0x%llx\n",
         (unsigned long long)ios_at, (unsigned long long)sb,
         (unsigned long long)rd64g(c, ios_at + 0x48));

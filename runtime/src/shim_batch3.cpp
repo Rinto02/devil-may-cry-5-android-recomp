@@ -318,8 +318,7 @@ void s_wcsstr(GuestCtx& c) {
 }
 
 // ---- KERNEL32 module / process misc ----
-bool known_module(const std::string& lower_name) {
-  static const char* known[] = {
+const char* const kKnownModules[] = {
       "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "ole32.dll",
       "oleaut32.dll", "shell32.dll", "winmm.dll", "ws2_32.dll", "winhttp.dll",
       "d3d11.dll", "d3d12.dll", "dxgi.dll", "vcruntime140.dll",
@@ -327,15 +326,27 @@ bool known_module(const std::string& lower_name) {
       "dbghelp.dll", "setupapi.dll", "hid.dll", "mfplat.dll",
       "mfreadwrite.dll", "xinput1_3.dll", "dinput8.dll", "imm32.dll",
       "iphlpapi.dll", "amd_ags_x64.dll", "ntdll.dll"};
+bool known_module(const std::string& lower_name) {
   if (lower_name.rfind("api-ms-win-", 0) == 0 ||
       lower_name.rfind("ext-ms-win-", 0) == 0) return true;
-  for (const char* k : known) if (lower_name == k) return true;
+  for (const char* k : kKnownModules) if (lower_name == k) return true;
   return false;
 }
 uint64_t module_base(const std::string& lower_name) {
   uint64_t hash = 1469598103934665603ull;
   for (char ch : lower_name) { hash ^= (uint8_t)ch; hash *= 1099511628211ull; }
   return 0x7FF000000000ull | (hash & 0xFFFFF000ull);
+}
+/* Module base -> leaf registry: LoadLibrary/GetModuleHandleEx record
+ * it, and every known module's hashed base is pre-seeded so a base
+ * minted by win32_shim's GetModuleHandle (same hash, no registry)
+ * still resolves. GetProcAddress names the module from this instead
+ * of guessing, and rejects bases nobody minted. */
+std::unordered_map<uint64_t, std::string>& module_registry() {
+  static std::unordered_map<uint64_t, std::string> m;
+  if (m.empty())
+    for (const char* k : kKnownModules) m[module_base(k)] = k;
+  return m;
 }
 std::string module_leaf(std::string name) {
   for (char& ch : name) {
@@ -353,6 +364,11 @@ void load_library_impl(GuestCtx& c, const std::string& raw) {
     set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return;
   }
   c.gpr[RAX] = module_base(leaf);
+  module_registry()[c.gpr[RAX]] = leaf;
+  static unsigned long logs = 0;
+  if (logs++ < 64)
+    std::fprintf(stderr, "checkpoint module LoadLibrary %s base=0x%llx\n",
+                 leaf.c_str(), (unsigned long long)c.gpr[RAX]);
 }
 void s_load_library_a(GuestCtx& c) { load_library_impl(c, read_narrow(c, c.gpr[RCX])); }
 void s_load_library_w(GuestCtx& c) {
@@ -373,6 +389,7 @@ void s_get_module_handle_ex_a(GuestCtx& c) {  // (flags, name, outModule)
       set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return;
     }
     base = module_base(leaf);
+    module_registry()[base] = leaf;
   }
   guest_write(c, c.gpr[8], base);
   c.gpr[RAX] = 1;
@@ -387,7 +404,22 @@ void s_get_proc_address(GuestCtx& c) {  // (module, nameOrOrdinal)
     set_last_error(kErrProcNotFound); c.gpr[RAX] = 0; return;
   }
   std::string name = read_narrow(c, c.gpr[RDX]);
-  ShimFn fn = find_shim_by_name(name.c_str());
+  auto mit = module_registry().find(c.gpr[RCX]);
+  bool main_module = c.gpr[RCX] == (c.image_base ? c.image_base
+                                                  : 0x140000000ull);
+  std::string module = mit != module_registry().end() ? mit->second
+                       : main_module ? "devilmaycry5.exe" : "?";
+  ShimFn fn = mit != module_registry().end()
+                  ? find_shim(module.c_str(), name.c_str())
+                  : nullptr;
+  if (!fn) fn = find_shim_by_name(name.c_str());
+  static unsigned long logs = 0;
+  if (logs++ < 64)
+    std::fprintf(stderr,
+                 "checkpoint module GetProcAddress %s!%s module=0x%llx %s\n",
+                 module.c_str(), name.c_str(),
+                 (unsigned long long)c.gpr[RCX],
+                 fn ? "found" : "NOT_FOUND");
   if (!fn) { set_last_error(kErrProcNotFound); c.gpr[RAX] = 0; return; }
   static std::mutex m;
   static std::unordered_map<ShimFn, uint64_t> addrs;

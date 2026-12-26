@@ -44,27 +44,16 @@ extern "C" int recomp_bind_import(int index, const char *dll,
   return b.fn ? 1 : 0;
 }
 
-extern "C" void recomp_call_import(void *cpu_ptr, int index) {
-  GenCpu *cpu = (GenCpu *)cpu_ptr;
-  if (index < 0 || index >= (int)g_bindings.size() ||
-      !g_bindings[index].fn) {
-    std::fprintf(stderr,
-                 "checkpoint FATAL unbound import index=%d %s!%s\n", index,
-                 index >= 0 && index < (int)g_bindings.size()
-                     ? g_bindings[index].dll.c_str() : "?",
-                 index >= 0 && index < (int)g_bindings.size()
-                     ? g_bindings[index].name.c_str() : "?");
-    std::fflush(stderr);
-    std::abort();
-  }
-  Binding &b = g_bindings[index];
+namespace {
+void call_shim(GenCpu *cpu, dmc5rt::ShimFn fn, const char *dll,
+               const char *name) {
   std::snprintf(g_last_import, sizeof g_last_import, "#%lu %s!%s rcx=0x%llx rdx=0x%llx r8=0x%llx",
-                g_import_calls, b.dll.c_str(), b.name.c_str(),
+                g_import_calls, dll, name,
                 (unsigned long long)cpu->gpr[1], (unsigned long long)cpu->gpr[2],
                 (unsigned long long)cpu->gpr[8]);
   if (g_import_calls < 128)
     std::fprintf(stderr, "checkpoint import #%lu %s!%s rcx=0x%llx rdx=0x%llx\n",
-                 g_import_calls, b.dll.c_str(), b.name.c_str(),
+                 g_import_calls, dll, name,
                  (unsigned long long)cpu->gpr[1],
                  (unsigned long long)cpu->gpr[2]);
   g_import_calls++;
@@ -97,10 +86,10 @@ extern "C" void recomp_call_import(void *cpu_ptr, int index) {
   uint64_t ret_addr = 0;
   if (entry_rsp) std::memcpy(&ret_addr, (const void *)(uintptr_t)entry_rsp, 8);
   try {
-    b.fn(ctx);
+    fn(ctx);
   } catch (const dmc5rt::GuestExit &e) {
     std::fprintf(stderr, "checkpoint guest_exit code=%d via %s!%s\n",
-                 e.code, b.dll.c_str(), b.name.c_str());
+                 e.code, dll, name);
     std::fflush(stderr);
     std::_Exit(10 + (e.code & 0x3f));
   }
@@ -119,7 +108,7 @@ extern "C" void recomp_call_import(void *cpu_ptr, int index) {
         std::fprintf(stderr,
                      "checkpoint shim_callee_saved_clobber %s!%s %s "
                      "0x%llx->0x%llx\n",
-                     b.dll.c_str(), b.name.c_str(), kSavedName[i],
+                     dll, name, kSavedName[i],
                      (unsigned long long)cpu->gpr[r],
                      (unsigned long long)saved_gpr[r]);
         g_shim_clobber_logs++;
@@ -133,6 +122,42 @@ extern "C" void recomp_call_import(void *cpu_ptr, int index) {
   // A shim that explicitly set ctx.rip (longjmp/exception unwind)
   // wins over both the stale entry rip and the stack return address.
   if (ctx.rip != entry_rip) cpu->rip = ctx.rip;
+}
+}  // namespace
+
+extern "C" void recomp_call_import(void *cpu_ptr, int index) {
+  GenCpu *cpu = (GenCpu *)cpu_ptr;
+  if (index < 0 || index >= (int)g_bindings.size() ||
+      !g_bindings[index].fn) {
+    std::fprintf(stderr,
+                 "checkpoint FATAL unbound import index=%d %s!%s\n", index,
+                 index >= 0 && index < (int)g_bindings.size()
+                     ? g_bindings[index].dll.c_str() : "?",
+                 index >= 0 && index < (int)g_bindings.size()
+                     ? g_bindings[index].name.c_str() : "?");
+    std::fflush(stderr);
+    std::abort();
+  }
+  Binding &b = g_bindings[index];
+  call_shim(cpu, b.fn, b.dll.c_str(), b.name.c_str());
+}
+
+/* Registered guest-fn VAs: GetProcAddress hands out 0x7FF200000000+n*16
+ * and DX11 COM vtables 0x7FF100000000+slot*16, both registered via
+ * register_guest_fn. Generated code dispatches those VAs like any
+ * indirect call; without this bridge the dispatch guard aborted at
+ * device #5300 on the first GetProcAddress result it called. Same
+ * GenCpu<->GuestCtx conversion + stack-pop as an import call. */
+extern "C" int recomp_call_registered_guest_fn(void *cpu_ptr,
+                                               uint64_t target) {
+  if (!g_registered) { dmc5rt::register_win32_shims(); g_registered = true; }
+  dmc5rt::GuestFn fn = dmc5rt::find_guest_fn(target);
+  if (!fn) return 0;
+  char label[48];
+  std::snprintf(label, sizeof label, "guest_fn@0x%llx",
+                (unsigned long long)target);
+  call_shim((GenCpu *)cpu_ptr, fn, "registered", label);
+  return 1;
 }
 
 // Synthetic dispatch VA for a shim by name (vtable slots): route_special

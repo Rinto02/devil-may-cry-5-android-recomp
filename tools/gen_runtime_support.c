@@ -35,6 +35,7 @@ typedef void (*gen_fn)(void *cpu);
 #define IMPORT_END  (IMPORT_BASE + 0x100000ULL)
 #define EXIT_SENTINEL 0x7f2000000000ULL
 extern void recomp_call_import(void *cpu, int index);
+extern int recomp_call_registered_guest_fn(void *cpu, uint64_t target);
 extern const char *recomp_import_label(int index);
 static jmp_buf g_entry_jmp; static int g_entry_armed;
 static unsigned long g_dispatch_count;
@@ -152,6 +153,26 @@ static int route_special(void *cpu, uint64_t target) {
         recomp_call_import(cpu, index);
         return 1;
     }
+    /* Registered guest-fn VAs (GetProcAddress 0x7FF2..., DX11 COM
+     * vtable slots 0x7FF1...): bridge into the shim registry.
+     * Device #5300 guard-aborted calling the first GetProcAddress
+     * result because only IMPORT_BASE was routable. */
+    if (target >= 0x7FF100000000ULL && target < 0x7FF300000000ULL) {
+        if (g_dispatch_count < 256)
+            fprintf(stderr,
+                    "checkpoint dispatch #%lu target=0x%llx "
+                    "registered_guest_fn\n",
+                    g_dispatch_count, (unsigned long long)target);
+        g_dispatch_count++;
+        if (!recomp_call_registered_guest_fn(cpu, target)) {
+            fprintf(stderr,
+                    "checkpoint FATAL unregistered guest_fn target=0x%llx\n",
+                    (unsigned long long)target);
+            fflush(stderr);
+            abort();
+        }
+        return 1;
+    }
     if (target == EXIT_SENTINEL && g_entry_armed) {
         fprintf(stderr, "checkpoint entry_returned via sentinel\n");
         fflush(stderr);
@@ -174,6 +195,7 @@ static int target_plausible(uint64_t t) {
      * resolving a nonsense L_ symbol. */
     if (t >= 0x140001000ULL && t < 0x144600000ULL) return 1;
     if (t >= IMPORT_BASE && t < IMPORT_END) return 1;
+    if (t >= 0x7FF100000000ULL && t < 0x7FF300000000ULL) return 1;
     if (t == EXIT_SENTINEL) return 1;
     return 0;
 }

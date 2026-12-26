@@ -7,6 +7,7 @@ cat > "$TMP/generated/chunk-0000.c" <<'EOF2'
 __attribute__((weak)) int helper_ext(void);
 void dispatch(void *cpu, unsigned long long target);
 unsigned long long recomp_data_import(const char *dll, const char *name);
+unsigned long long recomp_synthetic_import(const char *dll, const char *name);
 /* Guest callee that clobbers callee-saved regs then rets normally:
  * dispatch must restore them (device #68: dest wstring this kept in
  * a callee-saved reg across the extract sequence arrived rcx=0x40). */
@@ -75,6 +76,27 @@ void sub_144492134(void *cpu) {
   dispatch(cpu, ((unsigned long long *)recomp_data_import(
       "MSVCP140.dll",
       "??_7?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@6B@"))[6]);
+  /* GetProcAddress result is a registered guest-fn VA (0x7FF2...):
+   * dispatching it must bridge into the shim, not guard-abort
+   * (device #5300). LoadLibrary -> GetProcAddress -> call proc. */
+  {
+    unsigned long long *g = (unsigned long long *)cpu;
+    unsigned long long rsp0 = g[4];
+    g[1] = (unsigned long long)"kernel32.dll";
+    g[4] -= 8; *(unsigned long long *)g[4] = 0x144492230ULL;
+    dispatch(cpu, recomp_synthetic_import("kernel32.dll", "LoadLibraryA"));
+    if (!g[0] || g[4] != rsp0) __builtin_trap();
+    g[1] = g[0];
+    g[2] = (unsigned long long)"GetCurrentProcessId";
+    g[4] -= 8; *(unsigned long long *)g[4] = 0x144492240ULL;
+    dispatch(cpu, recomp_synthetic_import("kernel32.dll", "GetProcAddress"));
+    if (g[0] < 0x7FF200000000ULL || g[0] >= 0x7FF300000000ULL)
+      __builtin_trap();
+    unsigned long long proc = g[0];
+    g[4] -= 8; *(unsigned long long *)g[4] = 0x144492250ULL;
+    dispatch(cpu, proc);
+    if (!g[0] || g[4] != rsp0) __builtin_trap(); /* pid, stack balanced */
+  }
   dispatch(cpu, 0x7f2000000000ULL); /* exit sentinel */
 }
 int use_it(void) { return helper_ext(); }
@@ -149,5 +171,6 @@ grep -q 'callee_saved_restore dispatch #0 target=0x144494c50 rbx 0x40->0x1111' "
 grep -q 'fallthrough_return dispatch #1 target=0x144494c60' "$TMP/out.txt"
 grep -q 'dispatch_regs dispatch #0 target=0x144494c50 rcx=' "$TMP/out.txt"
 grep -q 'argv_scan_null_fix count=1' "$TMP/out.txt"
+grep -q 'checkpoint module GetProcAddress kernel32.dll!GetCurrentProcessId .* found' "$TMP/out.txt"
 grep -q 'VERDICT link_rc=0' "$TMP/out.txt"
 grep -q 'entry trace tail' "$TMP/out.txt"
