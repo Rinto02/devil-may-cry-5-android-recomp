@@ -6,6 +6,7 @@ cat > "$TMP/generated/chunk-0000.c" <<'EOF2'
 #define RECOMP_TODO(x) ((void)0)
 __attribute__((weak)) int helper_ext(void);
 void dispatch(void *cpu, unsigned long long target);
+void dispatch_jmp(void *cpu, unsigned long long target);
 unsigned long long recomp_data_import(const char *dll, const char *name);
 unsigned long long recomp_synthetic_import(const char *dll, const char *name);
 void recomp_dump_dispatch_ring(void);
@@ -30,6 +31,20 @@ void L_0001424a3f00(void *cpu) {
   for (unsigned long long p = g[1]; p < g[2]; p += 8)
     if (*(unsigned short *)*(unsigned long long *)p == '-') g[0] = 1;
   g[4] += 8;
+}
+/* Tail-jump trampoline: loop split across two lifted functions.
+ * 2M hops recursed 2M host frames before (pthread stack guard fault
+ * at rip=0x1424cf394); trampoline must run in one frame, preserve
+ * callee-saved regs and balance rsp via the final ret. */
+void L_000144494c70(void *cpu) {
+  unsigned long long *g = (unsigned long long *)cpu;
+  if (!g[0]) { g[4] += 8; return; }
+  g[0]--; dispatch_jmp(cpu, 0x144494c80ULL); return;
+}
+void L_000144494c80(void *cpu) {
+  unsigned long long *g = (unsigned long long *)cpu;
+  if (!g[0]) { g[4] += 8; return; }
+  g[0]--; dispatch_jmp(cpu, 0x144494c70ULL); return;
 }
 void sub_144492134(void *cpu) {
   RECOMP_TODO(div);
@@ -111,6 +126,14 @@ void sub_144492134(void *cpu) {
     dispatch(cpu, recomp_synthetic_import("VCRUNTIME140.dll", "memmove"));
     if (g[4] != rsp0) __builtin_trap();
     if (!nbuf[0] || g[3] != __builtin_strlen(nbuf)) __builtin_trap();
+  }
+  {
+    unsigned long long *g = (unsigned long long *)cpu;
+    unsigned long long rsp0 = g[4];
+    g[0] = 2000000; g[3] = 0x7777;
+    g[4] -= 8; *(unsigned long long *)g[4] = 0x144492260ULL;
+    dispatch(cpu, 0x144494c70ULL);
+    if (g[0] || g[4] != rsp0 || g[3] != 0x7777) __builtin_trap();
   }
   recomp_dump_dispatch_ring();
   dispatch(cpu, 0x7f2000000000ULL); /* exit sentinel */

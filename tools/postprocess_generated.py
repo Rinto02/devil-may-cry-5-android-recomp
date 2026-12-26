@@ -404,19 +404,39 @@ def fix_pmulld(text, counts):
     return PMULLD_MEM_RE.sub(repl_mem, text)
 
 
+# `dispatch(c, X); return;` is a guest jump, not a call: the call
+# shape is push64 + dispatch + rip=next, never an immediate return.
+# Allow the lifter's per-line /* VA: ... */ comments and an
+# ES3_EH_LEAVE between dispatch and return, literal or simple
+# register/variable/indirect targets, c or cpu parameter name.
+TAIL_RE = re.compile(
+    r'\bdispatch\((c|cpu),\s*'
+    r'(0x[0-9A-Fa-f]+[uU][lL][lL]|c->[a-z][a-z0-9]*|cpu->[a-z][a-z0-9]*'
+    r'|_[a-z][a-z0-9_]*|rd64\((?:[^()]|\([^()]*\))*\))\);'
+    r'((?:\s|/\*[^*]*\*/)*(?:ES3_EH_LEAVE\(\);'
+    r'(?:\s|/\*[^*]*\*/)*)?return\s*;)')
+
+
+def fix_tail(text, counts):
+    text, n = TAIL_RE.subn(r'dispatch_jmp(\1, \2);\3', text)
+    counts['tail_jmp'] += n
+    return text
+
+
 def main():
     gen, obj = sys.argv[1], sys.argv[2]
     pattern = sys.argv[3] if len(sys.argv) > 3 else '*.c'
     counts = {'bnd_jcc': 0, 'bnd_ret': 0, 'bnd_jmp': 0,
               'bnd_call': 0, 'div128': 0, 'idiv128': 0,
               'div_narrow': 0, 'idiv_narrow': 0,
-              'pmulld': 0, 'pmulld_mem': 0}
+              'pmulld': 0, 'pmulld_mem': 0, 'tail_jmp': 0}
     changed = []
     for cf in sorted(glob.glob(os.path.join(gen, pattern))):
         text = open(cf, errors='ignore').read()
         new = fix_pmulld(fix_narrow(
             fix_div(fix_idiv(fix_bnd(fix_jcc(text, counts), counts), counts),
                     counts), counts), counts)
+        new = fix_tail(new, counts)
         if new == text:
             continue
         with open(cf, 'w') as f:
@@ -431,11 +451,12 @@ def main():
             pass
     print('postprocess: bnd_jcc=%d bnd_ret=%d bnd_jmp=%d bnd_call=%d '
           'div128=%d idiv128=%d div_narrow=%d idiv_narrow=%d '
-          'pmulld=%d pmulld_mem=%d changed_files=%d%s' % (
+          'pmulld=%d pmulld_mem=%d tail_jmp=%d changed_files=%d%s' % (
               counts['bnd_jcc'], counts['bnd_ret'], counts['bnd_jmp'],
               counts['bnd_call'], counts['div128'], counts['idiv128'],
               counts['div_narrow'], counts['idiv_narrow'],
-              counts['pmulld'], counts['pmulld_mem'], len(changed),
+              counts['pmulld'], counts['pmulld_mem'], counts['tail_jmp'],
+              len(changed),
               (' (' + ' '.join(changed[:20]) + ')') if changed else ''))
     return 0
 

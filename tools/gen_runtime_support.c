@@ -573,6 +573,40 @@ static void guard_target(void *cpu, uint64_t target, const char *kind) {
  * return address popped here instead of leaking rsp by 8 into the
  * caller's frame slots. */
 static unsigned long g_callee_saved_restores;
+/* Tail-jump trampoline (user fix_tail_jump concept, hardened):
+ * dispatch_jmp only records the jump and generated code returns
+ * immediately, so run_guest performs it in this same host frame.
+ * A guest loop split across two lifted functions (cleanup loop at
+ * rip=0x1424cf394) no longer adds a host frame per iteration and
+ * cannot exhaust the pthread stack. Depth guard: a dispatch_jmp
+ * reached outside any run_guest (direct callback entry) executes
+ * the old recursive path instead of leaving a stale pending jump
+ * for an unrelated later call on this thread. */
+static __thread uint64_t g_tail_target;
+static __thread unsigned g_trampoline_depth;
+static unsigned long g_tail_hops;
+static void call_target(void *cpu, uint64_t target, const char *kind);
+static void run_guest(gen_fn fn, void *cpu, uint64_t *last) {
+    if (!g_trampoline_depth) g_tail_target = 0; /* drop stale */
+    g_trampoline_depth++;
+    fn(cpu);
+    while (g_tail_target) {
+        uint64_t t = g_tail_target;
+        g_tail_target = 0;
+        g_last_dispatch = t;
+        g_last_dispatch_no = g_dispatch_count;
+        if (last) *last = t;
+        ((uint64_t *)cpu)[16] = t;
+        unsigned long hops = __sync_fetch_and_add(&g_tail_hops, 1) + 1;
+        if (hops == 1 || hops % 1000000 == 0)
+            fprintf(stderr, "checkpoint tail_trampoline hops=%lu "
+                            "target=0x%llx\n", hops,
+                    (unsigned long long)t);
+        if (!route_special(cpu, t))
+            resolve(t, "dispatch_jmp")(cpu);
+    }
+    g_trampoline_depth--;
+}
 static void call_target(void *cpu, uint64_t target, const char *kind) {
     uint64_t *g = (uint64_t *)cpu;
     static const int kSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
@@ -746,8 +780,9 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                 (unsigned long long)g[6], (unsigned long long)g[7],
                 (unsigned long long)entry_rsp,
                 (unsigned long long)ret_addr);
+    uint64_t last_target = target;
     if (!route_special(cpu, target))
-        resolve(target, kind)(cpu);
+        run_guest(resolve(target, kind), cpu, &last_target);
     /* Lifted ret is `rsp += 8; return;` -- it does NOT set rip to
      * the popped return address (the caller sets rip=next after
      * dispatch). Requiring rip==ret_addr made this restore dead
@@ -758,7 +793,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * frame, outside that window. */
     int normal = ret_addr && g[16] != EXIT_SENTINEL &&
                  g[4] >= entry_rsp + 8 && g[4] <= entry_rsp + 8 + 0x80;
-    int fallthrough = ret_addr && g[4] == entry_rsp && g[16] == target;
+    int fallthrough = ret_addr && g[4] == entry_rsp && g[16] == last_target;
     if (!normal && !fallthrough) return; /* longjmp/SEH: regs are theirs */
     if (fallthrough) {
         g[4] = entry_rsp + 8;
@@ -867,18 +902,24 @@ int recomp_run_entry(void *fn, void *cpu) {
     *(uint64_t *)(uintptr_t)*rsp = EXIT_SENTINEL;
     g_entry_armed = 1;
     if (setjmp(g_entry_jmp)) { g_entry_armed = 0; return 1; }
-    ((gen_fn)fn)(cpu);
+    run_guest((gen_fn)fn, cpu, 0);
     g_entry_armed = 0;
     return 0;
 }
 
 void dispatch_jmp(void *cpu, uint64_t target) {
     guard_target(cpu, target, "dispatch_jmp");
-    g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
-    /* Tail jump: target ret pops the original caller's return
-     * address, so the same normal-return check applies; snapshot
-     * regs are the original caller's (epilogue already ran). */
-    call_target(cpu, target, "dispatch_jmp");
+    if (!g_trampoline_depth) {
+        /* No trampoline frame to return to: execute now (old path).
+         * Tail target ret pops the original caller's return address,
+         * so call_target's normal-return check still applies. */
+        g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
+        call_target(cpu, target, "dispatch_jmp");
+        return;
+    }
+    /* Only record; generated code returns right after this and
+     * run_guest() performs the jump in its own frame. */
+    g_tail_target = target;
 }
 
 #ifdef __cplusplus
