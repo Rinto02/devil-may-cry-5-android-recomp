@@ -1047,7 +1047,8 @@ static void module_handle(GuestCtx& c) {
       "msvcp140.dll", "concrt140.dll", "ucrtbase.dll", "steam_api64.dll",
       "dbghelp.dll", "setupapi.dll", "hid.dll", "mfplat.dll",
       "mfreadwrite.dll", "xinput1_3.dll", "dinput8.dll", "imm32.dll",
-      "iphlpapi.dll", "amd_ags_x64.dll", "ntdll.dll"};  // ntdll: RtlGetVersion module=0 at 5341
+      "iphlpapi.dll", "amd_ags_x64.dll", "ntdll.dll", "xaudio2_9.dll",
+      "xaudio2_8.dll", "xaudio2_7.dll", "mmdevapi.dll"};  // ntdll: RtlGetVersion module=0 at 5341
   bool ok = name.rfind("api-ms-win-", 0) == 0 || name.rfind("ext-ms-win-", 0) == 0;
   for (const char* k : known) ok = ok || name == k;
   if (!ok) { set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return; }

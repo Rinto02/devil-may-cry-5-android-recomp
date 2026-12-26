@@ -2,6 +2,7 @@
 // toolhelp, setjmp/longjmp, honest failure codes.
 #include "dmc5rt/guest.h"
 #include "dmc5rt/win32_shim.h"
+#include "dmc5rt/audio.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -270,6 +271,78 @@ int main() {
   call("oleaut32.dll","ordinal:6",bstr);
   uint64_t id1 = call("msvcp140.dll","?id@?$ctype@D@std@@2V0locale@2@A");
   CHECK(id1!=0);
+  // WASAPI/XAudio2 COM (Wwise Term null-device fault): enumerator ->
+  // device -> client -> render, PCM lands in the audio ring.
+  auto put_guid = [&](uint64_t at, uint32_t d1, uint16_t d2, uint16_t d3,
+                      const uint8_t (&d4)[8]) {
+    guest_write(ctx, at, d1); guest_write(ctx, at + 4, d2);
+    guest_write(ctx, at + 6, d3);
+    for (int i = 0; i < 8; i++) guest_write(ctx, at + 8 + i, d4[i]);
+  };
+  auto com_call = [&](uint64_t obj, int slot, uint64_t a=0, uint64_t b=0,
+                      uint64_t cc=0) -> uint64_t {
+    uint64_t vt = 0, fn_at = 0;
+    guest_read(ctx, obj, vt); guest_read(ctx, vt + slot * 8, fn_at);
+    GuestFn fn = find_guest_fn(fn_at);
+    CHECK(fn != nullptr);
+    if (!fn) return ~0ull;
+    ctx.gpr[RCX] = obj; ctx.gpr[RDX] = a; ctx.gpr[8] = b; ctx.gpr[9] = cc;
+    fn(ctx);
+    return ctx.gpr[RAX];
+  };
+  const uint64_t G1=0x9000,G2=0x9100,PP=0x9200,BUF=0x9500;
+  put_guid(G1,0xBCDE0395,0xE52F,0x467C,{0x8E,0x3D,0xC4,0x57,0x92,0x91,0x69,0x2E});
+  put_guid(G2,0xA95664D2,0x9614,0x4F35,{0xA7,0x46,0xDE,0x8D,0xB6,0x36,0x17,0xE6});
+  guest_write(ctx,PP,(uint64_t)0xdead); stack(0,PP);
+  CHECK(call("ole32.dll","CoCreateInstance",G1,0,0x17,G2)==0);
+  uint64_t enumerator=0; guest_read(ctx,PP,enumerator); CHECK(enumerator!=0);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(enumerator,4,0,1,PP)==0);  // GetDefaultAudioEndpoint
+  uint64_t device=0; guest_read(ctx,PP,device); CHECK(device!=0);
+  put_guid(G2,0x1CB9AD4C,0xDBFA,0x4C32,{0xB1,0x78,0xC2,0xF5,0x68,0xA7,0x03,0xB2});
+  stack(0,PP); guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(device,3,G2,0x17,0)==0);  // Activate IAudioClient
+  uint64_t client=0; guest_read(ctx,PP,client); CHECK(client!=0);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(client,8,PP)==0);  // GetMixFormat
+  uint64_t mix=0; guest_read(ctx,PP,mix); CHECK(mix!=0);
+  uint16_t mix_tag=0,mix_ch=0; guest_read(ctx,mix,mix_tag); guest_read(ctx,mix+2,mix_ch);
+  CHECK(mix_tag==0xFFFE && mix_ch==2);
+  stack(0,0); stack(1,mix); stack(2,0);
+  CHECK(com_call(client,3,0,0,0)==0);  // Initialize
+  uint32_t buf_frames=0; guest_write(ctx,PP,(uint32_t)0);
+  CHECK(com_call(client,4,PP)==0); guest_read(ctx,PP,buf_frames);
+  CHECK(buf_frames==480);
+  put_guid(G2,0xF294ACFC,0x3146,0x4483,{0xA7,0xBF,0xAD,0xDC,0xA7,0xC2,0x60,0xE2});
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(client,14,G2,PP)==0);  // GetService render
+  uint64_t render=0; guest_read(ctx,PP,render); CHECK(render!=0);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(render,3,480,PP)==0);  // GetBuffer
+  uint64_t pcm=0; guest_read(ctx,PP,pcm); CHECK(pcm!=0);
+  float one=0.5f; std::memcpy(ctx.mem+pcm,&one,4); std::memcpy(ctx.mem+pcm+4,&one,4);
+  size_t ring_before = audio_buffered_frames();
+  CHECK(com_call(render,4,480,0)==0);  // ReleaseBuffer
+  CHECK(audio_buffered_frames() >= ring_before + 480);
+  CHECK(com_call(client,10)==0);  // Start (no event handle: no pump)
+  CHECK(com_call(client,11)==0);  // Stop
+  // XAudio2 dynamic-create path + source voice submit.
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(call("xaudio2_9.dll","XAudio2Create",PP,0,0)==0);
+  uint64_t xa=0; guest_read(ctx,PP,xa); CHECK(xa!=0);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(xa,7,PP,2,48000)==0);  // CreateMasteringVoice
+  uint64_t master=0; guest_read(ctx,PP,master); CHECK(master!=0);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(xa,5,PP,mix,0)==0);  // CreateSourceVoice
+  uint64_t source=0; guest_read(ctx,PP,source); CHECK(source!=0);
+  std::memset(ctx.mem+BUF,0,64);
+  guest_write(ctx,BUF+4,(uint32_t)(480*8)); guest_write(ctx,BUF+8,pcm);
+  ring_before = audio_buffered_frames();
+  CHECK(com_call(source,24,BUF,0)==0);  // SubmitSourceBuffer
+  CHECK(audio_buffered_frames() >= ring_before + 480);
+  CHECK(com_call(source,22)==0);  // Start
+  CHECK(com_call(source,2)==0);   // Release
   std::printf("shim_batch4: %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }

@@ -377,7 +377,8 @@ const char* const kKnownModules[] = {
       "msvcp140.dll", "concrt140.dll", "ucrtbase.dll", "steam_api64.dll",
       "dbghelp.dll", "setupapi.dll", "hid.dll", "mfplat.dll",
       "mfreadwrite.dll", "xinput1_3.dll", "dinput8.dll", "imm32.dll",
-      "iphlpapi.dll", "amd_ags_x64.dll", "ntdll.dll"};
+      "iphlpapi.dll", "amd_ags_x64.dll", "ntdll.dll", "xaudio2_9.dll",
+      "xaudio2_8.dll", "xaudio2_7.dll", "mmdevapi.dll"};
 bool known_module(const std::string& lower_name) {
   if (lower_name.rfind("api-ms-win-", 0) == 0 ||
       lower_name.rfind("ext-ms-win-", 0) == 0) return true;
