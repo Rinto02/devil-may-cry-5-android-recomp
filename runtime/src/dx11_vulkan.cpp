@@ -1047,18 +1047,18 @@ bool bridge_context_override(GuestCtx& c, int slot, uint64_t self,
     *handled = true;
     void* view = guest_com(c.gpr[RDX]);
     if (c.gpr[RDX] && !view) { c.gpr[RAX] = kEInvalidArg; return true; }
-    float depth; std::memcpy(&depth, c.ymm[2], 4);  // Win64 xmm2
+    float depth; std::memcpy(&depth, c.ymm[3], 4);  // Win64: 4th arg -> xmm3
     using Fn = void (*)(void*, void*, uint32_t, float, uint8_t);
     reinterpret_cast<Fn>(vt[slot])(host, view, (uint32_t)c.gpr[8],
                                    depth, (uint8_t)guest_arg(c, 3));
     bridge_milestone(kContext, slot, 0);
     c.gpr[RAX] = 0; return true;
   }
-  if (slot == 55) {  // SetResourceMinLOD(resource,float xmm1)
+  if (slot == 55) {  // SetResourceMinLOD(resource,float xmm2)
     *handled = true;
     void* res = guest_com(c.gpr[RDX]);
     if (c.gpr[RDX] && !res) { c.gpr[RAX] = kEInvalidArg; return true; }
-    float lod; std::memcpy(&lod, c.ymm[1], 4);
+    float lod; std::memcpy(&lod, c.ymm[2], 4);  // Win64: 3rd arg -> xmm2
     using Fn = void (*)(void*, void*, float);
     reinterpret_cast<Fn>(vt[slot])(host, res, lod);
     c.gpr[RAX] = 0; return true;

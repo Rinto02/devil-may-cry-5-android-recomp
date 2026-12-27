@@ -348,11 +348,14 @@ int main() {
   CHECK(sh && inst && nnum==1);
   CHECK(com_bridge_host_ptr(ctx,sh)==&g_shader);
   CHECK(com_bridge_host_ptr(ctx,inst)==&g_inst);
-  // Float overrides: ClearDepthStencilView xmm2, MinLOD xmm1/xmm0.
-  float depth=0.75f; std::memcpy(ctx.ymm[2],&depth,4);
+  // Float args are positional on Win64 (this=slot 0): Depth is the 4th
+  // arg -> xmm3, MinLOD the 3rd -> xmm2. Neighbours get decoys.
+  float decoy=9.0f; std::memcpy(ctx.ymm[2],&decoy,4);
+  float depth=0.75f; std::memcpy(ctx.ymm[3],&depth,4);
   stack(0,0);
   CHECK(com_call(context,53,dsv,1,0)==0 && g_last_depth==0.75f);
-  float lod=1.25f; std::memcpy(ctx.ymm[1],&lod,4);
+  std::memcpy(ctx.ymm[1],&decoy,4);
+  float lod=1.25f; std::memcpy(ctx.ymm[2],&lod,4);
   CHECK(com_call(context,55,buf1)==0 && g_last_lod==1.25f);
   CHECK(com_call(context,56,buf1)==0);
   float got=0; std::memcpy(&got,ctx.ymm[0],4); CHECK(got==2.5f);

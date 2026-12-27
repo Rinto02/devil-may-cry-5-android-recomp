@@ -110,8 +110,8 @@ proof needs the APK shell window.
   resources + annotation; Context3 hardware protection; Context4
   Signal/Wait. COM arrays in/out (incl. second array/out for
   OMSet/GetRenderTargetsAndUAV) unwrapped/wrapped with identity.
-  Hand overrides: float scalars ClearDepthStencilView (xmm2),
-  SetResourceMinLOD (xmm1), GetResourceMinLOD float return (xmm0);
+  Hand overrides: float scalars ClearDepthStencilView (xmm3),
+  SetResourceMinLOD (xmm2), GetResourceMinLOD float return (xmm0);
   Map pData (identity direct, flat copy-in/out on Unmap); shader
   getters (ppShader + class-instance array + in/out count);
   SetMarkerInt/BeginEventInt UTF-16 -> host wchar_t.
