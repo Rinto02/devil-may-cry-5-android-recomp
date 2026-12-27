@@ -2200,6 +2200,66 @@ void s_hidp_get_caps(GuestCtx& c) { ret(c, 0xC0110001ull); }
 // and fault at mov [rsp+rbx+0x20] (dispatch 5343, rip 0x142533534).
 constexpr uint64_t kDevList = 0x5E7000;
 const char* kDevPath = "\\\\?\\PCI#VEN_5143&DEV_8250#5&1#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}";
+// Class-aware devices: the old SetupDi answered EVERY class GUID
+// with the display adapter, so an audio-endpoint enumeration
+// (DEVINTERFACE_AUDIO_RENDER / KSCATEGORY_AUDIO / MEDIA class)
+// received a PCI display path and could conclude "no audio device"
+// before Wwise ever attempted the XAudio2 sink (xaudio2=0 at Term).
+// Classify the requested GUID and answer with a matching device.
+enum DevKind { kDevDisplay = 0, kDevAudioRender, kDevAudioCapture,
+               kDevHid, kDevOther };
+std::atomic<int> g_dev_kind{0};
+std::string guid_str(GuestCtx& c, uint64_t at) {
+  if (!at || !guest_range(c, at, 16)) return "";
+  uint32_t d1; uint16_t d2, d3; uint8_t d4[8];
+  guest_read(c, at, d1); guest_read(c, at + 4, d2);
+  guest_read(c, at + 6, d3);
+  for (int i = 0; i < 8; i++) guest_read(c, at + 8 + i, d4[i]);
+  char b[64];
+  std::snprintf(b, sizeof b,
+      "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+      d1, d2, d3, d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7]);
+  return b;
+}
+DevKind dev_kind_for(const std::string& g) {
+  if (g == "{e6327cad-dcec-4949-ae8a-991e976a79d2}" ||  // AUDIO_RENDER
+      g == "{65e8773d-8f56-11d0-a3b9-00a0c9223196}" ||  // KSCATEGORY_RENDER
+      g == "{6994ad04-93ef-11d0-a3cc-00a0c9223196}" ||  // KSCATEGORY_AUDIO
+      g == "{4d36e96c-e325-11ce-bfc1-08002be10318}")    // MEDIA class
+    return kDevAudioRender;
+  if (g == "{2eef81be-33fa-4800-9670-1cd474972c3f}" ||  // AUDIO_CAPTURE
+      g == "{65e8773e-8f56-11d0-a3b9-00a0c9223196}")    // KSCATEGORY_CAPTURE
+    return kDevAudioCapture;
+  if (g == "{4d1e55b2-f16f-11cf-88cb-001111000030}" ||  // HID interface
+      g == "{745a17a0-74d3-11d0-b6fe-00a0c92bfbda}")    // HIDClass
+    return kDevHid;
+  if (g == "{5b45201d-f2f2-4f3b-85bb-30ff1f953599}" ||  // display iface
+      g == "{4d36e968-e325-11ce-bfc1-08002be10318}")    // Display class
+    return kDevDisplay;
+  return kDevOther;
+}
+const char* dev_path_for(int kind) {
+  switch (kind) {
+    case kDevAudioRender:
+      return "\\\\?\\SWD#MMDEVAPI#{0.0.0.00000000}.{dmc5rt-render}"
+             "#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+    case kDevAudioCapture:
+      return "\\\\?\\SWD#MMDEVAPI#{0.0.1.00000000}.{dmc5rt-capture}"
+             "#{2eef81be-33fa-4800-9670-1cd474972c3f}";
+    case kDevHid:
+      return "\\\\?\\HID#VID_045E&PID_028E#0"
+             "#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    default: return kDevPath;
+  }
+}
+const char* dev_name_for(int kind) {
+  switch (kind) {
+    case kDevAudioRender: return "Speakers (dmc5rt)";
+    case kDevAudioCapture: return "Microphone (dmc5rt)";
+    case kDevHid: return "HID-compliant game controller";
+    default: return "Adreno 825";
+  }
+}
 void write_wide(GuestCtx& c, uint64_t at, const char* t) {
   for (size_t i = 0;; i++) { guest_write(c, at + i * 2, (uint16_t)(uint8_t)t[i]); if (!t[i]) break; }
 }
@@ -2211,10 +2271,22 @@ void setup_log(const char* what, uint64_t a, uint64_t b, uint64_t r) {
                  (unsigned long long)r);
 }
 void s_setup_get_class_devs(GuestCtx& c) {
+  // (ClassGuid, Enumerator, hwndParent, Flags)
+  std::string g = guid_str(c, c.gpr[RCX]);
+  DevKind kind = dev_kind_for(g);
+  if (kind != kDevOther) g_dev_kind = kind;
   setup_log("GetClassDevs", c.gpr[RCX], c.gpr[9], 1);
+  wwise_gate("setupdi", ("GetClassDevs guid=" + g + " kind=" +
+             std::to_string((int)kind)).c_str(), kDevList);
+  audio_attempt("SetupDiGetClassDevs", g.c_str(), kDevList);
   ret(c, kDevList);
 }
 void s_setup_enum_interfaces(GuestCtx& c) {  // (list, devinfo, guid, index, iface*)
+  { std::string g = guid_str(c, c.gpr[8]);
+    DevKind kind = dev_kind_for(g);
+    if (kind != kDevOther) g_dev_kind = kind;
+    wwise_gate("setupdi", ("EnumInterfaces guid=" + g + " kind=" +
+               std::to_string((int)kind)).c_str(), c.gpr[9] == 0 ? 1 : 0); }
   if (c.gpr[9] != 0 || !sarg(c, 0)) { set_last_error(259); ret(c, 0); return; }
   uint64_t at = sarg(c, 0);  // SP_DEVICE_INTERFACE_DATA: cbSize, GUID, Flags, Reserved
   guest_write(c, at, (uint32_t)32);
@@ -2228,7 +2300,16 @@ void s_setup_enum_info(GuestCtx& c) {  // (list, index, devinfo*)
   if (c.gpr[RDX] != 0 || !c.gpr[8]) { set_last_error(259); ret(c, 0); return; }
   uint64_t at = c.gpr[8];  // SP_DEVINFO_DATA: cbSize, GUID, DevInst, Reserved
   guest_write(c, at, (uint32_t)32);
-  const uint8_t guid[16] = {0x78,0x8e,0x36,0x4d,0x25,0xe3,0xce,0x11,0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18};  // display class
+  // Class GUID must match the enumerated kind (MEDIA for audio,
+  // HIDClass for HID, Display otherwise) -- a display GUID on an
+  // audio enumeration reads as "wrong device, skip".
+  static const uint8_t kGuidDisplay[16] = {0x68,0xe9,0x36,0x4d,0x25,0xe3,0xce,0x11,0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18};
+  static const uint8_t kGuidMedia[16] = {0x6c,0xe9,0x36,0x4d,0x25,0xe3,0xce,0x11,0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18};
+  static const uint8_t kGuidHid[16] = {0xa0,0x17,0x5a,0x74,0xd3,0x74,0xd0,0x11,0xb6,0xfe,0x00,0xa0,0xc9,0x2b,0xfb,0xda};
+  int kind = g_dev_kind.load();
+  const uint8_t* guid = kind == kDevHid ? kGuidHid
+      : (kind == kDevAudioRender || kind == kDevAudioCapture)
+          ? kGuidMedia : kGuidDisplay;
   for (int i = 0; i < 16; i++) guest_write(c, at + 4 + i, guid[i]);
   guest_write(c, at + 20, (uint32_t)1);
   guest_write(c, at + 24, (uint64_t)0);
@@ -2265,6 +2346,32 @@ template <bool W> void s_setup_registry_property(GuestCtx& c) {
       type = 4; dw = (prop == 34) ? 0 : 1; break;         // DWORD fields
     default: break;
   }
+  { int kind = g_dev_kind.load();
+    if (kind == kDevAudioRender || kind == kDevAudioCapture) {
+      switch (prop) {
+        case 0: case 12: val = dev_name_for(kind); break;
+        case 1: val = "HDAUDIO\\FUNC_01&VEN_5143"; type = 7; break;
+        case 2: val = "HDAUDIO\\FUNC_01"; type = 7; break;
+        case 4: val = "HDAudBus"; break;
+        case 7: val = "MEDIA"; break;
+        case 8: val = "{4d36e96c-e325-11ce-bfc1-08002be10318}"; break;
+        case 9: val = "{4d36e96c-e325-11ce-bfc1-08002be10318}\\0000"; break;
+        case 11: val = "Qualcomm"; break;
+        case 13: val = "Internal High Definition Audio Bus"; break;
+        case 22: val = "HDAUDIO"; break;
+        default: break;
+      }
+    } else if (kind == kDevHid) {
+      switch (prop) {
+        case 0: case 12: val = dev_name_for(kind); break;
+        case 1: val = "HID\\VID_045E&PID_028E"; type = 7; break;
+        case 7: val = "HIDClass"; break;
+        case 8: val = "{745a17a0-74d3-11d0-b6fe-00a0c92bfbda}"; break;
+        case 9: val = "{745a17a0-74d3-11d0-b6fe-00a0c92bfbda}\\0000"; break;
+        case 22: val = "HID"; break;
+        default: break;
+      }
+    } }
   uint32_t need;
   if (type == 4) need = 4;
   else {
@@ -2294,7 +2401,8 @@ template <bool W> void s_setup_detail(GuestCtx& c) {
   // SP_DEVICE_INTERFACE_DETAIL_DATA: cbSize u32 @0, DevicePath @4.
   // A path is ANSI, W path UTF-16 (dispatch 5364: detail size 92 was
   // correct for W; log every arg so the caller input is named).
-  uint32_t need = 4 + (uint32_t)(std::strlen(kDevPath) + 1) * (W ? 2 : 1);
+  const char* dev_path = dev_path_for(g_dev_kind.load());
+  uint32_t need = 4 + (uint32_t)(std::strlen(dev_path) + 1) * (W ? 2 : 1);
   if (W) need += 4;  // keep historic W required size (92)
   uint32_t cb_in = 0;
   if (c.gpr[8]) guest_read(c, c.gpr[8], cb_in);
@@ -2305,7 +2413,7 @@ template <bool W> void s_setup_detail(GuestCtx& c) {
         W ? "W" : "A", (unsigned long long)c.gpr[RCX],
         (unsigned long long)c.gpr[RDX], (unsigned long long)c.gpr[8], cb_in,
         (unsigned long long)c.gpr[9], need, (unsigned long long)sarg(c, 0),
-        kDevPath);
+        dev_path);
   g_setup_logs++;
   if (sarg(c, 0)) guest_write(c, sarg(c, 0), need);
   if (!c.gpr[8] || c.gpr[9] < need) { set_last_error(122); ret(c, 0); return; }
@@ -2315,14 +2423,18 @@ template <bool W> void s_setup_detail(GuestCtx& c) {
     guest_write(c, sarg(c, 1) + 24, (uint64_t)0);
   }
   guest_write(c, c.gpr[8], (uint32_t)8);  // cbSize (x64 detail struct)
-  if (W) write_wide(c, c.gpr[8] + 4, kDevPath);
-  else for (size_t i = 0;; i++) { guest_write(c, c.gpr[8] + 4 + i, (uint8_t)kDevPath[i]); if (!kDevPath[i]) break; }
+  if (W) write_wide(c, c.gpr[8] + 4, dev_path);
+  else for (size_t i = 0;; i++) { guest_write(c, c.gpr[8] + 4 + i, (uint8_t)dev_path[i]); if (!dev_path[i]) break; }
   ret(c, 1);
 }
 template <bool W> void s_setup_instance_id(GuestCtx& c) {
   // (list, devinfo, buffer, bufSize, required*) bufSize/required are in
   // characters for both variants; A writes ANSI, W writes UTF-16.
-  const char* val = "PCI\\VEN_5143&DEV_8250\\5&1";
+  int kind = g_dev_kind.load();
+  const char* val = kind == kDevAudioRender || kind == kDevAudioCapture
+      ? "HDAUDIO\\FUNC_01&VEN_5143\\0"
+      : kind == kDevHid ? "HID\\VID_045E&PID_028E\\0"
+      : "PCI\\VEN_5143&DEV_8250\\5&1";
   uint32_t need = (uint32_t)std::strlen(val) + 1;
   if (sarg(c, 0)) guest_write(c, sarg(c, 0), need);
   if (!c.gpr[8] || c.gpr[9] < need) { set_last_error(122); ret(c, 0); return; }
@@ -2808,7 +2920,7 @@ void wbem_get(GuestCtx& c, uint64_t self) {
   const char* dev_name = code == 1 ? "Adreno 825" :
       code == 2 ? "Speakers (dmc5rt)" :
       code == 3 ? "Snapdragon 8s Gen 4" :
-      code == 5 ? "Microsoft Windows 11" : "dmc5rt";
+      code == 5 ? "Microsoft Windows 10 Pro" : "dmc5rt";
   uint32_t inst = afield(c, self, 44);
   if (code == 12) {  // Win32_PnPEntity instances: GPU/audio/HID/net
     static const char* names[] = {"Adreno 825", "Speakers (dmc5rt)",
@@ -2824,8 +2936,14 @@ void wbem_get(GuestCtx& c, uint64_t self) {
       wbem_variant_bstr(c, val, classes[i]);
     else if (is("DEVICEID") || is("PNPDEVICEID"))
       wbem_variant_bstr(c, val, ids[i]);
-    else if (is("CLASSGUID"))
-      wbem_variant_bstr(c, val, "{4d36e968-e325-11ce-bfc1-08002be10318}");
+    else if (is("CLASSGUID")) {
+      static const char* guids[] = {
+        "{4d36e968-e325-11ce-bfc1-08002be10318}",   // Display
+        "{4d36e96c-e325-11ce-bfc1-08002be10318}",   // MEDIA (audio)
+        "{745a17a0-74d3-11d0-b6fe-00a0c92bfbda}",   // HIDClass
+        "{4d36e972-e325-11ce-bfc1-08002be10318}"};  // Net
+      wbem_variant_bstr(c, val, guids[i]);
+    }
     else if (is("MANUFACTURER"))
       wbem_variant_bstr(c, val, i == 2 ? "Microsoft" : "Qualcomm");
     else if (is("SERVICE"))
@@ -2854,10 +2972,16 @@ void wbem_get(GuestCtx& c, uint64_t self) {
   else if (is("MANUFACTURER"))
     wbem_variant_bstr(c, val, code == 1 ? "Qualcomm" : "dmc5rt");
   else if (is("DRIVERVERSION") || is("VERSION"))
-    wbem_variant_bstr(c, val, code == 5 ? "10.0.22631" : "1.0.0.0");
+    wbem_variant_bstr(c, val, code == 5 ? "10.0.19045" : "1.0.0.0");
   else if (is("PNPDEVICEID") || is("DEVICEID") || is("SERIALNUMBER") ||
            is("UUID") || is("MACADDRESS"))
-    wbem_variant_bstr(c, val, "DMCRT\\DEVICE\\0");
+    wbem_variant_bstr(c, val, code == 2 ? "HDAUDIO\\FUNC_01&VEN_5143\\0"
+                              : code == 1 ? "PCI\\VEN_5143&DEV_8250\\0"
+                                          : "DMCRT\\DEVICE\\0");
+  else if (is("STATUSINFO"))
+    wbem_variant_u32(c, val, 3);  // enabled
+  else if (is("LASTERRORCODE"))
+    wbem_variant_u32(c, val, 0);
   else if (is("STATUS"))
     wbem_variant_bstr(c, val, "OK");
   else if (is("ADAPTERRAM"))

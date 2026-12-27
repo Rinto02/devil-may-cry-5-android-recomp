@@ -1384,7 +1384,21 @@ static void module_handle(GuestCtx& c) {
       "x3daudio1_0.dll", "x3daudio1_1.dll", "x3daudio1_2.dll",
       "x3daudio1_3.dll", "x3daudio1_4.dll", "x3daudio1_5.dll",
       "x3daudio1_6.dll", "xapofx1_0.dll", "xapofx1_1.dll",
-      "xapofx1_2.dll", "xapofx1_3.dll", "xapofx1_4.dll"};  // ntdll at 5341
+      "xapofx1_2.dll", "xapofx1_3.dll", "xapofx1_4.dll",
+      // Dynamic-load category a RE Engine title probes at init:
+      // shader compiler, NVAPI, newer XInput/GameInput, text/imaging,
+      // crypto/session, sockets helpers, GL/Vulkan loaders, MF core.
+      // LoadLibrary must succeed (they exist on Win10) and exports
+      // fail honestly, instead of ERROR_MOD_NOT_FOUND aborting the
+      // probing subsystem (audio included) before it starts.
+      "d3dcompiler_47.dll", "d3dcompiler_43.dll", "nvapi64.dll",
+      "xinput1_4.dll", "xinput9_1_0.dll", "gameinput.dll",
+      "dwrite.dll", "d2d1.dll", "windowscodecs.dll", "crypt32.dll",
+      "secur32.dll", "userenv.dll", "profapi.dll", "dnsapi.dll",
+      "mswsock.dll", "rasapi32.dll", "winspool.drv", "opengl32.dll",
+      "vulkan-1.dll", "d3d9.dll", "d3d10.dll", "dxcore.dll",
+      "mfcore.dll", "evr.dll", "vcomp140.dll", "xaudio2_8redist.dll",
+      "directml.dll", "d3d12core.dll", "dxcompiler.dll"};  // ntdll at 5341
   bool known_mod = name.rfind("api-ms-win-", 0) == 0 ||
                    name.rfind("ext-ms-win-", 0) == 0;
   for (const char* k : known) known_mod = known_mod || name == k;

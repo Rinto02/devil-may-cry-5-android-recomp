@@ -177,6 +177,20 @@ int main() {
   call("ole32.dll","CoUninitialize"); call("ole32.dll","CoUninitialize");
   CHECK(call("ole32.dll","CoInitialize",0)==0);            // apartment
   call("ole32.dll","CoUninitialize");
+  // Dynamic-load category: Win10 system modules a title probes at
+  // init must LoadLibrary (exports fail honestly), not MOD_NOT_FOUND.
+  for (const char* dll : {"d3dcompiler_47.dll","nvapi64.dll",
+                          "xinput1_4.dll","gameinput.dll","dwrite.dll",
+                          "crypt32.dll","opengl32.dll","vulkan-1.dll"}) {
+    put8(A,dll); CHECK(call(K,"LoadLibraryA",A)!=0);
+  }
+  put8(A,"d3dcompiler_47.dll"); uint64_t dcmod=call(K,"LoadLibraryA",A);
+  put8(B,"D3DCompile"); CHECK(call(K,"GetProcAddress",dcmod,B)!=0);
+  guest_write(ctx,E,(uint64_t)0xdead); stack(5,E); stack(6,0);
+  CHECK(call("d3dcompiler_47.dll","D3DCompile",0,0,0,0)==0x80004001ull);
+  uint64_t pp=1; guest_read(ctx,E,pp); CHECK(pp==0);
+  CHECK(call("nvapi64.dll","nvapi_QueryInterface",0x1234)==0);
+  CHECK(call("xinput1_4.dll","XInputGetState",0,A)==1167);
   // winmm scheduler/device surface.
   CHECK(call("winmm.dll","timeBeginPeriod",1)==0);
   CHECK(call("winmm.dll","timeBeginPeriod",0)==97);

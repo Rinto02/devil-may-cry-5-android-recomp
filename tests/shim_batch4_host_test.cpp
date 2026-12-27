@@ -521,6 +521,35 @@ int main() {
   CHECK(call("setupapi.dll","SetupDiGetDeviceRegistryPropertyW",devs,B,15,0)==1);
   uint32_t dwv=0; guest_read(ctx,A,dwv); CHECK(dwv==1);
   guest_read(ctx,C,req); CHECK(req==4);
+  // Class-aware SetupDi: audio-render GUID must yield an audio
+  // device (MEDIA class, Speakers, MMDEVAPI path), not the display
+  // adapter -- a display path on audio enumeration can read as
+  // "no audio device" and abort Wwise sink init (xaudio2=0).
+  { const uint8_t audio_guid[16] = {0xad,0x7c,0x32,0xe6,0xec,0xdc,0x49,0x49,
+      0xae,0x8a,0x99,0x1e,0x97,0x6a,0x79,0xd2};  // DEVINTERFACE_AUDIO_RENDER
+    std::memcpy(ctx.mem+A, audio_guid, 16);
+    uint64_t adevs=call("setupapi.dll","SetupDiGetClassDevsW",A,0,0,0x12);
+    CHECK(adevs!=0);
+    stack(0,B);
+    CHECK(call("setupapi.dll","SetupDiEnumDeviceInterfaces",adevs,0,A,0)==1);
+    CHECK(call("setupapi.dll","SetupDiEnumDeviceInfo",adevs,0,B)==1);
+    uint32_t gd1=0; guest_read(ctx,B+4,gd1); CHECK(gd1==0x4d36e96cu);  // MEDIA
+    stack(0,A); stack(1,256); stack(2,C);
+    CHECK(call("setupapi.dll","SetupDiGetDeviceRegistryPropertyW",adevs,B,0,0)==1);
+    guest_read(ctx,A,ch); CHECK(ch=='S');  // Speakers (dmc5rt)
+    stack(0,A); stack(1,256); stack(2,C);
+    CHECK(call("setupapi.dll","SetupDiGetDeviceRegistryPropertyW",adevs,B,7,0)==1);
+    guest_read(ctx,A,ch); CHECK(ch=='M');  // MEDIA class name
+    stack(0,C);
+    CHECK(call("setupapi.dll","SetupDiGetDeviceInterfaceDetailW",adevs,B,A,512)==1);
+    // path contains MMDEVAPI (wide): scan for 'M' after prefix
+    bool mm=false; for (int i=0;i<40;i++){ uint16_t w=0; guest_read(ctx,A+4+i*2,w);
+      if (w=='M'){ uint16_t w2=0; guest_read(ctx,A+4+(i+1)*2,w2); if(w2=='M') mm=true; } }
+    CHECK(mm);
+    stack(0,C);
+    CHECK(call("setupapi.dll","SetupDiGetDeviceInstanceIdW",adevs,B,A,256)==1);
+    guest_read(ctx,A,ch); CHECK(ch=='H');  // HDAUDIO\...
+  }
   CHECK(call("iphlpapi.dll","GetAdaptersAddresses",2,0,0,A)==232);
   guest_write(ctx,B,(uint64_t)0xdead);
   CHECK(call("mfplat.dll","MFCreateMediaType",B)==0x80004001ull);

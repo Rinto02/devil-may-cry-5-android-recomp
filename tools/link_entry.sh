@@ -218,7 +218,7 @@ static void *g_lib;
 static uint64_t (*p_last_disp)(void);
 static unsigned long (*p_last_no)(void);
 static const char *(*p_last_imp)(void);
-static void (*p_dump[12])(void);
+static void (*p_dump[16])(void);
 static void (*p_dump_forensics)(long, uint64_t);
 static volatile sig_atomic_t g_in_fault;
 /* Async-signal-safe line writer (write(2) only, own hex fmt): the
@@ -319,7 +319,7 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
         /* Ring FIRST, forensics LAST: the user sends only the
          * terminal tail (~40 lines); ring-after-forensics pushed
          * the FAULTING line out of the tail (2026-12-26). */
-        for (int i = 0; i < 12; i++) if (p_dump[i]) p_dump[i]();
+        for (int i = 0; i < 16; i++) if (p_dump[i]) p_dump[i]();
         if (p_dump_forensics)
             p_dump_forensics(fault_tid,
                              (uint64_t)(uintptr_t)(si ? si->si_addr : 0));
@@ -367,10 +367,11 @@ int main(int argc, char **argv) {
     p_last_disp = (uint64_t (*)(void))dlsym(h, "recomp_last_dispatch");
     p_last_no = (unsigned long (*)(void))dlsym(h, "recomp_last_dispatch_no");
     p_last_imp = (const char *(*)(void))dlsym(h, "recomp_last_import");
-    { static const char *names[12] = {
+    { static const char *names[16] = {
         "recomp_dump_dispatch_ring", "recomp_dump_post_rtv",
         "recomp_dump_com_fails",
-        "recomp_dump_audio_attempts", "recomp_dump_opens",
+        "recomp_dump_audio_attempts", "recomp_dump_wwise_gate",
+        "recomp_dump_opens",
         "recomp_dump_wwise_dispatch", "recomp_dump_main_trace",
         "recomp_dump_pump_summary", "recomp_dump_shutdown",
         "recomp_dump_waits", NULL };
@@ -552,6 +553,13 @@ _keys = ('gate_dump','post_rtv_hist','com_fail_summary','steam_init',
          'steam_call name=SteamAPI_Init','steam_interface',
          'destroy_window','milestone_summary','open_dump')
 _gate = [l for l in _all if any(k in l for k in _keys)]
+# Wwise gate sequence from seq0 (scheduler-filtered dump): the
+# f39069b tail showed only seq52+ (WMI+scheduler), cutting off the
+# verify/load/proc steps that name where sink init stopped.
+_ww = [l for l in _all if 'wwise_gate_dump' in l or 'wwise_gate_total' in l]
+print('--- wwise gate sequence (%d lines) ---' % len(_ww))
+for l in _ww:
+    print(l)
 print('--- gate/steam summary (last %d of %d lines) ---' %
       (min(len(_gate), 60), len(_gate)))
 for l in _gate[-60:]:

@@ -426,7 +426,21 @@ const char* const kKnownModules[] = {
       "x3daudio1_0.dll", "x3daudio1_1.dll", "x3daudio1_2.dll",
       "x3daudio1_3.dll", "x3daudio1_4.dll", "x3daudio1_5.dll",
       "x3daudio1_6.dll", "xapofx1_0.dll", "xapofx1_1.dll",
-      "xapofx1_2.dll", "xapofx1_3.dll", "xapofx1_4.dll"};
+      "xapofx1_2.dll", "xapofx1_3.dll", "xapofx1_4.dll",
+      // Dynamic-load category a RE Engine title probes at init:
+      // shader compiler, NVAPI, newer XInput/GameInput, text/imaging,
+      // crypto/session, sockets helpers, GL/Vulkan loaders, MF core.
+      // LoadLibrary must succeed (they exist on Win10) and exports
+      // fail honestly, instead of ERROR_MOD_NOT_FOUND aborting the
+      // probing subsystem (audio included) before it starts.
+      "d3dcompiler_47.dll", "d3dcompiler_43.dll", "nvapi64.dll",
+      "xinput1_4.dll", "xinput9_1_0.dll", "gameinput.dll",
+      "dwrite.dll", "d2d1.dll", "windowscodecs.dll", "crypt32.dll",
+      "secur32.dll", "userenv.dll", "profapi.dll", "dnsapi.dll",
+      "mswsock.dll", "rasapi32.dll", "winspool.drv", "opengl32.dll",
+      "vulkan-1.dll", "d3d9.dll", "d3d10.dll", "dxcore.dll",
+      "mfcore.dll", "evr.dll", "vcomp140.dll", "xaudio2_8redist.dll",
+      "directml.dll", "d3d12core.dll", "dxcompiler.dll"};
 bool known_module(const std::string& lower_name) {
   if (lower_name.rfind("api-ms-win-", 0) == 0 ||
       lower_name.rfind("ext-ms-win-", 0) == 0) return true;
@@ -2922,6 +2936,24 @@ void s_imm_get_default_ime_wnd(GuestCtx& c) { c.gpr[RAX] = 0; }
 void s_xinput_not_connected(GuestCtx& c) {
   c.gpr[RAX] = 1167;  // ERROR_DEVICE_NOT_CONNECTED (no pad bound yet)
 }
+// Dynamic-probe exports: real documented failure, out-params nulled.
+// D3DCompile: no HLSL compiler in the runtime yet (game ships DXBC;
+// a compile request fails E_NOTIMPL instead of fake success).
+// nvapi_QueryInterface: NULL = function unavailable, caller falls
+// back to the non-NVAPI path (Adreno has no NVAPI on real Windows).
+void s_d3d_compile_notimpl(GuestCtx& c) {
+  // (src, len, name, defines, include, entry, target, f1, f2, ppCode, ppErr)
+  uint64_t pp_code = stack_arg(c, 5), pp_err = stack_arg(c, 6);
+  if (pp_code) guest_write(c, pp_code, (uint64_t)0);
+  if (pp_err) guest_write(c, pp_err, (uint64_t)0);
+  wwise_gate("load_library", "D3DCompile E_NOTIMPL", 0x80004001ull);
+  c.gpr[RAX] = 0x80004001ull;  // E_NOTIMPL
+}
+void s_nvapi_query_interface(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_e_notimpl_rdx_out(GuestCtx& c) {
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint64_t)0);
+  c.gpr[RAX] = 0x80004001ull;
+}
 void s_sym_initialize_w(GuestCtx& c) { c.gpr[RAX] = 1; }
 void s_sym_cleanup(GuestCtx& c) { c.gpr[RAX] = 1; }
 void s_image_directory_entry_to_data(GuestCtx& c) {
@@ -3445,6 +3477,20 @@ void register_batch3_shims() {
   register_shim("xinput1_3.dll", "ordinal:3", s_xinput_not_connected);
   register_shim("xinput1_3.dll", "ordinal:4", s_xinput_not_connected);
   register_shim("xinput1_3.dll", "ordinal:5", s_xinput_not_connected);
+  for (const char* dll : {"xinput1_4.dll", "xinput9_1_0.dll"})
+    for (const char* n : {"XInputGetState", "XInputSetState",
+                          "XInputGetCapabilities", "XInputGetKeystroke",
+                          "XInputGetBatteryInformation", "ordinal:2",
+                          "ordinal:3", "ordinal:4", "ordinal:5"})
+      register_shim(dll, n, s_xinput_not_connected);
+  for (const char* dll : {"d3dcompiler_47.dll", "d3dcompiler_43.dll"})
+    for (const char* n : {"D3DCompile", "D3DCompile2", "D3DCompileFromFile"})
+      register_shim(dll, n, s_d3d_compile_notimpl);
+  register_shim("nvapi64.dll", "nvapi_QueryInterface",
+                s_nvapi_query_interface);
+  register_shim("gameinput.dll", "GameInputCreate", s_e_notimpl_rdx_out);
+  register_shim("dwrite.dll", "DWriteCreateFactory", s_e_notimpl_rdx_out);
+  register_shim("d2d1.dll", "D2D1CreateFactory", s_e_notimpl_rdx_out);
   register_shim("dbghelp.dll", "SymInitializeW", s_sym_initialize_w);
   register_shim("dbghelp.dll", "SymCleanup", s_sym_cleanup);
   register_shim("dbghelp.dll", "ImageDirectoryEntryToData",
