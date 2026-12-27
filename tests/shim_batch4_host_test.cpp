@@ -220,7 +220,31 @@ int main() {
   uint64_t remote = call(ST,"SteamInternal_FindOrCreateUserInterface",1,A);
   CHECK(remote!=0 && remote==call(ST,"SteamRemoteStorage"));
   put8(A,"SteamSomethingNew999");
-  CHECK(call(ST,"SteamInternal_CreateInterface",A)!=0);  // generic, not null
+  uint64_t gen1 = call(ST,"SteamInternal_CreateInterface",A);
+  CHECK(gen1!=0);  // generic, not null
+  put8(A,"SteamSomethingElse999");
+  uint64_t gen2 = call(ST,"SteamInternal_CreateInterface",A);
+  CHECK(gen2!=0 && gen2!=gen1);  // generic objects are distinct
+  put8(A,"SteamSomethingNew999");
+  CHECK(call(ST,"SteamInternal_CreateInterface",A)==gen1);
+  // Old-style constants the game requests must map to real kinds,
+  // not one shared Generic (device 2026-12-27 log).
+  put8(A,"STEAMAPPS_INTERFACE_VERSION008");
+  CHECK(call(ST,"SteamInternal_CreateInterface",A)==apps);
+  put8(A,"STEAMUSERSTATS_INTERFACE_VERSION011");
+  uint64_t stats_old = call(ST,"SteamInternal_CreateInterface",A);
+  CHECK(stats_old!=0 && stats_old!=gen1 && stats_old!=apps);
+  put8(A,"STEAMREMOTESTORAGE_INTERFACE_VERSION013");
+  CHECK(call(ST,"SteamInternal_CreateInterface",A)==remote);
+  put8(A,"STEAMUGC_INTERFACE_VERSION008");
+  uint64_t ugc_old = call(ST,"SteamInternal_CreateInterface",A);
+  CHECK(ugc_old!=0 && ugc_old!=stats_old);
+  put8(A,"STEAMHTTP_INTERFACE_VERSION002");
+  uint64_t http_old = call(ST,"SteamInternal_CreateInterface",A);
+  CHECK(http_old!=0 && http_old!=ugc_old);
+  put8(A,"STEAMUNIFIEDMESSAGES_INTERFACE_VERSION001");
+  uint64_t uni_old = call(ST,"SteamInternal_CreateInterface",A);
+  CHECK(uni_old!=0 && uni_old!=http_old && uni_old!=gen1);
   // ContextInit runs the guest filler on a zeroed context.
   static uint64_t ctx_seen = 0;
   register_guest_fn(0x140009000ull, [](GuestCtx& c){
@@ -236,7 +260,11 @@ int main() {
   // ISteamUser / Apps / Friends / Utils local defaults.
   CHECK(steam_call(user,0)!=0);               // GetHSteamUser
   CHECK(steam_call(user,1)==1);               // BLoggedOn (local)
-  uint64_t steam_id = steam_call(user,2);     // GetSteamID
+  // CSteamID return: MSVC sret in RDX, RAX = return pointer
+  // (device fault rip=0x14258457e when id was returned in RAX).
+  std::memset(ctx.mem+B,0,16);
+  CHECK(steam_call(user,2,B)==B);
+  uint64_t steam_id=0; guest_read(ctx,B,steam_id);
   CHECK(steam_id!=0 && (steam_id>>56)==1);    // public universe
   CHECK(steam_call(user,17,steam_id,601150)==0);  // has license (own app)
   CHECK(steam_call(user,17,steam_id,999)==1);
@@ -248,14 +276,17 @@ int main() {
   CHECK(steam_call(apps,7,123456)==0);        // DLC not invented
   CHECK(steam_call(apps,10)==0);              // DLC count
   CHECK(steam_call(apps,19,601150)==1);       // BIsAppInstalled
-  CHECK(steam_call(apps,20)==steam_id);       // GetAppOwner
+  std::memset(ctx.mem+B,0,16);
+  CHECK(steam_call(apps,20,B)==B);            // GetAppOwner sret
+  uint64_t owner_id=0; guest_read(ctx,B,owner_id);
+  CHECK(owner_id==steam_id);
   uint64_t persona = steam_call(friends,0);
   CHECK(persona!=0 && std::strcmp((const char*)ctx.mem+persona,"Player")==0);
   CHECK(steam_call(friends,2)==1);            // persona state online
   CHECK(steam_call(friends,3,0xFFFF)==0);     // friend count
   put8(A,"status"); put8(B,"in-game");
-  CHECK(steam_call(friends,42,A,B)==1);       // SetRichPresence
-  uint64_t rp = steam_call(friends,44,steam_id,A);
+  CHECK(steam_call(friends,43,A,B)==1);       // SetRichPresence (015)
+  uint64_t rp = steam_call(friends,45,steam_id,A);
   CHECK(rp!=0 && std::strcmp((const char*)ctx.mem+rp,"in-game")==0);
   CHECK(steam_call(utils,9)==601150);         // GetAppID
   CHECK(steam_call(utils,8)==255);            // battery AC
@@ -278,9 +309,9 @@ int main() {
   CHECK(steam_call(utils,12,lb_call)==0);     // failure reason: none
   // Stats/achievements round-trip + persist.
   put8(A,"kills");
-  CHECK(steam_call(stats,3,A,42)==1);         // SetStat int
+  CHECK(steam_call(stats,4,A,42)==1);         // SetStat int (MSVC overload)
   guest_write(ctx,B,(int32_t)0);
-  CHECK(steam_call(stats,1,A,B)==1);
+  CHECK(steam_call(stats,2,A,B)==1);          // GetStat int (MSVC overload)
   int32_t stat_v=0; guest_read(ctx,B,stat_v); CHECK(stat_v==42);
   put8(A,"ACH_FIRST");
   CHECK(steam_call(stats,7,A)==1);            // SetAchievement

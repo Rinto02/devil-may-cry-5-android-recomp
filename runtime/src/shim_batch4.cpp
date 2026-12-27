@@ -700,7 +700,7 @@ enum SteamKind : uint32_t {
   kStMatchServers, kStHTTP, kStScreenshots, kStMusic, kStVideo,
   kStController, kStInventory, kStClient, kStGameServer,
   kStParental, kStRemotePlay, kStAppList, kStHTML, kStNetSockets,
-  kStNetMessages, kStNetUtils, kStTimeline, kStParties
+  kStNetMessages, kStNetUtils, kStTimeline, kStParties, kStUnified
 };
 const char* steam_kind_name(uint32_t k) {
   static const char* names[] = {"?", "Generic", "SteamUser", "SteamFriends",
@@ -711,7 +711,8 @@ const char* steam_kind_name(uint32_t k) {
     "SteamClient", "SteamGameServer", "SteamParentalSettings",
     "SteamRemotePlay", "SteamAppList", "SteamHTMLSurface",
     "SteamNetworkingSockets", "SteamNetworkingMessages",
-    "SteamNetworkingUtils", "SteamTimeline", "SteamParties"};
+    "SteamNetworkingUtils", "SteamTimeline", "SteamParties",
+    "SteamUnifiedMessages"};
   return k < sizeof(names) / sizeof(names[0]) ? names[k] : "?";
 }
 bool g_steam_init = false;
@@ -745,6 +746,7 @@ bool steam_callback_is_disconnect(int32_t id) {
 std::set<std::string> g_steam_logged_entries;
 std::set<uint64_t> g_steam_logged_slots;
 std::map<uint32_t, uint64_t> g_steam_objects;  // kind -> guest obj
+std::map<std::string, uint64_t> g_steam_generic_objects;  // version -> obj
 std::map<std::string, uint64_t> g_steam_strings;
 std::chrono::steady_clock::time_point g_steam_t0 =
     std::chrono::steady_clock::now();
@@ -779,9 +781,18 @@ template <int... Is>
 void steam_register_thunks(std::integer_sequence<int, Is...>) {
   (register_guest_fn(kSteamComBase + (uint64_t)Is * 16, &steam_thunk<Is>), ...);
 }
-uint64_t steam_make_object(GuestCtx& c, uint32_t kind) {
+uint32_t steam_kind_of(GuestCtx& c, uint64_t obj);
+uint64_t steam_make_object(GuestCtx& c, uint32_t kind,
+                           const std::string& version = "") {
+  // Unknown/generic interfaces must NOT share one object.
+  if (kind == kStGeneric && !version.empty()) {
+    auto git = g_steam_generic_objects.find(version);
+    if (git != g_steam_generic_objects.end() &&
+        steam_kind_of(c, git->second) == kStGeneric)
+      return git->second;
+  }
   auto it = g_steam_objects.find(kind);
-  if (it != g_steam_objects.end()) {
+  if (kind != kStGeneric && it != g_steam_objects.end()) {
     uint64_t vt = 0, slot0 = 0; uint32_t magic = 0;
     if (guest_read(c, it->second, vt) && vt &&
         guest_read(c, vt, slot0) && slot0 == kSteamComBase &&
@@ -801,7 +812,10 @@ uint64_t steam_make_object(GuestCtx& c, uint32_t kind) {
   guest_write(c, obj + 8, (uint32_t)1);
   guest_write(c, obj + 12, kind);
   guest_write(c, obj + 16, (uint32_t)0x53544541u);  // 'STEA'
-  g_steam_objects[kind] = obj;
+  if (kind == kStGeneric && !version.empty())
+    g_steam_generic_objects[version] = obj;
+  else
+    g_steam_objects[kind] = obj;
   return obj;
 }
 uint32_t steam_kind_of(GuestCtx& c, uint64_t obj) {
@@ -816,6 +830,32 @@ uint32_t steam_kind_of(GuestCtx& c, uint64_t obj) {
 uint32_t steam_parse_interface(const std::string& v, bool& known) {
   struct P { const char* prefix; uint32_t kind; };
   static const P kPrefixes[] = {
+      // Old-style version constants the game actually requests
+      // (device 2026-12-27: STEAMAPPS_INTERFACE_VERSION008 etc all
+      // fell through to one shared Generic object).
+      {"STEAMUSERSTATS_INTERFACE_VERSION", kStStats},
+      {"STEAMAPPS_INTERFACE_VERSION", kStApps},
+      {"STEAMREMOTESTORAGE_INTERFACE_VERSION", kStRemote},
+      {"STEAMSCREENSHOTS_INTERFACE_VERSION", kStScreenshots},
+      {"STEAMHTTP_INTERFACE_VERSION", kStHTTP},
+      {"STEAMUNIFIEDMESSAGES_INTERFACE_VERSION", kStUnified},
+      {"STEAMUGC_INTERFACE_VERSION", kStUGC},
+      {"STEAMAPPLIST_INTERFACE_VERSION", kStAppList},
+      {"STEAMMUSICREMOTE_INTERFACE_VERSION", kStMusic},
+      {"STEAMMUSIC_INTERFACE_VERSION", kStMusic},
+      {"STEAMCONTROLLER_INTERFACE_VERSION", kStController},
+      {"STEAMINVENTORY_INTERFACE_VERSION", kStInventory},
+      {"STEAMVIDEO_INTERFACE_VERSION", kStVideo},
+      {"STEAMPARENTAL_INTERFACE_VERSION", kStParental},
+      {"STEAMREMOTEPLAY_INTERFACE_VERSION", kStRemotePlay},
+      {"STEAMHTMLSURFACE_INTERFACE_VERSION", kStHTML},
+      {"STEAMTIMELINE_INTERFACE_VERSION", kStTimeline},
+      {"STEAMPARTIES_INTERFACE_VERSION", kStParties},
+      {"STEAMGAMESEARCH_INTERFACE_VERSION", kStGeneric},
+      {"STEAMNETWORKINGSOCKETS_INTERFACE_VERSION", kStNetSockets},
+      {"STEAMNETWORKINGMESSAGES_INTERFACE_VERSION", kStNetMessages},
+      {"STEAMNETWORKINGUTILS_INTERFACE_VERSION", kStNetUtils},
+      {"SteamUnifiedMessages", kStUnified},
       {"SteamGameServerStats", kStStats}, {"SteamGameServer", kStGameServer},
       {"SteamMatchmakingServers", kStMatchServers},
       {"SteamMatchmaking", kStMatchmaking},
@@ -850,7 +890,7 @@ uint64_t steam_interface(GuestCtx& c, const std::string& version,
                          const char* entry) {
   bool known = false;
   uint32_t kind = steam_parse_interface(version, known);
-  uint64_t obj = steam_make_object(c, kind);
+  uint64_t obj = steam_make_object(c, kind, version);
   std::fprintf(stderr,
       "checkpoint steam_interface entry=%s version=%s kind=%s known=%d "
       "obj=0x%llx local_offline=1\n",
@@ -1072,16 +1112,35 @@ void steam_dispatch(GuestCtx& c, int slot) {
   uint32_t kind = steam_kind_of(c, self);
   uint64_t A[6] = {c.gpr[RDX], c.gpr[8], c.gpr[9],
                    sarg(c, 0), sarg(c, 1), sarg(c, 2)};
+  // MSVC class-return ABI (device fault 2026-12-27, rip=0x14258457e):
+  // CSteamID/CGameID-returning virtuals take this in RCX and a hidden
+  // return pointer in RDX; real args start at R8 and RAX must be the
+  // return pointer. Returning the id in RAX made the guest dereference
+  // the SteamID value itself as a pointer.
+  bool id_return = false;
+  if (kind == kStUser) id_return = slot == 2;
+  else if (kind == kStApps) id_return = slot == 20;
+  else if (kind == kStFriends)
+    id_return = slot == 4 || slot == 19 || slot == 25 || slot == 39 ||
+                slot == 41 || slot == 51 || slot == 53 || slot == 57;
+  else if (kind == kStMatchmaking)
+    id_return = slot == 11 || slot == 17 || slot == 31;
+  else if (kind == kStGameServer) id_return = slot == 8 || slot == 13;
   uint64_t sret = 0;
-  if (!kind && steam_kind_of(c, c.gpr[RDX])) {
-    // Struct-returning method (e.g. SteamInput analog/motion data):
-    // hidden sret pointer in RCX, this in RDX, args shifted.
+  if (id_return) {
+    sret = A[0];
+    A[0] = c.gpr[8]; A[1] = c.gpr[9]; A[2] = sarg(c, 0);
+    A[3] = sarg(c, 1); A[4] = sarg(c, 2); A[5] = sarg(c, 3);
+  } else if (!kind && steam_kind_of(c, c.gpr[RDX])) {
     sret = self; self = c.gpr[RDX]; kind = steam_kind_of(c, self);
     A[0] = c.gpr[8]; A[1] = c.gpr[9]; A[2] = sarg(c, 0);
     A[3] = sarg(c, 1); A[4] = sarg(c, 2); A[5] = sarg(c, 3);
   }
   auto done = [&](uint64_t r) {
-    if (sret) {
+    if (id_return) {
+      if (sret && guest_range(c, sret, 8)) guest_write(c, sret, r);
+      ret(c, sret);
+    } else if (sret) {
       if (guest_range(c, sret, 64)) std::memset(guest_ptr(c, sret), 0, 64);
       ret(c, sret);
     } else {
@@ -1148,41 +1207,53 @@ void steam_dispatch(GuestCtx& c, int slot) {
         default: return done(0);
       }
     case kStFriends:
+      // ISteamFriends015 slot map (device requests SteamFriends015).
       switch (slot) {
-        case 0: return str_ret(g_steam_persona);       // GetPersonaName
-        case 1:                                        // SetPersonaName
+        case 0: return str_ret(g_steam_persona);
+        case 1:
           if (A[0]) g_steam_persona = rn(c, A[0], 128);
           return ok_call();
-        case 2: return done(1);                        // persona state online
-        case 3: case 12: case 18: case 23: case 38:
-        case 39: case 49: case 55: case 71: return done(0);  // counts
-        case 4: case 13: case 19: case 24: case 37:
-        case 40: case 50: case 56: return done(0);     // by-index ids
-        case 5: return done(A[0] == kSteamIdLocal ? 3 : 0);  // relationship
+        case 2: return done(1);
+        case 3: case 12: case 15: case 18: case 24: case 40:
+        case 46: case 50: case 56: return done(0);
+        case 4: case 19: case 25: case 39: case 41:
+        case 51: case 53: case 57: return done(0);
+        case 5: return done(A[0] == kSteamIdLocal ? 3 : 0);
         case 6: return done(A[0] == kSteamIdLocal ? 1 : 0);
-        case 7: case 11:                               // friend persona name
+        case 7: case 9: case 11:
           return str_ret(A[0] == kSteamIdLocal ? g_steam_persona : "");
-        case 10: return done(1);                       // friend steam level
+        case 8:
+          if (A[1] && guest_range(c, A[1], 24))
+            std::memset(guest_ptr(c, A[1]), 0, 24);
+          return done(0);
+        case 10: return done(1);
+        case 13: return done(0);
         case 14: case 20: case 21: return str_ret("");
-        case 17: return done(A[0] == kSteamIdLocal ? 1 : 0);  // HasFriend
-        case 27: case 28: case 29: case 30: case 32:   // overlay: none here
+        case 17: return done(A[0] == kSteamIdLocal ? 1 : 0);
+        case 22:
+          if (A[1]) guest_write(c, A[1], (int32_t)0);
+          if (A[2]) guest_write(c, A[2], (int32_t)0);
+          if (A[3]) guest_write(c, A[3], (int32_t)0);
+          return done(0);
+        case 23: return fail_call();
+        case 28: case 29: case 30: case 31: case 33:
           std::fprintf(stderr,
               "checkpoint steam_call overlay=unavailable local_offline=1\n");
           return done(0);
-        case 33: case 34: case 35: return done(0);     // avatars: no image
-        case 36: return done(A[0] == kSteamIdLocal ? 1 : 0);
-        case 41: return done(0);                       // user restrictions
-        case 42:                                       // SetRichPresence
+        case 34: case 35: case 36: return done(0);
+        case 37: return done(A[0] == kSteamIdLocal ? 0 : 1);
+        case 38: return fail_call();
+        case 42: return done(0);
+        case 43:
           if (A[0] && A[1]) g_steam_rich[rn(c, A[0], 128)] = rn(c, A[1], 256);
           return done(1);
-        case 43: g_steam_rich.clear(); return done(0);
-        case 44: {                                     // GetFriendRichPresence
+        case 44: g_steam_rich.clear(); return done(0);
+        case 45: {
           auto it = A[1] ? g_steam_rich.find(rn(c, A[1], 128))
                          : g_steam_rich.end();
           return str_ret(it == g_steam_rich.end() ? "" : it->second);
         }
-        case 45: return done((uint64_t)g_steam_rich.size());
-        case 66: case 67: case 68: return fail_call();
+        case 47: return str_ret("");
         default: return done(0);
       }
     case kStApps:
@@ -1409,15 +1480,15 @@ void steam_dispatch(GuestCtx& c, int slot) {
       auto name = [&]() { return A[0] ? rn(c, A[0], 256) : std::string(); };
       switch (slot) {
         case 0: return done(1);              // RequestCurrentStats (local)
-        case 1:                              // GetStat int32
+        case 2:                              // GetStat int32 (MSVC overload order)
           if (A[1]) guest_write(c, A[1],
                                 (int32_t)g_steam_stat_i[name()]);
           return done(1);
-        case 2:                              // GetStat float
+        case 1:                              // GetStat float (MSVC overload order)
           if (A[1]) guest_write(c, A[1], g_steam_stat_f[name()]);
           return done(1);
-        case 3: g_steam_stat_i[name()] = (int32_t)A[1]; return done(1);
-        case 4: {                            // SetStat float (xmm1)
+        case 4: g_steam_stat_i[name()] = (int32_t)A[1]; return done(1);  // SetStat int
+        case 3: {                            // SetStat float (xmm1, MSVC overload order)
           float v = 0;
           std::memcpy(&v, c.ymm[1], 4);
           g_steam_stat_f[name()] = v;
@@ -1447,10 +1518,10 @@ void steam_dispatch(GuestCtx& c, int slot) {
         case 13: return done(1);             // IndicateAchievementProgress
         case 14: case 20: case 21: case 26: case 27: case 29:
         case 30: case 31: case 32: case 36: return fail_call();
-        case 15:                             // GetUserStat int32
+        case 16:                             // GetUserStat int32 (MSVC overload order)
           if (A[2]) guest_write(c, A[2], (int32_t)0);
           return done(A[0] == kSteamIdLocal ? 1 : 0);
-        case 16:
+        case 15:  // GetUserStat float (MSVC overload order)
           if (A[2]) guest_write(c, A[2], 0.0f);
           return done(A[0] == kSteamIdLocal ? 1 : 0);
         case 17: case 18: {
@@ -1522,11 +1593,12 @@ void steam_dispatch(GuestCtx& c, int slot) {
         default: return done(0);             // P2P/sockets: offline honest
       }
     case kStMatchmaking:
+      // ISteamMatchmaking009 slot map.
       switch (slot) {
-        case 4: case 13: case 14: return fail_call();  // lobby list/create/join
-        case 12: case 18: case 35: return done(0);     // lobby/member/owner id
-        case 19: case 24: return str_ret("");          // lobby/member data
-        case 21: return str_ret("");
+        case 0: case 10: case 16: case 20: case 33: return done(0);
+        case 4: case 12: case 13: return fail_call();
+        case 11: case 17: case 31: return done(0);
+        case 18: case 23: return str_ret("");
         default: return done(0);
       }
     case kStUGC:
@@ -1612,8 +1684,7 @@ void steam_dispatch(GuestCtx& c, int slot) {
       }
     case kStGameServer:
       switch (slot) {
-        case 7: case 8: return done(0);      // not a logged-on server
-        case 9: return done(0);
+        case 8: case 13: return done(0);  // CSteamID sret, no server
         default: return done(0);
       }
     case kStHTML:
