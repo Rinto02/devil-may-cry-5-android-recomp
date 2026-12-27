@@ -43,7 +43,7 @@ int main() {
   guest_write(ctx,E,(int32_t)150); guest_write(ctx,E+4,(int32_t)80);
   CHECK(call(U,"ScreenToClient",hwnd,E)==1);
   int32_t x=0,y=0; guest_read(ctx,E,x); guest_read(ctx,E+4,y);
-  CHECK(x==50 && y==30);
+  CHECK(x==42 && y==-10);  // client origin = frame8 + caption32
   CHECK(call(U,"ClientToScreen",hwnd,E)==1);
   guest_read(ctx,E,x); guest_read(ctx,E+4,y); CHECK(x==150 && y==80);
   CHECK(call(U,"ScreenToClient",0xdead,E)==0);
@@ -81,14 +81,65 @@ int main() {
   CHECK(call(U,"AdjustWindowRect",E,0x00cf0000,0)==1);
   for(int i=0;i<4;i++) guest_read(ctx,E+i*4,r[i]);
   CHECK(r[0]==-7&&r[2]==11&&r[3]==48);  // thick frame 8, caption 32 top
+  // One virtual display everywhere: workarea/enum/monitor/DXGI all
+  // 1920x1080@120 (was 2620x1215 panel vs DXGI 1920x1080).
   CHECK(call(U,"SystemParametersInfoW",0x30,0,E,0)==1);
   for(int i=0;i<4;i++) guest_read(ctx,E+i*4,r[i]);
-  CHECK(r[2]==2620&&r[3]==1215);
+  CHECK(r[2]==1920&&r[3]==1080);
   std::memset(ctx.mem+E,0,256); guest_write(ctx,E+68,(uint16_t)220);
   CHECK(call(U,"EnumDisplaySettingsW",0,0xffffffff,E)==1);
   uint32_t w=0,h=0,f=0; guest_read(ctx,E+172,w); guest_read(ctx,E+176,h);
-  guest_read(ctx,E+184,f); CHECK(w==2620&&h==1215&&f==120);
-  CHECK(call(U,"EnumDisplaySettingsW",0,5,E)==0);
+  guest_read(ctx,E+184,f); CHECK(w==1920&&h==1080&&f==120);
+  uint32_t fields=0,bits=0; guest_read(ctx,E+72,fields);
+  guest_read(ctx,E+168,bits); CHECK(fields==0x004C0000u && bits==32);
+  // Full mode list matches DXGI: 28 modes, 1920x1080 present.
+  bool saw1080=false; int modes=0;
+  for (int m=0;m<64;m++) {
+    std::memset(ctx.mem+E,0,256); guest_write(ctx,E+68,(uint16_t)220);
+    if (!call(U,"EnumDisplaySettingsW",0,(uint64_t)m,E)) break;
+    modes++; guest_read(ctx,E+172,w); guest_read(ctx,E+176,h);
+    if (w==1920&&h==1080) saw1080=true;
+  }
+  CHECK(modes==28 && saw1080);
+  CHECK(call(U,"EnumDisplaySettingsExW",0,0xffffffff,E,0)==1);
+  // Client rect excludes frame/caption: 800x600 captioned thickframe
+  // window -> 784x552 client; window rect stays outer.
+  CHECK(call(U,"GetClientRect",hwnd,E)==1);
+  for(int i=0;i<4;i++) guest_read(ctx,E+i*4,r[i]);
+  CHECK(r[0]==0&&r[1]==0&&r[2]==784&&r[3]==552);
+  CHECK(call(U,"GetWindowRect",hwnd,E)==1);
+  for(int i=0;i<4;i++) guest_read(ctx,E+i*4,r[i]);
+  CHECK(r[0]==100&&r[1]==50&&r[2]==900&&r[3]==650);
+  // Monitor / devices / DWM / metrics / caps all agree.
+  uint64_t mon = call(U,"MonitorFromWindow",hwnd,2);
+  CHECK(mon!=0);
+  CHECK(call(U,"MonitorFromPoint",(uint64_t)100|(200ull<<32),2)==mon);
+  CHECK(call(U,"MonitorFromPoint",(uint64_t)5000|(200ull<<32),0)==0);
+  std::memset(ctx.mem+E,0,256); guest_write(ctx,E,(uint32_t)104);
+  CHECK(call(U,"GetMonitorInfoW",mon,E)==1);
+  for(int i=0;i<4;i++) guest_read(ctx,E+4+i*4,r[i]);
+  CHECK(r[2]==1920&&r[3]==1080);
+  uint32_t mflags=0; guest_read(ctx,E+36,mflags); CHECK(mflags==1);
+  std::memset(ctx.mem+E,0,900); guest_write(ctx,E,(uint32_t)840);
+  CHECK(call(U,"EnumDisplayDevicesW",0,0,E,0)==1);
+  uint16_t dch=0; guest_read(ctx,E+4,dch); CHECK(dch=='\\');
+  guest_read(ctx,E+324,mflags); CHECK(mflags==5);  // attached|primary
+  std::memset(ctx.mem+E,0,900); guest_write(ctx,E,(uint32_t)840);
+  CHECK(call(U,"EnumDisplayDevicesW",0,1,E,0)==0);
+  guest_write(ctx,E,(uint32_t)0xdead);
+  CHECK(call("dwmapi.dll","DwmIsCompositionEnabled",E)==0);
+  guest_read(ctx,E,mflags); CHECK(mflags==1);
+  CHECK(call(U,"GetSystemMetrics",0)==1920);
+  CHECK(call(U,"GetSystemMetrics",1)==1080);
+  CHECK(call(U,"GetSystemMetrics",80)==1);
+  CHECK(call("gdi32.dll","GetDeviceCaps",0,8)==1920);
+  CHECK(call("gdi32.dll","GetDeviceCaps",0,12)==32);
+  // ChangeDisplaySettings: enumerated mode ok, bogus BADMODE (-2).
+  std::memset(ctx.mem+E,0,256); guest_write(ctx,E+172,(uint32_t)1920);
+  guest_write(ctx,E+176,(uint32_t)1080);
+  CHECK(call(U,"ChangeDisplaySettingsW",E,0)==0);
+  guest_write(ctx,E+172,(uint32_t)1234);
+  CHECK((int64_t)call(U,"ChangeDisplaySettingsW",E,0)==-2);
   // Hooks + map vk + load cursor/icon + messagebox honest fail.
   uint64_t hook = call(U,"SetWindowsHookExW",13,0x140001000,0,0);
   CHECK(hook!=0); CHECK(call(U,"CallNextHookEx",hook,0,0,0)==0);

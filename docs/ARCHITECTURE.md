@@ -90,7 +90,8 @@ is current. Nothing below was deleted.
 3. AVX/SSE semantics + x87/SSE rounding edge cases in RE Engine math
 4. DX11 shader translation correctness (DXBC → SPIR-V) + Adreno quirks
 5. Threading/timing fidelity (job system, frame pacing, heat)
-6. Steam API stubs (achievements/cloud must no-op cleanly offline)
+6. Steam local/offline client (own copy; stats/achievements/remote
+   storage persist locally, server features fail honestly offline)
 
 ## Non-goals
 

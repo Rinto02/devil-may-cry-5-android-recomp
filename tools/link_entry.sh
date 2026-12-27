@@ -544,6 +544,18 @@ if s['abort_reason']:
 print('--- entry trace tail (last 40 lines) ---')
 for l in s['entry_log'][-40:]:
     print(l)
+# Gate/steam verdict section LAST, extracted from the whole log:
+# atexit/milestone spam after DestroyWindow pushed gate_dump out of
+# the 40-line tail, so one 1-round run could not prove the gate.
+_all = read(os.path.join(log,'entry.log')).splitlines()
+_keys = ('gate_dump','post_rtv_hist','com_fail_summary','steam_init',
+         'steam_call name=SteamAPI_Init','steam_interface',
+         'destroy_window','milestone_summary','open_dump')
+_gate = [l for l in _all if any(k in l for k in _keys)]
+print('--- gate/steam summary (last %d of %d lines) ---' %
+      (min(len(_gate), 60), len(_gate)))
+for l in _gate[-60:]:
+    print(l)
 print('='*60)
 PY
 echo "checkpoint timing total_secs=$(( $(date +%s) - _T0 ))"

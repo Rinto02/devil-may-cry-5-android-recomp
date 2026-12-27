@@ -205,7 +205,9 @@ extern "C" void recomp_dump_shutdown() {
 }
 extern "C" void recomp_dump_opens() {
   uint64_t n = dmc5rt::g_open_n.load(); if (!n) return;
-  uint64_t from = n > 128 ? n - 128 : 0;
+  // Last 48: gate_dump must fit one terminal tail with the
+  // histogram + post_rtv dump, not push them out of it.
+  uint64_t from = n > 48 ? n - 48 : 0;
   for (uint64_t i = from; i < n; i++) {
     const auto& e = dmc5rt::g_opens[i % 256];
     std::fprintf(stderr,
@@ -219,7 +221,7 @@ extern "C" void recomp_dump_opens() {
 }
 extern "C" void recomp_dump_audio_attempts() {
   uint64_t n = dmc5rt::g_audio_attempt_n.load(); if (!n) return;
-  uint64_t from = n > 128 ? n - 128 : 0;
+  uint64_t from = n > 48 ? n - 48 : 0;
   for (uint64_t i = from; i < n; i++) {
     const auto& e = dmc5rt::g_audio_attempts[i % 128];
     std::fprintf(stderr,

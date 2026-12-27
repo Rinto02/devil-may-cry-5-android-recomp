@@ -634,6 +634,39 @@ void s_get_computer_name_w(GuestCtx& c) {  // (buffer, sizeInOut)
   if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)name.size());
   c.gpr[RAX] = 1;
 }
+// A/Ex variants: W forms were correct (GetUserName size includes
+// NUL, GetComputerName size excludes it -- both per MSDN), but a
+// GetProcAddress probe for the A form found nothing.
+void s_get_computer_name_a(GuestCtx& c) {  // (buffer, sizeInOut)
+  uint32_t size = 0;
+  if (c.gpr[RDX]) guest_read(c, c.gpr[RDX], size);
+  const char* name = "DMC5RT";
+  size_t n = std::strlen(name);
+  if (!c.gpr[RCX] || size <= n) {
+    if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)n + 1);
+    set_last_error(kErrInsufficientBuffer); c.gpr[RAX] = 0; return;
+  }
+  for (size_t i = 0; i <= n; i++) guest_write(c, c.gpr[RCX] + i, (uint8_t)name[i]);
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)n);
+  c.gpr[RAX] = 1;
+}
+template <bool W> void s_get_computer_name_ex(GuestCtx& c) {
+  // (format, buffer, sizeInOut): every format is the local name.
+  uint32_t size = 0;
+  if (c.gpr[8]) guest_read(c, c.gpr[8], size);
+  const char* name = "DMC5RT";
+  size_t n = std::strlen(name);
+  if (!c.gpr[RDX] || size <= n) {
+    if (c.gpr[8]) guest_write(c, c.gpr[8], (uint32_t)n + 1);
+    set_last_error(kErrInsufficientBuffer); c.gpr[RAX] = 0; return;
+  }
+  for (size_t i = 0; i <= n; i++) {
+    if (W) guest_write(c, c.gpr[RDX] + i * 2, (uint16_t)(uint8_t)name[i]);
+    else guest_write(c, c.gpr[RDX] + i, (uint8_t)name[i]);
+  }
+  if (c.gpr[8]) guest_write(c, c.gpr[8], (uint32_t)n);
+  c.gpr[RAX] = 1;
+}
 void s_get_command_line_w(GuestCtx& c) {
   static std::mutex m;
   static std::unordered_map<const uint8_t*, uint64_t> slots;
@@ -2734,6 +2767,19 @@ void s_get_user_name_w(GuestCtx& c) {  // (buffer, sizeInOut)
   if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)name.size() + 1);
   c.gpr[RAX] = 1;
 }
+void s_get_user_name_a(GuestCtx& c) {  // (buffer, sizeInOut incl NUL)
+  uint32_t size = 0;
+  if (c.gpr[RDX]) guest_read(c, c.gpr[RDX], size);
+  const char* name = "Player";
+  size_t n = std::strlen(name);
+  if (!c.gpr[RCX] || size <= n) {
+    if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)n + 1);
+    set_last_error(kErrInsufficientBuffer); c.gpr[RAX] = 0; return;
+  }
+  for (size_t i = 0; i <= n; i++) guest_write(c, c.gpr[RCX] + i, (uint8_t)name[i]);
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)n + 1);
+  c.gpr[RAX] = 1;
+}
 void s_reg_open_key_ex_w(GuestCtx& c) {
   // (root, subkey, options, sam, keyOut stack0) Synthetic key: returning
   // NOT_FOUND left path-building callers with an empty string, whose
@@ -2989,6 +3035,9 @@ void register_batch3_shims() {
   register_shim("kernel32.dll", "GetSystemDirectoryW", s_get_system_directory_w);
   register_shim("kernel32.dll", "GetCurrentDirectoryW", s_get_current_directory_w);
   register_shim("kernel32.dll", "GetComputerNameW", s_get_computer_name_w);
+  register_shim("kernel32.dll", "GetComputerNameA", s_get_computer_name_a);
+  register_shim("kernel32.dll", "GetComputerNameExW", s_get_computer_name_ex<true>);
+  register_shim("kernel32.dll", "GetComputerNameExA", s_get_computer_name_ex<false>);
   register_shim("kernel32.dll", "GetCommandLineW", s_get_command_line_w);
   register_shim("kernel32.dll", "GetStartupInfoW", s_get_startup_info_w);
   register_shim("kernel32.dll", "GetSystemInfo", s_get_system_info);
@@ -3165,6 +3214,7 @@ void register_batch3_shims() {
   register_shim("shell32.dll", "CommandLineToArgvW", s_command_line_to_argv_w);
   register_shim("shell32.dll", "DragAcceptFiles", s_drag_accept_files);
   register_shim("advapi32.dll", "GetUserNameW", s_get_user_name_w);
+  register_shim("advapi32.dll", "GetUserNameA", s_get_user_name_a);
   register_shim("advapi32.dll", "RegOpenKeyExW", s_reg_open_key_ex_w);
   register_shim("advapi32.dll", "RegOpenKeyExA", s_reg_open_key_ex_a);
   register_shim("advapi32.dll", "RegCreateKeyExW", s_reg_create_key_ex);

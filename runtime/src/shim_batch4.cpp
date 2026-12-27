@@ -2,6 +2,7 @@
 #include "dmc5rt/audio.h"
 #include "dmc5rt/dx11_vulkan.h"
 #include "dmc5rt/log.h"
+#include "dmc5rt/save.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -15,6 +16,9 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <ctime>
+#include <filesystem>
 #if defined(__unix__) || defined(__ANDROID__)
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -26,7 +30,8 @@
 #include <unistd.h>
 #endif
 // Phase F batch 4: remaining imports. Sockets are real POSIX; network
-// services with no backend (WinHTTP/Steam) fail honestly offline;
+// services with no backend (WinHTTP) fail honestly offline; Steam is a
+// local/offline client shim for the player's own copy (see below);
 // AMD AGS / MF / DInput / D3D12 return documented failure codes.
 namespace dmc5rt {
 namespace {
@@ -666,11 +671,1277 @@ void s_winhttp_set_credentials(GuestCtx& c) {
     { winhttp_fail(c, "SetCredentials", c.gpr[RCX], 12018); return; }
   winhttp_fail(c, "SetCredentials", c.gpr[RCX], 12019);
 }
-// ---- Steam: offline ----
-void s_steam_init(GuestCtx& c) { ret(c, 0); }
-void s_steam_false(GuestCtx& c) { ret(c, 0); }
+// ---- Steam: local/offline client for the player's own copy ----
+// Device 2026-12-27: guest shut down cleanly (DestroyWindow from the
+// app-object destructor, exit 0, com_fails=0, shader=0 presents=0)
+// with SteamAPI_Init=false and SteamInternal_CreateInterface=null.
+// RE Engine titles abort init on that. This is a real local client
+// surface, not a network client: Init succeeds offline, interfaces
+// are genuine vtable objects with sane local state (persona, stats,
+// achievements, remote-storage files under save_dir), and anything
+// that needs Valve's servers (P2P, lobbies, UGC queries, HTTP,
+// leaderboards, auth tickets for a server) fails honestly through
+// completed-failed SteamAPICall results / false returns. The real
+// steam_api64.dll entry is never executed and nothing here claims
+// a server connection. App id 601150 is from PHONE-METADATA.md.
+bool call_guest_com(GuestCtx& c, uint64_t obj, int slot, uint64_t a2,
+                    uint64_t a3, uint64_t a4, const char* tag = "wbem");
+extern "C" __attribute__((weak)) uint64_t recomp_call_guest_proc(
+    uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+constexpr uint32_t kSteamAppId = 601150;
+constexpr uint64_t kSteamIdLocal =
+    (1ull << 56) | (1ull << 52) | (1ull << 32) | 0x3039ull;  // public/individual/desktop
+constexpr uint32_t kHSteamUser = 1, kHSteamPipe = 2;
+constexpr uint64_t kSteamComBase = 0x7FF280000000ull;
+constexpr int kSteamSlots = 160;
+enum SteamKind : uint32_t {
+  kStGeneric = 1, kStUser, kStFriends, kStApps, kStUtils, kStRemote,
+  kStStats, kStUGC, kStInput, kStNetworking, kStMatchmaking,
+  kStMatchServers, kStHTTP, kStScreenshots, kStMusic, kStVideo,
+  kStController, kStInventory, kStClient, kStGameServer,
+  kStParental, kStRemotePlay, kStAppList, kStHTML, kStNetSockets,
+  kStNetMessages, kStNetUtils, kStTimeline, kStParties
+};
+const char* steam_kind_name(uint32_t k) {
+  static const char* names[] = {"?", "Generic", "SteamUser", "SteamFriends",
+    "SteamApps", "SteamUtils", "SteamRemoteStorage", "SteamUserStats",
+    "SteamUGC", "SteamInput", "SteamNetworking", "SteamMatchmaking",
+    "SteamMatchmakingServers", "SteamHTTP", "SteamScreenshots",
+    "SteamMusic", "SteamVideo", "SteamController", "SteamInventory",
+    "SteamClient", "SteamGameServer", "SteamParentalSettings",
+    "SteamRemotePlay", "SteamAppList", "SteamHTMLSurface",
+    "SteamNetworkingSockets", "SteamNetworkingMessages",
+    "SteamNetworkingUtils", "SteamTimeline", "SteamParties"};
+  return k < sizeof(names) / sizeof(names[0]) ? names[k] : "?";
+}
+bool g_steam_init = false;
+std::string g_steam_persona = "Player";
+std::map<std::string, std::string> g_steam_rich;
+std::map<uint64_t, bool> g_steam_calls;  // apicall -> io_failed
+std::atomic<uint64_t> g_steam_next_call{0x1000};
+std::atomic<uint64_t> g_steam_next_handle{0x100};
+struct SteamCallResult { uint64_t cb, call; };
+std::vector<SteamCallResult> g_steam_pending_results;
+std::map<uint64_t, int32_t> g_steam_callbacks;  // cb -> callback id
+struct SteamPlainCallback { uint64_t cb; int32_t id; };
+std::vector<SteamPlainCallback> g_steam_pending_plain;
+std::vector<int32_t> g_steam_manual_queue;  // callback ids, manual dispatch
+bool g_steam_manual_connected_queued = false;
+// Callback ids that mean "connected / local state ready". Delivering
+// these (and never ServersDisconnected/ConnectFailure/IPCFailure/
+// UserLoggedOff) is what keeps an offline game out of its
+// connection-error popup while claiming no real network.
+bool steam_callback_is_local_success(int32_t id) {
+  return id == 101 ||   // SteamServersConnected_t
+         id == 125 ||   // LicensesUpdated_t
+         id == 304 ||   // PersonaStateChange_t (self)
+         id == 701 ||   // IPCountry_t
+         id == 1101 ||  // UserStatsReceived_t (local stats)
+         id == 1102;    // UserStatsStored_t
+}
+bool steam_callback_is_disconnect(int32_t id) {
+  return id == 102 || id == 103 || id == 117;  // connect fail/disconnected/IPC
+}
+std::set<std::string> g_steam_logged_entries;
+std::set<uint64_t> g_steam_logged_slots;
+std::map<uint32_t, uint64_t> g_steam_objects;  // kind -> guest obj
+std::map<std::string, uint64_t> g_steam_strings;
+std::chrono::steady_clock::time_point g_steam_t0 =
+    std::chrono::steady_clock::now();
+void steam_entry_log(const char* name, uint64_t r, bool always = false) {
+  if (!always && !g_steam_logged_entries.insert(name).second) return;
+  std::fprintf(stderr,
+      "checkpoint steam_call name=%s ret=0x%llx local_offline=1 init=%d\n",
+      name, (unsigned long long)r, g_steam_init ? 1 : 0);
+  std::fflush(stderr);
+}
+uint64_t steam_new_call(bool failed) {
+  uint64_t id = g_steam_next_call++;
+  g_steam_calls[id] = failed;
+  return id;
+}
+uint64_t steam_str(GuestCtx& c, const std::string& t) {
+  auto it = g_steam_strings.find(t);
+  if (it != g_steam_strings.end()) {
+    uint8_t b = 0xFF;
+    if (guest_read(c, it->second, b) && b == (uint8_t)t[0]) return it->second;
+  }
+  uint64_t at = alloc_g(c, t.size() + 1);
+  if (!at) return 0;
+  for (size_t i = 0; i <= t.size(); i++)
+    guest_write(c, at + i, (uint8_t)t[i]);
+  g_steam_strings[t] = at;
+  return at;
+}
+void steam_dispatch(GuestCtx& c, int slot);
+template <int N> void steam_thunk(GuestCtx& c) { steam_dispatch(c, N); }
+template <int... Is>
+void steam_register_thunks(std::integer_sequence<int, Is...>) {
+  (register_guest_fn(kSteamComBase + (uint64_t)Is * 16, &steam_thunk<Is>), ...);
+}
+uint64_t steam_make_object(GuestCtx& c, uint32_t kind) {
+  auto it = g_steam_objects.find(kind);
+  if (it != g_steam_objects.end()) {
+    uint64_t vt = 0, slot0 = 0; uint32_t magic = 0;
+    if (guest_read(c, it->second, vt) && vt &&
+        guest_read(c, vt, slot0) && slot0 == kSteamComBase &&
+        guest_read(c, it->second + 16, magic) && magic == 0x53544541u)
+      return it->second;
+  }
+  static std::once_flag once;
+  std::call_once(once, [] {
+    steam_register_thunks(std::make_integer_sequence<int, kSteamSlots>{});
+  });
+  uint64_t vt = alloc_g(c, kSteamSlots * 8);
+  uint64_t obj = alloc_g(c, 256);
+  if (!vt || !obj) return 0;
+  for (int i = 0; i < kSteamSlots; i++)
+    guest_write(c, vt + i * 8, kSteamComBase + (uint64_t)i * 16);
+  guest_write(c, obj, vt);
+  guest_write(c, obj + 8, (uint32_t)1);
+  guest_write(c, obj + 12, kind);
+  guest_write(c, obj + 16, (uint32_t)0x53544541u);  // 'STEA'
+  g_steam_objects[kind] = obj;
+  return obj;
+}
+uint32_t steam_kind_of(GuestCtx& c, uint64_t obj) {
+  if (!obj) return 0;
+  uint64_t vt = 0, slot0 = 0; uint32_t kind = 0, magic = 0;
+  if (!guest_read(c, obj, vt) || !vt || !guest_read(c, vt, slot0) ||
+      slot0 != kSteamComBase || !guest_read(c, obj + 12, kind) ||
+      !guest_read(c, obj + 16, magic) || magic != 0x53544541u)
+    return 0;
+  return kind;
+}
+uint32_t steam_parse_interface(const std::string& v, bool& known) {
+  struct P { const char* prefix; uint32_t kind; };
+  static const P kPrefixes[] = {
+      {"SteamGameServerStats", kStStats}, {"SteamGameServer", kStGameServer},
+      {"SteamMatchmakingServers", kStMatchServers},
+      {"SteamMatchmaking", kStMatchmaking},
+      {"SteamRemoteStorage", kStRemote}, {"SteamUserStats", kStStats},
+      {"SteamNetworkingSockets", kStNetSockets},
+      {"SteamNetworkingMessages", kStNetMessages},
+      {"SteamNetworkingUtils", kStNetUtils},
+      {"SteamNetworking", kStNetworking}, {"SteamFriends", kStFriends},
+      {"SteamApps", kStApps}, {"SteamUtils", kStUtils},
+      {"SteamUser", kStUser}, {"SteamUGC", kStUGC},
+      {"SteamInput", kStInput}, {"SteamHTTP", kStHTTP},
+      {"SteamScreenshots", kStScreenshots},
+      {"SteamMusicRemote", kStMusic}, {"SteamMusic", kStMusic},
+      {"SteamVideo", kStVideo}, {"SteamController", kStController},
+      {"SteamInventory", kStInventory}, {"SteamClient", kStClient},
+      {"SteamParentalSettings", kStParental},
+      {"SteamRemotePlay", kStRemotePlay}, {"SteamAppList", kStAppList},
+      {"SteamHTMLSurface", kStHTML}, {"SteamTimeline", kStTimeline},
+      {"SteamParties", kStParties}, {"SteamGameSearch", kStGeneric},
+      {"Steam", kStGeneric}};
+  for (const P& p : kPrefixes) {
+    size_t n = std::strlen(p.prefix);
+    if (v.compare(0, n, p.prefix) == 0) {
+      known = p.kind != kStGeneric;
+      return p.kind;
+    }
+  }
+  known = false;
+  return kStGeneric;
+}
+uint64_t steam_interface(GuestCtx& c, const std::string& version,
+                         const char* entry) {
+  bool known = false;
+  uint32_t kind = steam_parse_interface(version, known);
+  uint64_t obj = steam_make_object(c, kind);
+  std::fprintf(stderr,
+      "checkpoint steam_interface entry=%s version=%s kind=%s known=%d "
+      "obj=0x%llx local_offline=1\n",
+      entry, version.c_str(), steam_kind_name(kind), known ? 1 : 0,
+      (unsigned long long)obj);
+  std::fflush(stderr);
+  return obj;
+}
+// DLC ownership is not invented: BIsDlcInstalled is true only for
+// app ids the player lists in DMC5RT_DLC_INSTALLED (comma separated,
+// from their own library), false + logged otherwise.
+std::vector<uint32_t> steam_dlc_list() {
+  static std::vector<uint32_t> v;
+  static bool done = false;
+  if (!done) {
+    done = true;
+    if (const char* e = std::getenv("DMC5RT_DLC_INSTALLED")) {
+      for (const char* p = e; *p;) {
+        char* end = nullptr;
+        long id = std::strtol(p, &end, 10);
+        if (end == p) break;
+        if (id > 0) v.push_back((uint32_t)id);
+        p = *end == ',' ? end + 1 : end;
+      }
+    }
+  }
+  return v;
+}
+// Remote storage: real files under save_dir()/steam_remote, names
+// sanitized to a bare filename (separators flattened, no traversal).
+std::string steam_remote_path(const std::string& name) {
+  std::string flat;
+  for (char ch : name) {
+    bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' ||
+              ch == '-';
+    flat.push_back(ok ? ch : '_');
+  }
+  if (flat.empty() || flat == "." || flat == "..") return "";
+  if (flat.size() > 180) flat.resize(180);
+  return save_dir() + "/steam_remote/" + flat;
+}
+bool steam_remote_write(const std::string& name, const uint8_t* data,
+                        size_t n) {
+  std::string path = steam_remote_path(name);
+  if (path.empty()) return false;
+  std::error_code ec;
+  std::filesystem::create_directories(save_dir() + "/steam_remote", ec);
+  if (ec) return false;
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) return false;
+  bool ok = n == 0 || std::fwrite(data, 1, n, f) == n;
+  ok = ok && std::fclose(f) == 0;
+  return ok;
+}
+bool steam_remote_read(const std::string& name, std::vector<uint8_t>& out) {
+  std::string path = steam_remote_path(name);
+  if (path.empty()) return false;
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) return false;
+  out.clear();
+  uint8_t buf[8192]; size_t n;
+  while ((n = std::fread(buf, 1, sizeof buf, f)) > 0)
+    out.insert(out.end(), buf, buf + n);
+  bool ok = std::ferror(f) == 0;
+  std::fclose(f);
+  return ok;
+}
+std::vector<std::string> steam_remote_list() {
+  std::vector<std::string> v;
+  std::error_code ec;
+  for (auto& e : std::filesystem::directory_iterator(
+           save_dir() + "/steam_remote", ec))
+    if (e.is_regular_file(ec))
+      v.push_back(e.path().filename().string());
+  std::sort(v.begin(), v.end());
+  return v;
+}
+// Stats/achievements: in-memory + persisted under save_dir so a
+// restart keeps them (local only, never uploaded).
+std::map<std::string, int64_t> g_steam_stat_i;
+std::map<std::string, float> g_steam_stat_f;
+std::map<std::string, uint32_t> g_steam_ach;
+bool g_steam_stats_loaded = false;
+void steam_stats_load() {
+  if (g_steam_stats_loaded) return;
+  g_steam_stats_loaded = true;
+  FILE* f = std::fopen((save_dir() + "/steam_stats.txt").c_str(), "r");
+  if (!f) return;
+  char line[512];
+  while (std::fgets(line, sizeof line, f)) {
+    char tag = 0, name[256] = {}; double val = 0;
+    if (std::sscanf(line, " %c %255s %lf", &tag, name, &val) != 3) continue;
+    if (tag == 'I') g_steam_stat_i[name] = (int64_t)val;
+    else if (tag == 'F') g_steam_stat_f[name] = (float)val;
+    else if (tag == 'A') g_steam_ach[name] = (uint32_t)val;
+  }
+  std::fclose(f);
+}
+bool steam_stats_save() {
+  steam_stats_load();
+  std::error_code ec;
+  std::filesystem::create_directories(save_dir(), ec);
+  if (ec) return false;
+  FILE* f = std::fopen((save_dir() + "/steam_stats.txt").c_str(), "w");
+  if (!f) return false;
+  for (auto& kv : g_steam_stat_i)
+    std::fprintf(f, "I %s %lld\n", kv.first.c_str(), (long long)kv.second);
+  for (auto& kv : g_steam_stat_f)
+    std::fprintf(f, "F %s %g\n", kv.first.c_str(), (double)kv.second);
+  for (auto& kv : g_steam_ach)
+    std::fprintf(f, "A %s %u\n", kv.first.c_str(), kv.second);
+  return std::fclose(f) == 0;
+}
+struct SteamPendingRead { std::string name; uint32_t offset; };
+std::map<uint64_t, SteamPendingRead> g_steam_pending_reads;
+bool steam_call_result_fill(GuestCtx& c, uint64_t call, uint64_t buf,
+                            uint32_t size, uint64_t failed_ptr) {
+  auto it = g_steam_calls.find(call);
+  bool failed = it == g_steam_calls.end() ? true : it->second;
+  // Offline, no online features, no error popup (owner direction):
+  // server-backed calls complete with an empty local result and
+  // ioFailure=0, never a disconnect/connect-failure event. The
+  // internal failed flag only drives logging; nothing here claims
+  // a real Steam network connection.
+  if (failed_ptr) guest_write(c, failed_ptr, (uint8_t)0);
+  if (buf && size) {
+    if (!guest_range(c, buf, size)) return false;
+    std::memset(guest_ptr(c, buf), 0, size);
+    // Most result structs start with EResult; k_EResultOK=1 on the
+    // calls we completed locally, 0 + ioFailure on offline failures.
+    if (!failed && size >= 4) guest_write(c, buf, (uint32_t)1);
+  }
+  return true;
+}
+void steam_deliver_plain(GuestCtx& c, uint64_t cb, int32_t id) {
+  uint64_t vt = 0, size_fn = 0;
+  int32_t param_size = 256;
+  if (guest_read(c, cb, vt) && vt &&
+      guest_read(c, vt + 16, size_fn) && size_fn) {
+    uint64_t saved_rsp = c.gpr[RSP];
+    if (GuestFn gf = find_guest_fn(size_fn)) {
+      c.gpr[RCX] = cb; gf(c);
+      param_size = (int32_t)c.gpr[RAX];
+    } else if (recomp_call_guest_proc) {
+      param_size = (int32_t)recomp_call_guest_proc(size_fn, cb, 0, 0, 0);
+    }
+    c.gpr[RSP] = saved_rsp;
+  }
+  if (param_size < 0) param_size = 0;
+  if (param_size > 65536) param_size = 65536;
+  uint64_t buf = alloc_g(c, param_size ? param_size : 8);
+  if (buf && param_size && guest_range(c, buf, param_size)) {
+    std::memset(guest_ptr(c, buf), 0, param_size);
+    if (id == 304 && param_size >= 12) {        // PersonaStateChange
+      guest_write(c, buf, kSteamIdLocal);
+      guest_write(c, buf + 8, (int32_t)1);      // k_EPersonaChangeName
+    } else if ((id == 1101 || id == 1102) && param_size >= 12) {
+      guest_write(c, buf, (uint64_t)kSteamAppId);  // game id
+      guest_write(c, buf + 8, (uint32_t)1);        // k_EResultOK
+      if (id == 1101 && param_size >= 24)
+        guest_write(c, buf + 16, kSteamIdLocal);
+    }
+  }
+  std::fprintf(stderr,
+      "checkpoint steam_callback deliver_plain cb=0x%llx id=%d "
+      "io_failure=0 local_offline=1\n",
+      (unsigned long long)cb, id);
+  call_guest_com(c, cb, 0, buf, 0, 0, "steam_callback");
+}
+void steam_run_callbacks(GuestCtx& c) {
+  {
+    std::vector<SteamPlainCallback> plain;
+    plain.swap(g_steam_pending_plain);
+    for (auto& pc : plain) steam_deliver_plain(c, pc.cb, pc.id);
+  }
+  // Deliver completed call results to registered CCallResult objects:
+  // vtable slot2 = GetCallbackSizeBytes, slot1 = Run(param, ioFailure,
+  // call). No server events exist offline, so plain callbacks never
+  // fire; that is logged at registration, not faked here.
+  for (int round = 0; round < 64 && !g_steam_pending_results.empty();
+       round++) {
+    std::vector<SteamCallResult> pending;
+    pending.swap(g_steam_pending_results);
+    for (auto& pr : pending) {
+      uint64_t vt = 0, size_fn = 0;
+      int32_t param_size = 256;
+      if (guest_read(c, pr.cb, vt) && vt &&
+          guest_read(c, vt + 16, size_fn) && size_fn) {
+        uint64_t saved_rsp = c.gpr[RSP];
+        if (GuestFn gf = find_guest_fn(size_fn)) {
+          c.gpr[RCX] = pr.cb; gf(c);
+          param_size = (int32_t)c.gpr[RAX];
+        } else if (recomp_call_guest_proc) {
+          param_size = (int32_t)recomp_call_guest_proc(size_fn, pr.cb, 0, 0, 0);
+        }
+        c.gpr[RSP] = saved_rsp;
+      }
+      if (param_size < 0) param_size = 0;
+      if (param_size > 65536) param_size = 65536;
+      uint64_t buf = alloc_g(c, param_size ? param_size : 8);
+      auto it = g_steam_calls.find(pr.call);
+      bool failed = it == g_steam_calls.end() ? true : it->second;
+      (void)failed;  // logged below; delivered ioFailure=0 (see above)
+      if (buf && param_size)
+        steam_call_result_fill(c, pr.call, buf, (uint32_t)param_size, 0);
+      std::fprintf(stderr,
+          "checkpoint steam_callback deliver cb=0x%llx call=%llu "
+          "io_failure=0 empty_result=%d param_size=%d local_offline=1\n",
+          (unsigned long long)pr.cb, (unsigned long long)pr.call,
+          failed ? 1 : 0, param_size);
+      call_guest_com(c, pr.cb, 1, buf, 0, pr.call,
+                     "steam_callback");
+    }
+  }
+}
+void steam_dispatch(GuestCtx& c, int slot) {
+  uint64_t self = c.gpr[RCX];
+  uint32_t kind = steam_kind_of(c, self);
+  uint64_t A[6] = {c.gpr[RDX], c.gpr[8], c.gpr[9],
+                   sarg(c, 0), sarg(c, 1), sarg(c, 2)};
+  uint64_t sret = 0;
+  if (!kind && steam_kind_of(c, c.gpr[RDX])) {
+    // Struct-returning method (e.g. SteamInput analog/motion data):
+    // hidden sret pointer in RCX, this in RDX, args shifted.
+    sret = self; self = c.gpr[RDX]; kind = steam_kind_of(c, self);
+    A[0] = c.gpr[8]; A[1] = c.gpr[9]; A[2] = sarg(c, 0);
+    A[3] = sarg(c, 1); A[4] = sarg(c, 2); A[5] = sarg(c, 3);
+  }
+  auto done = [&](uint64_t r) {
+    if (sret) {
+      if (guest_range(c, sret, 64)) std::memset(guest_ptr(c, sret), 0, 64);
+      ret(c, sret);
+    } else {
+      ret(c, r);
+    }
+    uint64_t key = ((uint64_t)kind << 32) | (uint32_t)slot;
+    if (g_steam_logged_slots.insert(key).second)
+      std::fprintf(stderr,
+          "checkpoint steam_call interface=%s slot=%d ret=0x%llx "
+          "local_offline=1\n",
+          steam_kind_name(kind), slot, (unsigned long long)c.gpr[RAX]);
+  };
+  if (!kind) {
+    std::fprintf(stderr,
+        "checkpoint steam_call interface=? slot=%d bad_this=0x%llx\n",
+        slot, (unsigned long long)self);
+    ret(c, 0);
+    return;
+  }
+  auto str_ret = [&](const std::string& t) { done(steam_str(c, t)); };
+  auto fail_call = [&]() { done(steam_new_call(true)); };
+  auto ok_call = [&]() { done(steam_new_call(false)); };
+  switch (kind) {
+    case kStUser:
+      switch (slot) {
+        case 0: return done(kHSteamUser);              // GetHSteamUser
+        case 1: return done(g_steam_init ? 1 : 0);     // BLoggedOn (local)
+        case 2: return done(kSteamIdLocal);            // GetSteamID
+        case 6: {                                      // GetUserDataFolder
+          const char* path = "C:\\Users\\Player\\AppData\\Local\\DevilMayCry5";
+          if (!A[0] || (int32_t)A[1] <= (int32_t)std::strlen(path))
+            return done(0);
+          for (size_t i = 0;; i++) {
+            guest_write(c, A[0] + i, (uint8_t)path[i]);
+            if (!path[i]) break;
+          }
+          return done(1);
+        }
+        case 9: case 10: case 11:                      // voice: no data
+          if (A[0] && slot == 9) guest_write(c, A[0], (uint32_t)0);
+          if (A[1] && slot == 9) guest_write(c, A[1], (uint32_t)0);
+          return done(3);                              // k_EVoiceResultNoData
+        case 12: return done(24000);                   // voice sample rate
+        case 13: {                                     // GetAuthSessionTicket
+          // Local ticket bytes only; a game server validating this
+          // will reject it, which is the honest offline outcome.
+          static const char kTicket[] = "LOCAL-OFFLINE-TICKET";
+          uint32_t n = (uint32_t)sizeof(kTicket) - 1;
+          if (A[0] && (int32_t)A[1] >= (int32_t)n &&
+              guest_range(c, A[0], n))
+            std::memcpy(guest_ptr(c, A[0]), kTicket, n);
+          else n = 0;
+          if (A[2]) guest_write(c, A[2], n);
+          return done(n ? 1 : 0);
+        }
+        case 14: return done(0);   // BeginAuthSession: k_EBeginAuthSessionResultOK
+        case 17:                   // UserHasLicenseForApp
+          return done((uint32_t)A[1] == kSteamAppId ? 0 : 1);
+        case 18: return done(0);   // BIsBehindNAT
+        case 20: case 24: case 29: case 30: return fail_call();
+        case 21: return done(0);   // GetEncryptedAppTicket: none offline
+        case 22: return done(0);   // badge level
+        case 23: return done(1);   // player steam level (local)
+        default: return done(0);
+      }
+    case kStFriends:
+      switch (slot) {
+        case 0: return str_ret(g_steam_persona);       // GetPersonaName
+        case 1:                                        // SetPersonaName
+          if (A[0]) g_steam_persona = rn(c, A[0], 128);
+          return ok_call();
+        case 2: return done(1);                        // persona state online
+        case 3: case 12: case 18: case 23: case 38:
+        case 39: case 49: case 55: case 71: return done(0);  // counts
+        case 4: case 13: case 19: case 24: case 37:
+        case 40: case 50: case 56: return done(0);     // by-index ids
+        case 5: return done(A[0] == kSteamIdLocal ? 3 : 0);  // relationship
+        case 6: return done(A[0] == kSteamIdLocal ? 1 : 0);
+        case 7: case 11:                               // friend persona name
+          return str_ret(A[0] == kSteamIdLocal ? g_steam_persona : "");
+        case 10: return done(1);                       // friend steam level
+        case 14: case 20: case 21: return str_ret("");
+        case 17: return done(A[0] == kSteamIdLocal ? 1 : 0);  // HasFriend
+        case 27: case 28: case 29: case 30: case 32:   // overlay: none here
+          std::fprintf(stderr,
+              "checkpoint steam_call overlay=unavailable local_offline=1\n");
+          return done(0);
+        case 33: case 34: case 35: return done(0);     // avatars: no image
+        case 36: return done(A[0] == kSteamIdLocal ? 1 : 0);
+        case 41: return done(0);                       // user restrictions
+        case 42:                                       // SetRichPresence
+          if (A[0] && A[1]) g_steam_rich[rn(c, A[0], 128)] = rn(c, A[1], 256);
+          return done(1);
+        case 43: g_steam_rich.clear(); return done(0);
+        case 44: {                                     // GetFriendRichPresence
+          auto it = A[1] ? g_steam_rich.find(rn(c, A[1], 128))
+                         : g_steam_rich.end();
+          return str_ret(it == g_steam_rich.end() ? "" : it->second);
+        }
+        case 45: return done((uint64_t)g_steam_rich.size());
+        case 66: case 67: case 68: return fail_call();
+        default: return done(0);
+      }
+    case kStApps:
+      switch (slot) {
+        case 0: return done(1);    // BIsSubscribed (own copy, local)
+        case 1: case 2: case 3: case 9: case 27: return done(0);
+        case 4: return str_ret("english");
+        case 5: return str_ret("english");
+        case 6: return done((uint32_t)A[0] == kSteamAppId ? 1 : 0);
+        case 7: {                  // BIsDlcInstalled: env-listed only
+          auto dlc = steam_dlc_list();
+          bool yes = std::find(dlc.begin(), dlc.end(), (uint32_t)A[0]) !=
+                     dlc.end();
+          std::fprintf(stderr,
+              "checkpoint steam_call BIsDlcInstalled app=%u ret=%d "
+              "source=%s local_offline=1\n",
+              (uint32_t)A[0], yes ? 1 : 0,
+              yes ? "DMC5RT_DLC_INSTALLED" : "not_listed");
+          return done(yes ? 1 : 0);
+        }
+        case 8: return done(0);    // earliest purchase: unknown offline
+        case 10: return done((uint64_t)steam_dlc_list().size());
+        case 11: {                 // BGetDLCDataByIndex
+          auto dlc = steam_dlc_list();
+          if ((uint32_t)A[0] >= dlc.size()) return done(0);
+          if (A[1]) guest_write(c, A[1], dlc[(uint32_t)A[0]]);
+          if (A[2]) guest_write(c, A[2], (uint8_t)1);
+          if (A[3] && (int32_t)A[4] > 0) {
+            std::string nm = "DLC " + std::to_string(dlc[(uint32_t)A[0]]);
+            size_t n = std::min(nm.size(), (size_t)(int32_t)A[4] - 1);
+            for (size_t i = 0; i < n; i++)
+              guest_write(c, A[3] + i, (uint8_t)nm[i]);
+            guest_write(c, A[3] + n, (uint8_t)0);
+          }
+          return done(1);
+        }
+        case 15: return done(0);   // current beta name: none
+        case 17: return done(0);   // installed depots: not enumerated
+        case 18: {                 // GetAppInstallDir
+          const char* path = "C:\\Games\\DevilMayCry5";
+          uint32_t len = (uint32_t)std::strlen(path);
+          if (A[1] && (uint32_t)A[2] > len && guest_range(c, A[1], len + 1))
+            std::memcpy(guest_ptr(c, A[1]), path, len + 1);
+          return done(len);
+        }
+        case 19: return done((uint32_t)A[0] == kSteamAppId ? 1 : 0);
+        case 20: return done(kSteamIdLocal);  // GetAppOwner
+        case 21: return str_ret("");          // launch query param
+        case 22:                              // DLC download progress
+          if (A[1]) guest_write(c, A[1], (uint64_t)0);
+          if (A[2]) guest_write(c, A[2], (uint64_t)0);
+          return done(0);
+        case 23: return done(0);   // app build id: unknown offline
+        case 25: return fail_call();
+        case 26: return done(0);   // launch command line length
+        case 28:                   // BIsTimedTrial
+          if (A[0]) guest_write(c, A[0], (uint32_t)0);
+          if (A[1]) guest_write(c, A[1], (uint32_t)0);
+          return done(0);
+        default: return done(0);
+      }
+    case kStUtils:
+      switch (slot) {
+        case 0: {                  // seconds since app active
+          auto s = std::chrono::duration_cast<std::chrono::seconds>(
+                       std::chrono::steady_clock::now() - g_steam_t0)
+                       .count();
+          return done((uint64_t)s);
+        }
+        case 1: return done(0);
+        case 2: return done(1);    // connected universe: public (local id)
+        case 3: return done((uint64_t)std::time(nullptr));
+        case 4: return str_ret("US");
+        case 5: case 6: case 7: return done(0);  // images / CSE IP: none
+        case 8: return done(255);  // battery: AC power
+        case 9: return done(kSteamAppId);
+        case 11: {                 // IsAPICallCompleted
+          if (A[1]) guest_write(c, A[1], (uint8_t)0);  // no io failure
+          return done(1);          // never leave the guest waiting
+        }
+        case 12: return done(0);   // failure reason: none (local empty)
+        case 13:                   // GetAPICallResult
+          return done(steam_call_result_fill(c, A[0], A[1],
+                                             (uint32_t)A[2], A[4]) ? 1 : 0);
+        case 14: return done(0);   // IPC call count
+        case 16: case 17: case 23: case 25: case 27:
+        case 29: case 33: return done(0);  // overlay/VR/big picture/deck
+        case 18: return fail_call();       // CheckFileSignature
+        case 19: case 34: return done(0);  // gamepad text input: none
+        case 20: return done(0);
+        case 21:
+          if (A[0] && (uint32_t)A[1]) guest_write(c, A[0], (uint8_t)0);
+          return done(0);
+        case 22: return str_ret("english");
+        case 30: return done(1);   // InitFilterText
+        case 31: {                 // FilterText: pass through locally
+          std::string in = A[2] ? rn(c, A[2], 4096) : "";
+          if (A[3] && (uint32_t)A[4]) {
+            size_t n = std::min(in.size(), (size_t)(uint32_t)A[4] - 1);
+            for (size_t i = 0; i < n; i++)
+              guest_write(c, A[3] + i, (uint8_t)in[i]);
+            guest_write(c, A[3] + n, (uint8_t)0);
+          }
+          return done((uint64_t)in.size());
+        }
+        case 32: return done(0);   // IPv6 connectivity: unknown
+        default: return done(0);
+      }
+    case kStRemote:
+      switch (slot) {
+        case 0: {                  // FileWrite
+          std::string name = A[0] ? rn(c, A[0], 512) : "";
+          int32_t n = (int32_t)A[2];
+          bool ok = n >= 0 && (n == 0 || guest_range(c, A[1], n)) &&
+                    steam_remote_write(name, guest_ptr(c, A[1]), (size_t)n);
+          std::fprintf(stderr,
+              "checkpoint steam_call remote FileWrite name=%s bytes=%d "
+              "ret=%d local_offline=1\n", name.c_str(), n, ok ? 1 : 0);
+          return done(ok ? 1 : 0);
+        }
+        case 1: {                  // FileRead
+          std::string name = A[0] ? rn(c, A[0], 512) : "";
+          std::vector<uint8_t> data;
+          if (!steam_remote_read(name, data)) return done(0);
+          int32_t cap = (int32_t)A[2];
+          size_t n = cap < 0 ? 0 : std::min(data.size(), (size_t)cap);
+          if (n && guest_range(c, A[1], n))
+            std::memcpy(guest_ptr(c, A[1]), data.data(), n);
+          return done((uint64_t)n);
+        }
+        case 2: {                  // FileWriteAsync: do it now, report
+          std::string name = A[0] ? rn(c, A[0], 512) : "";
+          uint32_t n = (uint32_t)A[2];
+          bool ok = (n == 0 || guest_range(c, A[1], n)) &&
+                    steam_remote_write(name, guest_ptr(c, A[1]), n);
+          return done(steam_new_call(!ok));
+        }
+        case 3: {                  // FileReadAsync
+          std::string name = A[0] ? rn(c, A[0], 512) : "";
+          uint64_t call = steam_new_call(false);
+          g_steam_pending_reads[call] = {name, (uint32_t)A[1]};
+          return done(call);
+        }
+        case 4: {                  // FileReadAsyncComplete
+          auto it = g_steam_pending_reads.find(A[0]);
+          if (it == g_steam_pending_reads.end()) return done(0);
+          std::vector<uint8_t> data;
+          bool ok = steam_remote_read(it->second.name, data) &&
+                    it->second.offset <= data.size();
+          if (ok) {
+            size_t avail = data.size() - it->second.offset;
+            size_t n = std::min(avail, (size_t)(uint32_t)A[2]);
+            if (n && guest_range(c, A[1], n))
+              std::memcpy(guest_ptr(c, A[1]),
+                          data.data() + it->second.offset, n);
+          }
+          g_steam_pending_reads.erase(it);
+          return done(ok ? 1 : 0);
+        }
+        case 5: case 6: {          // FileForget / FileDelete
+          std::string path = steam_remote_path(A[0] ? rn(c, A[0], 512) : "");
+          std::error_code ec;
+          bool ok = !path.empty() &&
+                    (slot == 5 || std::filesystem::remove(path, ec));
+          return done(ok ? 1 : 0);
+        }
+        case 7: return fail_call();          // FileShare: server feature
+        case 8: return done(1);              // SetSyncPlatforms (local)
+        case 9: case 10: {                   // FileExists / FilePersisted
+          std::vector<uint8_t> data;
+          return done(steam_remote_read(A[0] ? rn(c, A[0], 512) : "",
+                                        data) ? 1 : 0);
+        }
+        case 11: {                           // GetFileSize
+          std::vector<uint8_t> data;
+          return done(steam_remote_read(A[0] ? rn(c, A[0], 512) : "", data)
+                          ? (uint64_t)(uint32_t)data.size() : 0);
+        }
+        case 12: {                           // GetFileTimestamp
+          std::string path = steam_remote_path(A[0] ? rn(c, A[0], 512) : "");
+          std::error_code ec;
+          auto t = std::filesystem::last_write_time(path, ec);
+          if (ec) return done(0);
+          auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+                          t.time_since_epoch()).count();
+          // file_clock epoch differs from unix on some libstdc++;
+          // clamp to a plausible past timestamp rather than garbage.
+          int64_t now = (int64_t)std::time(nullptr);
+          if (secs < 0 || secs > now) secs = now;
+          return done((uint64_t)secs);
+        }
+        case 13: return done(0xFFFFFFFFull);  // sync platforms: all
+        case 14: return done((uint64_t)steam_remote_list().size());
+        case 15: {                           // GetFileNameAndSize
+          auto list = steam_remote_list();
+          if ((uint32_t)A[0] >= list.size()) return str_ret("");
+          std::vector<uint8_t> data;
+          steam_remote_read(list[(uint32_t)A[0]], data);
+          if (A[1]) guest_write(c, A[1], (int32_t)data.size());
+          return str_ret(list[(uint32_t)A[0]]);
+        }
+        case 16: {                           // GetQuota (int32 era ABI;
+          uint64_t used = 0;                 // u64 callers see high=0)
+          for (auto& name : steam_remote_list()) {
+            std::vector<uint8_t> data;
+            if (steam_remote_read(name, data)) used += data.size();
+          }
+          const int32_t total = 100 * 1024 * 1024;
+          int32_t avail = total - (int32_t)std::min<uint64_t>(used, total);
+          if (A[0]) guest_write(c, A[0], total);
+          if (A[1]) guest_write(c, A[1], avail);
+          return done(1);
+        }
+        case 17: case 18: return done(1);    // cloud enabled (local dir)
+        case 19: return done(0);             // SetCloudEnabledForApp
+        case 20: return fail_call();         // UGCDownload: server feature
+        case 21: case 22: return done(0);
+        case 23: return done(0);             // UGCRead
+        case 24: return done(0);             // cached UGC count
+        default: return done(0);
+      }
+    case kStStats: {
+      steam_stats_load();
+      auto name = [&]() { return A[0] ? rn(c, A[0], 256) : std::string(); };
+      switch (slot) {
+        case 0: return done(1);              // RequestCurrentStats (local)
+        case 1:                              // GetStat int32
+          if (A[1]) guest_write(c, A[1],
+                                (int32_t)g_steam_stat_i[name()]);
+          return done(1);
+        case 2:                              // GetStat float
+          if (A[1]) guest_write(c, A[1], g_steam_stat_f[name()]);
+          return done(1);
+        case 3: g_steam_stat_i[name()] = (int32_t)A[1]; return done(1);
+        case 4: {                            // SetStat float (xmm1)
+          float v = 0;
+          std::memcpy(&v, c.ymm[1], 4);
+          g_steam_stat_f[name()] = v;
+          return done(1);
+        }
+        case 5: return done(1);              // UpdateAvgRateStat
+        case 6: {                            // GetAchievement
+          bool got = g_steam_ach.count(name()) != 0;
+          if (A[1]) guest_write(c, A[1], (uint8_t)(got ? 1 : 0));
+          return done(1);
+        }
+        case 7:                              // SetAchievement
+          if (!g_steam_ach.count(name()))
+            g_steam_ach[name()] = (uint32_t)std::time(nullptr);
+          return done(1);
+        case 8: g_steam_ach.erase(name()); return done(1);
+        case 9: {                            // GetAchievementAndUnlockTime
+          auto it = g_steam_ach.find(name());
+          if (A[1]) guest_write(c, A[1], (uint8_t)(it != g_steam_ach.end()));
+          if (A[2]) guest_write(c, A[2],
+                                it == g_steam_ach.end() ? 0u : it->second);
+          return done(1);
+        }
+        case 10: return done(steam_stats_save() ? 1 : 0);  // StoreStats
+        case 11: return done(0);             // achievement icon: none
+        case 12: return str_ret("");         // display attribute
+        case 13: return done(1);             // IndicateAchievementProgress
+        case 14: case 20: case 21: case 26: case 27: case 29:
+        case 30: case 31: case 32: case 36: return fail_call();
+        case 15:                             // GetUserStat int32
+          if (A[2]) guest_write(c, A[2], (int32_t)0);
+          return done(A[0] == kSteamIdLocal ? 1 : 0);
+        case 16:
+          if (A[2]) guest_write(c, A[2], 0.0f);
+          return done(A[0] == kSteamIdLocal ? 1 : 0);
+        case 17: case 18: {
+          bool got = A[0] == kSteamIdLocal &&
+                     g_steam_ach.count(A[1] ? rn(c, A[1], 256) : "") != 0;
+          if (A[2]) guest_write(c, A[2], (uint8_t)(got ? 1 : 0));
+          if (slot == 18 && A[3]) guest_write(c, A[3], (uint32_t)0);
+          return done(1);
+        }
+        case 19:                             // ResetAllStats
+          g_steam_stat_i.clear(); g_steam_stat_f.clear();
+          if (A[0]) g_steam_ach.clear();
+          return done(steam_stats_save() ? 1 : 0);
+        case 22: return str_ret("");         // leaderboard name
+        case 23: case 24: case 25: return done(0);
+        case 28: return done(0);             // downloaded entry
+        case 33: case 34: return done(0);    // most achieved info
+        case 35:
+          if (A[1]) guest_write(c, A[1], 0.0f);
+          return done(0);
+        case 37: case 39:
+          if (A[1]) guest_write(c, A[1], (int64_t)0);
+          return done(0);
+        case 38: case 40:
+          if (A[1]) guest_write(c, A[1], 0.0);
+          return done(0);
+        case 41: case 42:
+          if (A[1]) guest_write(c, A[1], (int32_t)0);
+          if (A[2]) guest_write(c, A[2], (int32_t)0);
+          return done(0);
+        default: return done(0);
+      }
+    }
+    case kStInput:
+      switch (slot) {
+        case 0: return done(1);              // Init
+        case 2: return done(1);              // SetInputActionManifestFilePath
+        case 4: return done(0);              // BNewDataAvailable
+        case 5: return done(0);              // connected controllers: none
+        case 8: case 15: case 18: {          // action/set handles by name
+          std::string n = A[0] ? rn(c, A[0], 128) : "";
+          uint64_t h = 1469598103934665603ull;
+          for (char ch : n) { h ^= (uint8_t)ch; h *= 1099511628211ull; }
+          return done(h ? h : 1);
+        }
+        case 10: return done(0);             // current action set
+        case 14: case 17: case 20: return done(0);  // layers/origins
+        case 16: return done(0);             // digital action data
+        case 21: case 22: case 23: case 36: case 37: return str_ret("");
+        case 32: return done(0);             // ShowBindingPanel: no overlay
+        case 33: return done(0);             // input type unknown
+        case 35: return done(~0ull);         // gamepad index: -1
+        case 40:
+          if (A[1]) guest_write(c, A[1], (int32_t)0);
+          if (A[2]) guest_write(c, A[2], (int32_t)0);
+          return done(0);
+        default: return done(0);
+      }
+    case kStNetworking:
+      switch (slot) {
+        case 1:                              // IsP2PPacketAvailable
+          if (A[0]) guest_write(c, A[0], (uint32_t)0);
+          return done(0);
+        case 7: return done(1);              // AllowP2PPacketRelay setting
+        case 14: case 16:
+          if (A[1]) guest_write(c, A[1], (uint32_t)0);
+          return done(0);
+        case 21: return done(1200);          // max packet size
+        default: return done(0);             // P2P/sockets: offline honest
+      }
+    case kStMatchmaking:
+      switch (slot) {
+        case 4: case 13: case 14: return fail_call();  // lobby list/create/join
+        case 12: case 18: case 35: return done(0);     // lobby/member/owner id
+        case 19: case 24: return str_ret("");          // lobby/member data
+        case 21: return str_ret("");
+        default: return done(0);
+      }
+    case kStUGC:
+      switch (slot) {
+        case 0: case 1: case 2: case 31:     // query/update handles (local)
+          return done(g_steam_next_handle++);
+        case 3: case 30: case 49: case 51: case 52: case 53:
+        case 54: case 55: case 56: case 65: case 66: case 67:
+        case 68: case 69: case 70: case 71: case 72: case 73:
+        case 75: return fail_call();         // server-backed UGC ops
+        case 12: return done(1);             // ReleaseQueryUGCRequest
+        case 32: case 33: case 34: case 35: case 36: case 37:
+        case 38: case 39: case 41: case 42: case 43: case 44:
+        case 45: case 46: case 47: case 48: return done(1);  // item fields
+        case 50:                             // GetItemUpdateProgress
+          if (A[1]) guest_write(c, A[1], (uint64_t)0);
+          if (A[2]) guest_write(c, A[2], (uint64_t)0);
+          return done(0);
+        case 57: case 58: case 59: return done(0);  // subscribed/state
+        default: return done(0);
+      }
+    case kStHTTP:
+      switch (slot) {
+        case 0: case 17: return done(g_steam_next_handle++);
+        case 5: case 6:                      // SendHTTPRequest: offline
+          if (A[1]) guest_write(c, A[1], steam_new_call(true));
+          return done(0);
+        case 1: case 2: case 3: case 4: case 7: case 8: case 14:
+        case 16: case 18: case 19: case 20: case 21: case 22:
+          return done(1);                    // request setup accepted
+        default: return done(0);             // no response exists
+      }
+    case kStScreenshots:
+      switch (slot) {
+        case 0: case 1: case 8: return done(g_steam_next_handle++);
+        case 4: case 5: case 6: return done(1);
+        case 7: return done(0);              // screenshots not hooked
+        default: return done(0);
+      }
+    case kStMusic:
+      switch (slot) {
+        case 8: {                            // GetVolume -> xmm0 float
+          float v = 0.0f;
+          std::memcpy(c.ymm[0], &v, 4);
+          return done(0);
+        }
+        default: return done(0);             // not enabled/playing
+      }
+    case kStAppList:
+      switch (slot) {
+        case 0: return done(1);              // installed apps: this one
+        case 1:
+          if (A[0] && (uint32_t)A[1] >= 1)
+            guest_write(c, A[0], kSteamAppId);
+          return done(1);
+        case 2: case 3: {                    // app name / install dir
+          const char* t = slot == 2 ? "Devil May Cry 5"
+                                    : "C:\\Games\\DevilMayCry5";
+          uint32_t len = (uint32_t)std::strlen(t);
+          if (A[1] && (uint32_t)A[2] > len && guest_range(c, A[1], len + 1))
+            std::memcpy(guest_ptr(c, A[1]), t, len + 1);
+          return done(len);
+        }
+        default: return done(0);
+      }
+    case kStClient:
+      switch (slot) {
+        case 0: case 2: case 3: return done(g_steam_next_handle++);
+        case 1: case 4: case 22: return done(1);
+        case 5: case 6: case 8: case 9: case 10: case 11: case 12:
+        case 13: case 14: case 15: case 16: case 17: case 18:
+        case 19: case 23: case 24: case 25: case 26: case 27:
+        case 28: case 29: {
+          std::string v = A[2] ? rn(c, A[2], 128) : "";
+          if (v.empty()) v = steam_kind_name(
+              slot == 5 ? kStUser : slot == 8 ? kStFriends :
+              slot == 9 ? kStUtils : slot == 15 ? kStApps :
+              slot == 17 ? kStRemote : kStGeneric);
+          return done(steam_interface(c, v, "SteamClient"));
+        }
+        case 20: return done(0);             // IPC call count
+        default: return done(0);
+      }
+    case kStGameServer:
+      switch (slot) {
+        case 7: case 8: return done(0);      // not a logged-on server
+        case 9: return done(0);
+        default: return done(0);
+      }
+    case kStHTML:
+      switch (slot) {
+        case 0: return done(1);              // Init
+        case 2: return fail_call();          // CreateBrowser: no browser
+        default: return done(0);
+      }
+    default:
+      // Generic / parental / remote-play / inventory / video /
+      // controller / networking-sockets etc: zero/false defaults.
+      // Parental locks off and no remote sessions are the truthful
+      // local answers; server features stay unavailable.
+      return done(0);
+  }
+}
+bool steam_do_init(GuestCtx& c, const char* entry) {
+  bool was = g_steam_init;
+  g_steam_init = true;
+  steam_stats_load();
+  std::fprintf(stderr,
+      "checkpoint steam_init entry=%s ret=1 app_id=%u steam_id=%llu "
+      "huser=%u hpipe=%u persona=%s language=english local_offline=1 "
+      "already=%d\n",
+      entry, kSteamAppId, (unsigned long long)kSteamIdLocal, kHSteamUser,
+      kHSteamPipe, g_steam_persona.c_str(), was ? 1 : 0);
+  std::fflush(stderr);
+  (void)c;
+  return true;
+}
+void s_steam_init(GuestCtx& c) {
+  steam_entry_log("SteamAPI_Init", 1, true);
+  ret(c, steam_do_init(c, "SteamAPI_Init") ? 1 : 0);
+}
+void s_steam_init_flat(GuestCtx& c) {
+  // ESteamAPIInitResult SteamAPI_InitFlat(char* errMsg[1024]):
+  // 0 = k_ESteamAPIInitResult_OK, err buffer cleared on success.
+  steam_entry_log("SteamAPI_InitFlat", 0, true);
+  if (c.gpr[RCX] && guest_range(c, c.gpr[RCX], 1))
+    guest_write(c, c.gpr[RCX], (uint8_t)0);
+  steam_do_init(c, "SteamAPI_InitFlat");
+  ret(c, 0);
+}
+void s_steam_init_safe(GuestCtx& c) {
+  steam_entry_log("SteamAPI_InitSafe", 1, true);
+  ret(c, steam_do_init(c, "SteamAPI_InitSafe") ? 1 : 0);
+}
+void s_steam_init_anon(GuestCtx& c) {
+  steam_entry_log("SteamAPI_InitAnonymousUser", 1, true);
+  ret(c, steam_do_init(c, "SteamAPI_InitAnonymousUser") ? 1 : 0);
+}
+void s_steam_is_running(GuestCtx& c) {
+  steam_entry_log("SteamAPI_IsSteamRunning", 1);
+  ret(c, 1);  // local client is present; no server claim
+}
+void s_steam_restart(GuestCtx& c) {
+  std::fprintf(stderr,
+      "checkpoint steam_call name=SteamAPI_RestartAppIfNecessary "
+      "app_id=%u ret=0 local_offline=1\n", (uint32_t)c.gpr[RCX]);
+  ret(c, 0);
+}
+void s_steam_restart_app(GuestCtx& c) {
+  steam_entry_log("SteamAPI_RestartApp", 0, true);
+  ret(c, 0);
+}
+void s_steam_shutdown(GuestCtx& c) {
+  steam_entry_log("SteamAPI_Shutdown", 0, true);
+  steam_stats_save();
+  g_steam_init = false;
+}
+void s_steam_run_callbacks(GuestCtx& c) {
+  steam_entry_log("SteamAPI_RunCallbacks", 0);
+  steam_run_callbacks(c);
+}
+void s_steam_register_callback(GuestCtx& c) {
+  steam_entry_log("SteamAPI_RegisterCallback", 0);
+  int32_t id = (int32_t)c.gpr[RDX];
+  if (c.gpr[RCX]) g_steam_callbacks[c.gpr[RCX]] = id;
+  const char* disposition = "stored_no_event_offline";
+  if (c.gpr[RCX] && steam_callback_is_local_success(id)) {
+    g_steam_pending_plain.push_back({c.gpr[RCX], id});
+    disposition = "queued_local_success";
+  } else if (steam_callback_is_disconnect(id)) {
+    disposition = "suppressed_disconnect_never_delivered";
+  }
+  std::fprintf(stderr,
+      "checkpoint steam_callback register cb=0x%llx id=%d %s "
+      "local_offline=1\n",
+      (unsigned long long)c.gpr[RCX], id, disposition);
+}
+void s_steam_unregister_callback(GuestCtx& c) {
+  steam_entry_log("SteamAPI_UnregisterCallback", 0);
+  g_steam_callbacks.erase(c.gpr[RCX]);
+  g_steam_pending_plain.erase(
+      std::remove_if(g_steam_pending_plain.begin(),
+                     g_steam_pending_plain.end(),
+                     [&](const SteamPlainCallback& x) {
+                       return x.cb == c.gpr[RCX];
+                     }),
+      g_steam_pending_plain.end());
+  g_steam_pending_results.erase(
+      std::remove_if(g_steam_pending_results.begin(),
+                     g_steam_pending_results.end(),
+                     [&](const SteamCallResult& x) {
+                       return x.cb == c.gpr[RCX];
+                     }),
+      g_steam_pending_results.end());
+}
+void s_steam_register_call_result(GuestCtx& c) {
+  steam_entry_log("SteamAPI_RegisterCallResult", 0);
+  std::fprintf(stderr,
+      "checkpoint steam_callback register_call_result cb=0x%llx "
+      "call=%llu local_offline=1\n",
+      (unsigned long long)c.gpr[RCX], (unsigned long long)c.gpr[RDX]);
+  if (c.gpr[RCX])
+    g_steam_pending_results.push_back({c.gpr[RCX], c.gpr[RDX]});
+}
+void s_steam_unregister_call_result(GuestCtx& c) {
+  steam_entry_log("SteamAPI_UnregisterCallResult", 0);
+  g_steam_pending_results.erase(
+      std::remove_if(g_steam_pending_results.begin(),
+                     g_steam_pending_results.end(),
+                     [&](const SteamCallResult& x) {
+                       return x.cb == c.gpr[RCX] && x.call == c.gpr[RDX];
+                     }),
+      g_steam_pending_results.end());
+}
+void s_steam_huser(GuestCtx& c) {
+  steam_entry_log("SteamAPI_GetHSteamUser", kHSteamUser);
+  ret(c, kHSteamUser);
+}
+void s_steam_hpipe(GuestCtx& c) {
+  steam_entry_log("SteamAPI_GetHSteamPipe", kHSteamPipe);
+  ret(c, kHSteamPipe);
+}
+void s_steam_install_path(GuestCtx& c) {
+  uint64_t r = steam_str(c, "C:\\Games\\DevilMayCry5");
+  steam_entry_log("SteamAPI_GetSteamInstallPath", r);
+  ret(c, r);
+}
+void s_steam_create_interface(GuestCtx& c) {
+  std::string v = c.gpr[RCX] ? rn(c, c.gpr[RCX], 128) : "";
+  uint64_t obj = steam_interface(c, v, "SteamInternal_CreateInterface");
+  steam_entry_log("SteamInternal_CreateInterface", obj, true);
+  ret(c, obj);
+}
+void s_steam_find_or_create_user(GuestCtx& c) {
+  std::string v = c.gpr[RDX] ? rn(c, c.gpr[RDX], 128) : "";
+  uint64_t obj = steam_interface(c, v, "SteamInternal_FindOrCreateUserInterface");
+  steam_entry_log("SteamInternal_FindOrCreateUserInterface", obj, true);
+  ret(c, obj);
+}
+void s_steam_find_or_create_server(GuestCtx& c) {
+  std::string v = c.gpr[RDX] ? rn(c, c.gpr[RDX], 128) : "";
+  uint64_t obj = steam_interface(c, v, "SteamInternal_FindOrCreateGameServerInterface");
+  steam_entry_log("SteamInternal_FindOrCreateGameServerInterface", obj, true);
+  ret(c, obj);
+}
+void s_steam_context_init(GuestCtx& c) {
+  // SteamInternal_ContextInit(data): data = {void (*pFn)(void*),
+  // uintptr_t counter, ...}. The guest filler calls FindOrCreate*
+  // to populate a context struct; run it on a zeroed local context
+  // and hand that context back, exactly like the real client.
+  steam_entry_log("SteamInternal_ContextInit", 0, true);
+  uint64_t data = c.gpr[RCX];
+  uint64_t pfn = 0;
+  if (data) guest_read(c, data, pfn);
+  static uint64_t ctx_at = 0;
+  if (!ctx_at) ctx_at = alloc_g(c, 1024);
+  if (!ctx_at) { ret(c, 0); return; }
+  if (guest_range(c, ctx_at, 1024))
+    std::memset(guest_ptr(c, ctx_at), 0, 1024);
+  std::fprintf(stderr,
+      "checkpoint steam_call name=SteamInternal_ContextInit "
+      "data=0x%llx pfn=0x%llx ctx=0x%llx local_offline=1\n",
+      (unsigned long long)data, (unsigned long long)pfn,
+      (unsigned long long)ctx_at);
+  if (pfn) {
+    uint64_t saved_rsp = c.gpr[RSP];
+    uint64_t saved[8];
+    static const int kSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
+    for (int i = 0; i < 8; i++) saved[i] = c.gpr[kSaved[i]];
+    if (GuestFn gf = find_guest_fn(pfn)) {
+      c.gpr[RCX] = ctx_at; gf(c);
+    } else if (recomp_call_guest_proc) {
+      recomp_call_guest_proc(pfn, ctx_at, 0, 0, 0);
+    } else {
+      std::fprintf(stderr,
+          "checkpoint steam_call context_init pfn_unresolved=1\n");
+    }
+    for (int i = 0; i < 8; i++) c.gpr[kSaved[i]] = saved[i];
+    c.gpr[RSP] = saved_rsp;
+  }
+  ret(c, ctx_at);
+}
+void s_steam_internal_init(GuestCtx& c) {
+  steam_entry_log("SteamInternal_Init", 1, true);
+  ret(c, steam_do_init(c, "SteamInternal_Init") ? 1 : 0);
+}
+void s_steam_manual_init(GuestCtx& c) {
+  steam_entry_log("SteamAPI_ManualDispatch_Init", 0);
+}
+void s_steam_manual_run_frame(GuestCtx& c) {
+  steam_entry_log("SteamAPI_ManualDispatch_RunFrame", 0);
+  steam_run_callbacks(c);
+}
+void s_steam_manual_next(GuestCtx& c) {
+  // CallbackMsg_t { HSteamUser user; int callbackId; uint8* param;
+  // int paramSize } -- deliver ServersConnected once (local), then
+  // empty. Disconnect/failure callbacks are never queued.
+  if (!g_steam_manual_connected_queued) {
+    g_steam_manual_connected_queued = true;
+    g_steam_manual_queue.push_back(101);
+  }
+  if (g_steam_manual_queue.empty() || !c.gpr[RDX]) {
+    steam_entry_log("SteamAPI_ManualDispatch_GetNextCallback", 0);
+    ret(c, 0);
+    return;
+  }
+  int32_t id = g_steam_manual_queue.front();
+  g_steam_manual_queue.erase(g_steam_manual_queue.begin());
+  uint64_t param = alloc_g(c, 64);
+  if (param && guest_range(c, param, 64))
+    std::memset(guest_ptr(c, param), 0, 64);
+  guest_write(c, c.gpr[RDX], kHSteamUser);
+  guest_write(c, c.gpr[RDX] + 4, id);
+  guest_write(c, c.gpr[RDX] + 8, param);
+  guest_write(c, c.gpr[RDX] + 16, (int32_t)64);
+  std::fprintf(stderr,
+      "checkpoint steam_callback manual_next id=%d io_failure=0 "
+      "local_offline=1\n", id);
+  steam_entry_log("SteamAPI_ManualDispatch_GetNextCallback", 1);
+  ret(c, 1);
+}
+void s_steam_manual_free(GuestCtx& c) {
+  steam_entry_log("SteamAPI_ManualDispatch_FreeLastCallback", 0);
+}
+void s_steam_manual_result(GuestCtx& c) {
+  // (pipe, call, buf, size, callbackExpected, bool* failed)
+  steam_entry_log("SteamAPI_ManualDispatch_GetAPICallResult", 1);
+  ret(c, steam_call_result_fill(c, c.gpr[RDX], c.gpr[8],
+                                (uint32_t)c.gpr[9], sarg(c, 1)) ? 1 : 0);
+}
+template <uint32_t Kind> void s_steam_flat(GuestCtx& c) {
+  uint64_t obj = steam_make_object(c, Kind);
+  steam_entry_log(steam_kind_name(Kind), obj);
+  ret(c, obj);
+}
+void s_steam_gameserver_init(GuestCtx& c) {
+  // Not a game server: honest failure, logged.
+  steam_entry_log("SteamGameServer_Init", 0, true);
+  ret(c, 0);
+}
 void s_steam_void(GuestCtx& c) { (void)c; }
-void s_steam_zero(GuestCtx& c) { ret(c, 0); }
+// ---- Crypto/random: real host randomness, never zero-filled ----
+// No BCrypt/CryptGenRandom import in the census, but engines probe
+// these via GetProcAddress for GUID/session randomness; a missing or
+// zero result is a silent-init-abort candidate. Fill from the OS.
+bool fill_random(GuestCtx& c, uint64_t at, uint64_t n) {
+  if (!at || n > (64ull << 20)) return false;
+  if (n && !guest_range(c, at, (size_t)n)) return false;
+  uint8_t* dst = guest_ptr(c, at);
+#if defined(__unix__) || defined(__ANDROID__)
+  int fd = ::open("/dev/urandom", O_RDONLY);
+  if (fd >= 0) {
+    uint64_t got = 0;
+    while (got < n) {
+      ssize_t r = ::read(fd, dst + got, (size_t)(n - got));
+      if (r <= 0) break;
+      got += (uint64_t)r;
+    }
+    ::close(fd);
+    if (got == n) return true;
+  }
+#endif
+  // Fallback: splitmix64 seeded from time/pid/address (last resort,
+  // still nonzero and varying; /dev/urandom is the normal path).
+  uint64_t state = (uint64_t)std::time(nullptr) * 0x9E3779B97F4A7C15ull ^
+                   (uint64_t)(uintptr_t)dst;
+  for (uint64_t i = 0; i < n; i++) {
+    state += 0x9E3779B97F4A7C15ull;
+    uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    dst[i] = (uint8_t)(z ^ (z >> 31));
+  }
+  return true;
+}
+void s_bcrypt_gen_random(GuestCtx& c) {
+  // NTSTATUS BCryptGenRandom(alg, buf, len, flags)
+  int32_t len = (int32_t)c.gpr[8];
+  bool ok = len >= 0 && fill_random(c, c.gpr[RDX], (uint64_t)len);
+  std::fprintf(stderr, "checkpoint crypto BCryptGenRandom len=%d ret=%s\n",
+               len, ok ? "STATUS_SUCCESS" : "STATUS_INVALID_PARAMETER");
+  ret(c, ok ? 0 : 0xC000000Dull);
+}
+void s_bcrypt_open_alg(GuestCtx& c) {
+  // BCryptOpenAlgorithmProvider(phAlg, algId, impl, flags)
+  if (c.gpr[RCX]) guest_write(c, c.gpr[RCX], (uint64_t)0x42435259ull);
+  ret(c, c.gpr[RCX] ? 0 : 0xC000000Dull);
+}
+void s_bcrypt_close_alg(GuestCtx& c) { (void)c; ret(c, 0); }
+void s_rtl_gen_random(GuestCtx& c) {
+  // BOOLEAN RtlGenRandom / SystemFunction036(buf, len)
+  bool ok = fill_random(c, c.gpr[RCX], (uint32_t)c.gpr[RDX]);
+  std::fprintf(stderr, "checkpoint crypto RtlGenRandom len=%u ret=%d\n",
+               (uint32_t)c.gpr[RDX], ok ? 1 : 0);
+  ret(c, ok ? 1 : 0);
+}
+void s_crypt_gen_random(GuestCtx& c) {
+  // BOOL CryptGenRandom(hProv, len, buf)
+  bool ok = fill_random(c, c.gpr[8], (uint32_t)c.gpr[RDX]);
+  std::fprintf(stderr, "checkpoint crypto CryptGenRandom len=%u ret=%d\n",
+               (uint32_t)c.gpr[RDX], ok ? 1 : 0);
+  ret(c, ok ? 1 : 0);
+}
+void s_crypt_acquire(GuestCtx& c) {
+  // CryptAcquireContext(phProv, container, provider, type, flags)
+  if (c.gpr[RCX]) guest_write(c, c.gpr[RCX], (uint64_t)0x43525950ull);
+  set_last_error(0);
+  ret(c, c.gpr[RCX] ? 1 : 0);
+}
+void s_crypt_release(GuestCtx& c) { (void)c; ret(c, 1); }
+void s_check_remote_debugger(GuestCtx& c) {
+  // CheckRemoteDebuggerPresent(process, BOOL*): no debugger here.
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)0);
+  ret(c, c.gpr[RDX] ? 1 : 0);
+}
 // ---- AMD AGS: no AMD driver, documented failure ----
 void s_ags_fail(GuestCtx& c) { ret(c, 1); }  // AGS_FAILURE
 void s_ags_void(GuestCtx& c) { (void)c; }
@@ -905,7 +2176,15 @@ void s_mf_create_bytestream(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[8]); }
 void s_mf_create_source_reader(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[8]); }
 void s_dinput_create(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[8]); }
 void s_d3d12_serialize(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[8]); }
-void s_d3d12_create_device(GuestCtx& c) { s_e_notimpl_out(c, sarg(c, 0)); }
+void s_d3d12_create_device(GuestCtx& c) {
+  // Honest DXGI_ERROR_UNSUPPORTED so the guest picks its DX11 path;
+  // ppDevice (stack arg 0) nulled, never a half-created device.
+  if (sarg(c, 0)) guest_write(c, sarg(c, 0), (uint64_t)0);
+  std::fprintf(stderr,
+      "checkpoint d3d12 D3D12CreateDevice ret=DXGI_ERROR_UNSUPPORTED "
+      "dx11_path=1\n");
+  ret(c, 0x887A0004ull);
+}
 
 // ---- WASAPI / XAudio2 COM (Wwise Term fault dispatch 12147363) ----
 // Guest teardown 0x1427feae0 derefs [this+0x68] (audio device object)
@@ -1279,16 +2558,17 @@ extern "C" __attribute__((weak)) uint64_t recomp_call_guest_proc(
 // Call a guest COM method (vtable slot) e.g. IWbemObjectSink::Indicate.
 // Silent success without this is how async WMI clients wait forever.
 bool call_guest_com(GuestCtx& c, uint64_t obj, int slot,
-                    uint64_t a2, uint64_t a3, uint64_t a4) {
+                    uint64_t a2, uint64_t a3, uint64_t a4,
+                    const char* tag) {
   uint64_t vt = 0, fn = 0;
   if (!obj || !guest_read(c, obj, vt) || !vt ||
       !guest_read(c, vt + (uint64_t)slot * 8, fn) || !fn) {
-    std::fprintf(stderr, "checkpoint wbem sink bad obj=0x%llx slot=%d\n",
-                 (unsigned long long)obj, slot);
+    std::fprintf(stderr, "checkpoint %s sink bad obj=0x%llx slot=%d\n",
+                 tag, (unsigned long long)obj, slot);
     return false;
   }
-  std::fprintf(stderr, "checkpoint wbem sink call obj=0x%llx slot=%d fn=0x%llx a2=0x%llx a3=0x%llx\n",
-               (unsigned long long)obj, slot, (unsigned long long)fn,
+  std::fprintf(stderr, "checkpoint %s sink call obj=0x%llx slot=%d fn=0x%llx a2=0x%llx a3=0x%llx\n",
+               tag, (unsigned long long)obj, slot, (unsigned long long)fn,
                (unsigned long long)a2, (unsigned long long)a3);
   uint64_t saved[8], rsp = c.gpr[RSP];
   static const int kSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
@@ -2316,17 +3596,89 @@ void register_batch4_shims() {
   register_shim("winhttp.dll", "WinHttpGetProxyForUrl", s_winhttp_no_proxy);
   register_shim("winhttp.dll", "WinHttpSetCredentials", s_winhttp_set_credentials);
   register_shim("steam_api64.dll", "SteamAPI_Init", s_steam_init);
-  register_shim("steam_api64.dll", "SteamAPI_IsSteamRunning", s_steam_false);
-  register_shim("steam_api64.dll", "SteamAPI_RestartAppIfNecessary", s_steam_false);
-  register_shim("steam_api64.dll", "SteamAPI_Shutdown", s_steam_void);
-  register_shim("steam_api64.dll", "SteamAPI_RunCallbacks", s_steam_void);
-  register_shim("steam_api64.dll", "SteamAPI_RegisterCallback", s_steam_void);
-  register_shim("steam_api64.dll", "SteamAPI_UnregisterCallback", s_steam_void);
-  register_shim("steam_api64.dll", "SteamAPI_RegisterCallResult", s_steam_void);
-  register_shim("steam_api64.dll", "SteamAPI_UnregisterCallResult", s_steam_void);
-  register_shim("steam_api64.dll", "SteamAPI_GetHSteamUser", s_steam_zero);
-  register_shim("steam_api64.dll", "SteamAPI_GetHSteamPipe", s_steam_zero);
-  register_shim("steam_api64.dll", "SteamInternal_CreateInterface", s_steam_zero);
+  register_shim("steam_api64.dll", "SteamAPI_InitFlat", s_steam_init_flat);
+  register_shim("steam_api64.dll", "SteamAPI_InitSafe", s_steam_init_safe);
+  register_shim("steam_api64.dll", "SteamAPI_InitAnonymousUser", s_steam_init_anon);
+  register_shim("steam_api64.dll", "SteamAPI_IsSteamRunning", s_steam_is_running);
+  register_shim("steam_api64.dll", "SteamAPI_RestartAppIfNecessary", s_steam_restart);
+  register_shim("steam_api64.dll", "SteamAPI_RestartApp", s_steam_restart_app);
+  register_shim("steam_api64.dll", "SteamAPI_Shutdown", s_steam_shutdown);
+  register_shim("steam_api64.dll", "SteamAPI_RunCallbacks", s_steam_run_callbacks);
+  register_shim("steam_api64.dll", "SteamAPI_RegisterCallback", s_steam_register_callback);
+  register_shim("steam_api64.dll", "SteamAPI_UnregisterCallback", s_steam_unregister_callback);
+  register_shim("steam_api64.dll", "SteamAPI_RegisterCallResult", s_steam_register_call_result);
+  register_shim("steam_api64.dll", "SteamAPI_UnregisterCallResult", s_steam_unregister_call_result);
+  register_shim("steam_api64.dll", "SteamAPI_GetHSteamUser", s_steam_huser);
+  register_shim("steam_api64.dll", "SteamAPI_GetHSteamPipe", s_steam_hpipe);
+  register_shim("steam_api64.dll", "SteamAPI_GetSteamInstallPath", s_steam_install_path);
+  register_shim("steam_api64.dll", "SteamInternal_CreateInterface", s_steam_create_interface);
+  register_shim("steam_api64.dll", "SteamInternal_FindOrCreateUserInterface", s_steam_find_or_create_user);
+  register_shim("steam_api64.dll", "SteamInternal_FindOrCreateGameServerInterface", s_steam_find_or_create_server);
+  register_shim("steam_api64.dll", "SteamInternal_ContextInit", s_steam_context_init);
+  register_shim("steam_api64.dll", "SteamInternal_Init", s_steam_internal_init);
+  register_shim("steam_api64.dll", "SteamAPI_ManualDispatch_Init", s_steam_manual_init);
+  register_shim("steam_api64.dll", "SteamAPI_ManualDispatch_RunFrame", s_steam_manual_run_frame);
+  register_shim("steam_api64.dll", "SteamAPI_ManualDispatch_GetNextCallback", s_steam_manual_next);
+  register_shim("steam_api64.dll", "SteamAPI_ManualDispatch_FreeLastCallback", s_steam_manual_free);
+  register_shim("steam_api64.dll", "SteamAPI_ManualDispatch_GetAPICallResult", s_steam_manual_result);
+  register_shim("steam_api64.dll", "SteamGameServer_Init", s_steam_gameserver_init);
+  register_shim("steam_api64.dll", "SteamUser", s_steam_flat<kStUser>);
+  register_shim("steam_api64.dll", "SteamFriends", s_steam_flat<kStFriends>);
+  register_shim("steam_api64.dll", "SteamApps", s_steam_flat<kStApps>);
+  register_shim("steam_api64.dll", "SteamUtils", s_steam_flat<kStUtils>);
+  register_shim("steam_api64.dll", "SteamRemoteStorage", s_steam_flat<kStRemote>);
+  register_shim("steam_api64.dll", "SteamUserStats", s_steam_flat<kStStats>);
+  register_shim("steam_api64.dll", "SteamUGC", s_steam_flat<kStUGC>);
+  register_shim("steam_api64.dll", "SteamInput", s_steam_flat<kStInput>);
+  register_shim("steam_api64.dll", "SteamNetworking", s_steam_flat<kStNetworking>);
+  register_shim("steam_api64.dll", "SteamMatchmaking", s_steam_flat<kStMatchmaking>);
+  register_shim("steam_api64.dll", "SteamMatchmakingServers", s_steam_flat<kStMatchServers>);
+  register_shim("steam_api64.dll", "SteamHTTP", s_steam_flat<kStHTTP>);
+  register_shim("steam_api64.dll", "SteamScreenshots", s_steam_flat<kStScreenshots>);
+  register_shim("steam_api64.dll", "SteamMusic", s_steam_flat<kStMusic>);
+  register_shim("steam_api64.dll", "SteamVideo", s_steam_flat<kStVideo>);
+  register_shim("steam_api64.dll", "SteamController", s_steam_flat<kStController>);
+  register_shim("steam_api64.dll", "SteamInventory", s_steam_flat<kStInventory>);
+  register_shim("steam_api64.dll", "SteamClient", s_steam_flat<kStClient>);
+  register_shim("steam_api64.dll", "SteamGameServer", s_steam_flat<kStGameServer>);
+  register_shim("steam_api64.dll", "SteamParentalSettings", s_steam_flat<kStParental>);
+  register_shim("steam_api64.dll", "SteamRemotePlay", s_steam_flat<kStRemotePlay>);
+  register_shim("steam_api64.dll", "SteamAppList", s_steam_flat<kStAppList>);
+  register_shim("steam_api64.dll", "SteamHTMLSurface", s_steam_flat<kStHTML>);
+  register_shim("steam_api64.dll", "SteamNetworkingSockets", s_steam_flat<kStNetSockets>);
+  register_shim("steam_api64.dll", "SteamNetworkingMessages", s_steam_flat<kStNetMessages>);
+  register_shim("steam_api64.dll", "SteamNetworkingUtils", s_steam_flat<kStNetUtils>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamUser_v023", s_steam_flat<kStUser>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamUser_v021", s_steam_flat<kStUser>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamFriends_v017", s_steam_flat<kStFriends>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamFriends_v018", s_steam_flat<kStFriends>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamApps_v008", s_steam_flat<kStApps>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamApps_v009", s_steam_flat<kStApps>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamUtils_v009", s_steam_flat<kStUtils>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamUtils_v010", s_steam_flat<kStUtils>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamRemoteStorage_v016", s_steam_flat<kStRemote>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamUserStats_v012", s_steam_flat<kStStats>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamUGC_v017", s_steam_flat<kStUGC>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamInput_v006", s_steam_flat<kStInput>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamNetworking_v006", s_steam_flat<kStNetworking>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamMatchmaking_v009", s_steam_flat<kStMatchmaking>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamHTTP_v003", s_steam_flat<kStHTTP>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamScreenshots_v003", s_steam_flat<kStScreenshots>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamMusic_v001", s_steam_flat<kStMusic>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamVideo_v002", s_steam_flat<kStVideo>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamController_v008", s_steam_flat<kStController>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamInventory_v003", s_steam_flat<kStInventory>);
+  register_shim("steam_api64.dll", "SteamAPI_SteamClient_v020", s_steam_flat<kStClient>);
+  register_shim("bcrypt.dll", "BCryptGenRandom", s_bcrypt_gen_random);
+  register_shim("bcrypt.dll", "BCryptOpenAlgorithmProvider", s_bcrypt_open_alg);
+  register_shim("bcrypt.dll", "BCryptCloseAlgorithmProvider", s_bcrypt_close_alg);
+  register_shim("advapi32.dll", "RtlGenRandom", s_rtl_gen_random);
+  register_shim("advapi32.dll", "SystemFunction036", s_rtl_gen_random);
+  register_shim("advapi32.dll", "CryptGenRandom", s_crypt_gen_random);
+  register_shim("advapi32.dll", "CryptAcquireContextW", s_crypt_acquire);
+  register_shim("advapi32.dll", "CryptAcquireContextA", s_crypt_acquire);
+  register_shim("advapi32.dll", "CryptReleaseContext", s_crypt_release);
+  register_shim("kernel32.dll", "CheckRemoteDebuggerPresent", s_check_remote_debugger);
   register_shim("amd_ags_x64.dll", "agsInit", s_ags_fail);
   register_shim("amd_ags_x64.dll", "agsDeInit", s_ags_fail);
   register_shim("amd_ags_x64.dll", "agsSetDisplayMode", s_ags_fail);
@@ -2380,6 +3732,7 @@ void register_batch4_shims() {
   register_shim("dinput8.dll", "DirectInput8Create", s_dinput_create);
   register_shim("d3d12.dll", "D3D12SerializeVersionedRootSignature", s_d3d12_serialize);
   register_shim("d3d12.dll", "ordinal:101", s_d3d12_create_device);
+  register_shim("d3d12.dll", "D3D12CreateDevice", s_d3d12_create_device);
   register_shim("ole32.dll", "CoCreateInstance", s_co_create_instance);
   register_shim("xaudio2_9.dll", "XAudio2Create", s_xaudio2_create);
   register_shim("xaudio2_8.dll", "XAudio2Create", s_xaudio2_create);

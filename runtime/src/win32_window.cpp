@@ -91,7 +91,30 @@ struct Hook { uint64_t proc = 0; int32_t id = 0; };
 std::unordered_map<uint64_t, Hook> g_hooks;
 uint64_t g_next_hook = 0x71000000ull;
 constexpr uint64_t kDesktop = 0x7000ffffull;
-constexpr int32_t kDisplayW = 2620, kDisplayH = 1215;  // owner panel (D3 proof)
+// One virtual display, consistent everywhere the guest can ask:
+// Win32 EnumDisplaySettings/workarea/monitor, DXGI output desc and
+// mode list, and the swapchain are all 1920x1080@120. The physical
+// panel is larger; scaling to it is the Android shell's job, and
+// reporting panel size here while DXGI said 1920x1080 left the
+// engine matching its config against two different displays
+// (silent-shutdown candidate, device 2026-12-27 shader=0).
+constexpr int32_t kDisplayW = 1920, kDisplayH = 1080, kDisplayHz = 120;
+constexpr uint64_t kMonitor = 0x72000000ull;
+struct NonClient { int32_t frame, caption, menu; };
+NonClient nonclient_for(uint32_t style, bool has_menu) {
+  NonClient n;
+  n.frame = (style & 0x00040000u) ? 8 : ((style & 0x00800000u) ? 1 : 0);
+  n.caption = (style & 0x00c00000u) == 0x00c00000u ? 32 : 0;
+  n.menu = has_menu && !(style & 0x40000000u) ? 20 : 0;  // not WS_CHILD id
+  return n;
+}
+void client_size(const VirtualWindow& w, int32_t& cw, int32_t& ch) {
+  NonClient n = nonclient_for(w.style, w.menu != 0);
+  cw = w.width - 2 * n.frame;
+  ch = w.height - 2 * n.frame - n.caption - n.menu;
+  if (cw < 0) cw = 0;
+  if (ch < 0) ch = 0;
+}
 
 std::string utf8_ascii(GuestCtx& c, uint64_t address) {
   std::string out;
@@ -316,6 +339,9 @@ void s_create_window(GuestCtx& c) {
   w.owner_tid = guest_current_tid();
   const uint64_t proc = w.wndproc;
   const int32_t win_w = w.width, win_h = w.height;
+  const uint32_t win_style = w.style;
+  int32_t client_w = 0, client_h = 0;
+  client_size(w, client_w, client_h);
   g_windows.emplace(handle, std::move(w));
   lock.unlock();
   // Win32 sends WM_CREATE synchronously; -1 from WndProc aborts creation.
@@ -336,14 +362,19 @@ void s_create_window(GuestCtx& c) {
     c.gpr[RAX] = 0;
     return;
   }
+  // WM_SIZE lparam is the CLIENT size: a 1922x1114 captioned window
+  // has a 1920x1080 client, matching the swapchain. Sending the
+  // outer size told the engine its render area was 1922x1114.
   call_window_proc(c, proc,
                    VirtualMessage{handle, 0x0005 /*WM_SIZE*/, 0,
-                                  (((uint64_t)(uint16_t)win_h << 16) |
-                                            (uint16_t)win_w)});
+                                  (((uint64_t)(uint16_t)client_h << 16) |
+                                            (uint16_t)client_w)});
   std::fprintf(stderr,
-               "checkpoint window create hwnd=0x%llx class=%s %dx%d\n",
-               (unsigned long long)handle, class_name.c_str(), win_w, win_h);
-  if (w.style & 0x10000000u) {  // WS_VISIBLE
+               "checkpoint window create hwnd=0x%llx class=%s %dx%d "
+               "client=%dx%d style=0x%x\n",
+               (unsigned long long)handle, class_name.c_str(), win_w, win_h,
+               client_w, client_h, win_style);
+  if (win_style & 0x10000000u) {  // WS_VISIBLE
     std::unique_lock<std::mutex> lock(g_mutex);
     auto it = g_windows.find(handle);
     if (it != g_windows.end()) it->second.visible = true;
@@ -390,8 +421,10 @@ void s_destroy_window(GuestCtx& c) {
     }
     std::fflush(stderr);
   }
-  milestone_note("destroy_window");
+  // Gate dump FIRST: milestone_summary lines after it pushed the
+  // histogram/open dump out of the terminal tail the owner sends.
   gate_dump("destroy_window");  // shader=0 gate: histogram+opens+last COM
+  milestone_note("destroy_window");
   { char d[96]; std::snprintf(d, sizeof d, "hwnd=0x%llx class=%s remaining=%zu",
       (unsigned long long)handle, cls.c_str(), remaining);
     shutdown_trace("DestroyWindow", d, 0); }
@@ -601,7 +634,7 @@ void s_begin_paint(GuestCtx& c) {  // (hwnd, PAINTSTRUCT*): hdc, fErase, rcPaint
   { std::lock_guard<std::mutex> lock(g_mutex);
     auto it=g_windows.find(c.gpr[RCX]);
     if (it==g_windows.end()) { c.gpr[RAX]=0; return; }
-    w=it->second.width; h=it->second.height; it->second.paint_dirty=false; }
+    client_size(it->second, w, h); it->second.paint_dirty=false; }
   for (int i=0;i<64;i+=8) guest_write(c,c.gpr[RDX]+i,(uint64_t)0);
   uint64_t dc = 0x74000000ull | (c.gpr[RCX] & 0xffff);
   guest_write(c,c.gpr[RDX],dc);
@@ -624,7 +657,7 @@ void s_get_update_rect(GuestCtx& c) {  // (hwnd,rect,erase)
   { std::lock_guard<std::mutex> lock(g_mutex);
     auto it=g_windows.find(c.gpr[RCX]);
     if (it==g_windows.end()) { c.gpr[RAX]=0; return; }
-    w=it->second.width; h=it->second.height; dirty=it->second.paint_dirty; }
+    client_size(it->second, w, h); dirty=it->second.paint_dirty; }
   if (c.gpr[RDX]) write_rect(c,c.gpr[RDX],0,0,dirty?w:0,dirty?h:0);
   c.gpr[RAX]=dirty?1:0;
 }
@@ -709,7 +742,9 @@ void s_get_client_rect(GuestCtx& c) {
   auto it = g_windows.find(c.gpr[RCX]);
   if (it == g_windows.end()) { c.gpr[RAX] = 0; return; }
   const auto& w = it->second;
-  c.gpr[RAX] = write_rect(c, c.gpr[RDX], 0, 0, w.width, w.height) ? 1 : 0;
+  int32_t cw = 0, ch = 0;
+  client_size(w, cw, ch);  // client excludes frame/caption/menu
+  c.gpr[RAX] = write_rect(c, c.gpr[RDX], 0, 0, cw, ch) ? 1 : 0;
 }
 void s_set_window_pos(GuestCtx& c) {
   uint64_t width = 0, height = 0, flags = 0;
@@ -719,15 +754,30 @@ void s_set_window_pos(GuestCtx& c) {
   }
   const int32_t x = static_cast<int32_t>(c.gpr[8]);
   const int32_t y = static_cast<int32_t>(c.gpr[9]);
-  std::lock_guard<std::mutex> lock(g_mutex);
-  auto it = g_windows.find(c.gpr[RCX]);
-  if (it == g_windows.end()) { c.gpr[RAX] = 0; return; }
-  auto& w = it->second;
-  if (!(flags & 0x0002u)) { w.x = x; w.y = y; }  // SWP_NOMOVE
-  if (!(flags & 0x0001u)) {  // SWP_NOSIZE
-    w.width = static_cast<int32_t>(width);
-    w.height = static_cast<int32_t>(height);
+  int32_t cw = 0, ch = 0, ox = 0, oy = 0;
+  bool moved = false, sized = false;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_windows.find(c.gpr[RCX]);
+    if (it == g_windows.end()) { c.gpr[RAX] = 0; return; }
+    auto& w = it->second;
+    if (!(flags & 0x0002u)) { w.x = x; w.y = y; moved = true; }
+    if (!(flags & 0x0001u)) {  // SWP_NOSIZE
+      w.width = static_cast<int32_t>(width);
+      w.height = static_cast<int32_t>(height);
+      sized = true;
+    }
+    client_size(w, cw, ch);
+    NonClient n = nonclient_for(w.style, w.menu != 0);
+    ox = w.x + n.frame;
+    oy = w.y + n.frame + n.caption + n.menu;
   }
+  if (moved)
+    enqueue(VirtualMessage{c.gpr[RCX], 0x0003 /*WM_MOVE*/, 0,
+        (uint64_t)(uint32_t)ox | ((uint64_t)(uint32_t)oy << 16)});
+  if (sized)
+    enqueue(VirtualMessage{c.gpr[RCX], 0x0005 /*WM_SIZE*/, 0,
+        (uint64_t)(uint16_t)cw | ((uint64_t)(uint16_t)ch << 16)});
   c.gpr[RAX] = 1;
 }
 void s_call_window_proc_shim(GuestCtx& c) {  // (proc,hwnd,msg,wparam,lparam)
@@ -748,14 +798,20 @@ void s_screen_to_client(GuestCtx& c) {
   std::lock_guard<std::mutex> lock(g_mutex);
   auto it = g_windows.find(c.gpr[RCX]);
   if (it == g_windows.end() || !read_point(c, c.gpr[RDX], x, y)) { c.gpr[RAX] = 0; return; }
-  c.gpr[RAX] = write_point(c, c.gpr[RDX], x - it->second.x, y - it->second.y) ? 1 : 0;
+  NonClient n = nonclient_for(it->second.style, it->second.menu != 0);
+  c.gpr[RAX] = write_point(c, c.gpr[RDX],
+      x - it->second.x - n.frame,
+      y - it->second.y - n.frame - n.caption - n.menu) ? 1 : 0;
 }
 void s_client_to_screen(GuestCtx& c) {
   int32_t x = 0, y = 0;
   std::lock_guard<std::mutex> lock(g_mutex);
   auto it = g_windows.find(c.gpr[RCX]);
   if (it == g_windows.end() || !read_point(c, c.gpr[RDX], x, y)) { c.gpr[RAX] = 0; return; }
-  c.gpr[RAX] = write_point(c, c.gpr[RDX], x + it->second.x, y + it->second.y) ? 1 : 0;
+  NonClient n = nonclient_for(it->second.style, it->second.menu != 0);
+  c.gpr[RAX] = write_point(c, c.gpr[RDX],
+      x + it->second.x + n.frame,
+      y + it->second.y + n.frame + n.caption + n.menu) ? 1 : 0;
 }
 void s_get_cursor_pos(GuestCtx& c) {
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -804,30 +860,257 @@ void s_system_params(GuestCtx& c) {  // (action,param,pvParam,winini)
     c.gpr[RAX] = guest_write(c, c.gpr[8], (uint32_t)10) ? 1 : 0;
   } else { set_last_error(87); c.gpr[RAX] = 0; }
 }
-void s_enum_display(GuestCtx& c) {  // (device,modeNum,DEVMODEW*)
-  if ((uint32_t)c.gpr[RDX] != 0 && (uint32_t)c.gpr[RDX] != 0xffffffffu) {
+// Display enumeration: same mode list as DXGI GetDisplayModeList
+// (14 resolutions x 60/120Hz), current mode 1920x1080@120. The old
+// shim reported a single 2620x1215 mode: an engine enumerating modes
+// to match its 1920x1080 config found no match on the Win32 side
+// while DXGI offered it -- exactly the kind of silent init abort
+// with com_fails=0 seen on device.
+constexpr uint32_t kDisplayModes[][2] = {
+    {640,480},{800,600},{1024,768},{1280,720},{1280,800},
+    {1366,768},{1600,900},{1680,1050},{1920,1080},{1920,1200},
+    {2560,1080},{2560,1440},{3440,1440},{3840,2160}};
+constexpr int32_t kDisplayModeCount =
+    (int32_t)(sizeof(kDisplayModes) / sizeof(kDisplayModes[0])) * 2;
+constexpr int32_t kCurrentMode = 8 * 2 + 1;  // 1920x1080 @120
+template <bool W> void s_enum_display(GuestCtx& c) {
+  // (device, modeNum, DEVMODE*[, flags])  modeNum -1=current -2=registry
+  int32_t mode = (int32_t)c.gpr[RDX];
+  if (mode == -1 || mode == -2) mode = kCurrentMode;
+  if (mode < 0 || mode >= kDisplayModeCount) {
     set_last_error(87); c.gpr[RAX] = 0; return;
   }
   uint64_t dm = c.gpr[8];
+  // DEVMODEW: name@0[32] spec@64 size@68 fields@72 logpixels@166
+  // bits@168 width@172 height@176 flags@180 freq@184 (size 220)
+  // DEVMODEA: name@0[32] spec@32 size@36 fields@40 logpixels@134
+  // bits@136 width@140 height@144 flags@148 freq@152 (size 156)
+  const uint64_t name_at = dm;
+  const uint64_t spec_at = dm + (W ? 64 : 32);
+  const uint64_t size_at = dm + (W ? 68 : 36);
+  const uint64_t fields_at = dm + (W ? 72 : 40);
+  const uint64_t logpix_at = dm + (W ? 166 : 134);
+  const uint64_t bits_at = dm + (W ? 168 : 136);
+  const uint64_t width_at = dm + (W ? 172 : 140);
+  const uint64_t height_at = dm + (W ? 176 : 144);
+  const uint64_t dflags_at = dm + (W ? 180 : 148);
+  const uint64_t freq_at = dm + (W ? 184 : 152);
   uint16_t size = 0;
-  if (!guest_read(c, dm + 68, size) || size < 156) { c.gpr[RAX] = 0; return; }
-  // DEVMODEW x64: dmSize@68 dmDriverExtra@70 dmFields@72, position@76,
-  // dmPelsWidth@172 dmPelsHeight@176 dmDisplayFrequency@184 (dmSize>=188
-  // for frequency; write only within declared size).
-  bool ok = guest_write(c, dm + 72, (uint32_t)0x000c0000u) &&  // WIDTH|HEIGHT
-            guest_write(c, dm + 172, (uint32_t)kDisplayW) &&
-            guest_write(c, dm + 176, (uint32_t)kDisplayH);
-  if (ok && size >= 188) ok = guest_write(c, dm + 184, (uint32_t)120);
+  if (!dm || !guest_read(c, size_at, size) ||
+      size < (W ? 188 : 156)) {
+    set_last_error(87); c.gpr[RAX] = 0; return;
+  }
+  const char* dev = "\\\\.\\DISPLAY1";
+  for (size_t i = 0; i < 32; i++) {
+    uint16_t ch = dev[i] ? (uint8_t)dev[i] : 0;
+    if (W) guest_write(c, name_at + i * 2, ch);
+    else guest_write(c, name_at + i, (uint8_t)ch);
+    if (!dev[i]) break;
+  }
+  uint32_t w = kDisplayModes[mode / 2][0];
+  uint32_t h = kDisplayModes[mode / 2][1];
+  uint32_t hz = (mode % 2) ? 120 : 60;
+  bool ok = guest_write(c, spec_at, (uint16_t)0x0401) &&
+      // DM_BITSPERPEL|DM_PELSWIDTH|DM_PELSHEIGHT|DM_DISPLAYFREQUENCY
+      guest_write(c, fields_at, (uint32_t)0x004C0000u) &&
+      guest_write(c, logpix_at, (uint16_t)96) &&
+      guest_write(c, bits_at, (uint32_t)32) &&
+      guest_write(c, width_at, w) && guest_write(c, height_at, h) &&
+      guest_write(c, dflags_at, (uint32_t)0) &&
+      guest_write(c, freq_at, hz);
+  static int logs = 0;
+  if (logs++ < 8)
+    std::fprintf(stderr,
+        "checkpoint display EnumDisplaySettings%s mode=%d %ux%u@%u ret=%d\n",
+        W ? "W" : "A", mode, w, h, hz, ok ? 1 : 0);
   c.gpr[RAX] = ok ? 1 : 0;
+}
+template <bool W> void s_enum_display_devices(GuestCtx& c) {
+  // (deviceName, iDevNum, DISPLAY_DEVICE*, flags): one primary
+  // attached display, then ERROR_NO_MORE_ITEMS-style FALSE.
+  uint32_t idx = (uint32_t)c.gpr[RDX];
+  uint64_t dd = c.gpr[8];
+  uint32_t cb = 0;
+  if (!dd || !guest_read(c, dd, cb) || cb < (W ? 840u : 424u)) {
+    set_last_error(87); c.gpr[RAX] = 0; return;
+  }
+  if (idx != 0) { set_last_error(259); c.gpr[RAX] = 0; return; }
+  if (guest_range(c, dd, cb)) std::memset(guest_ptr(c, dd), 0, cb);
+  guest_write(c, dd, cb);
+  auto put = [&](uint64_t at, const char* t, size_t cap_chars) {
+    for (size_t i = 0; i < cap_chars && t[i]; i++) {
+      if (W) guest_write(c, at + i * 2, (uint16_t)(uint8_t)t[i]);
+      else guest_write(c, at + i, (uint8_t)t[i]);
+    }
+  };
+  // DISPLAY_DEVICEW: cb@0 name@4[32] string@68[128] flags@324
+  // id@328[128] key@584[128]; A: name@4[32] string@36[128]
+  // flags@164 id@168[128] key@296[128].
+  put(dd + 4, "\\\\.\\DISPLAY1", 31);
+  put(dd + (W ? 68 : 36), "Adreno 825", 127);
+  guest_write(c, dd + (W ? 324 : 164),
+              (uint32_t)(0x1 | 0x4));  // attached + primary
+  put(dd + (W ? 328 : 168), "PCI\\VEN_5143&DEV_8250", 127);
+  put(dd + (W ? 584 : 296),
+      "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video"
+      "\\{00000000-0000-0000-0000-000000000000}\\0000", 127);
+  std::fprintf(stderr,
+      "checkpoint display EnumDisplayDevices%s idx=%u ret=1 "
+      "name=\\\\.\\DISPLAY1\n", W ? "W" : "A", idx);
+  c.gpr[RAX] = 1;
+}
+void s_monitor_from_window(GuestCtx& c) {
+  bool known;
+  { std::lock_guard<std::mutex> lock(g_mutex);
+    known = g_windows.count(c.gpr[RCX]) != 0; }
+  uint32_t flags = (uint32_t)c.gpr[RDX];
+  c.gpr[RAX] = (known || flags != 0) ? kMonitor : 0;
+}
+void s_monitor_from_point(GuestCtx& c) {
+  // POINT by value: x low32, y high32 of RCX; flags in RDX.
+  int32_t x = (int32_t)(uint32_t)c.gpr[RCX];
+  int32_t y = (int32_t)(uint32_t)(c.gpr[RCX] >> 32);
+  uint32_t flags = (uint32_t)c.gpr[RDX];
+  bool inside = x >= 0 && y >= 0 && x < kDisplayW && y < kDisplayH;
+  c.gpr[RAX] = (inside || flags != 0) ? kMonitor : 0;
+}
+void s_monitor_from_rect(GuestCtx& c) {
+  int32_t r[4] = {};
+  bool ok = c.gpr[RCX] != 0;
+  for (int i = 0; ok && i < 4; i++)
+    ok = guest_read(c, c.gpr[RCX] + i * 4, r[i]);
+  uint32_t flags = (uint32_t)c.gpr[RDX];
+  bool overlap = ok && r[2] > 0 && r[3] > 0 && r[0] < kDisplayW &&
+                 r[1] < kDisplayH;
+  c.gpr[RAX] = (overlap || flags != 0) ? kMonitor : 0;
+}
+template <bool W> void s_get_monitor_info(GuestCtx& c) {
+  // MONITORINFO: cb@0 rcMonitor@4 rcWork@20 dwFlags@36;
+  // MONITORINFOEX adds szDevice[32]@40.
+  uint64_t mi = c.gpr[RDX];
+  uint32_t cb = 0;
+  if (c.gpr[RCX] != kMonitor || !mi || !guest_read(c, mi, cb) ||
+      cb < 40) {
+    set_last_error(87); c.gpr[RAX] = 0; return;
+  }
+  bool ok = write_rect(c, mi + 4, 0, 0, kDisplayW, kDisplayH) &&
+            write_rect(c, mi + 20, 0, 0, kDisplayW, kDisplayH) &&
+            guest_write(c, mi + 36, (uint32_t)1);  // MONITORINFOF_PRIMARY
+  if (ok && cb >= (W ? 104u : 72u)) {
+    const char* dev = "\\\\.\\DISPLAY1";
+    for (size_t i = 0; dev[i] && i < 31; i++) {
+      if (W) guest_write(c, mi + 40 + i * 2, (uint16_t)(uint8_t)dev[i]);
+      else guest_write(c, mi + 40 + i, (uint8_t)dev[i]);
+    }
+  }
+  std::fprintf(stderr,
+      "checkpoint display GetMonitorInfo%s %dx%d primary=1 ret=%d\n",
+      W ? "W" : "A", kDisplayW, kDisplayH, ok ? 1 : 0);
+  c.gpr[RAX] = ok ? 1 : 0;
+}
+void s_enum_display_monitors(GuestCtx& c) {
+  // (hdc, clipRect, proc, data): one monitor, proc(monitor,hdc,rect,data)
+  uint64_t proc = c.gpr[8];
+  if (!proc) { c.gpr[RAX] = 0; return; }
+  uint64_t rect_at = c.gpr[RSP] >= 0x100 ? c.gpr[RSP] - 0x100 : 0;
+  if (rect_at) write_rect(c, rect_at, 0, 0, kDisplayW, kDisplayH);
+  uint64_t result = 1;
+  if (GuestFn fn = find_guest_fn(proc)) {
+    uint64_t saved[16];
+    std::copy(std::begin(c.gpr), std::end(c.gpr), saved);
+    c.gpr[RCX] = kMonitor; c.gpr[RDX] = saved[RCX];  // hdc
+    c.gpr[8] = rect_at; c.gpr[9] = saved[9];
+    fn(c);
+    result = c.gpr[RAX];
+    std::copy(std::begin(saved), std::end(saved), std::begin(c.gpr));
+  } else if (recomp_call_guest_proc) {
+    result = recomp_call_guest_proc(proc, kMonitor, c.gpr[RCX], rect_at,
+                                    c.gpr[9]);
+  } else {
+    std::fprintf(stderr,
+        "checkpoint display EnumDisplayMonitors proc_unresolved=1\n");
+    c.gpr[RAX] = 0; return;
+  }
+  c.gpr[RAX] = result ? 1 : 0;
+}
+void s_dwm_composition(GuestCtx& c) {
+  // DwmIsCompositionEnabled(BOOL*): composition on, S_OK. Engines
+  // branch on this for flip-model/tearing paths; failing it (or a
+  // missing dwmapi) is a silent path change.
+  if (c.gpr[RCX]) guest_write(c, c.gpr[RCX], (uint32_t)1);
+  std::fprintf(stderr, "checkpoint display DwmIsCompositionEnabled=1\n");
+  c.gpr[RAX] = c.gpr[RCX] ? 0 : 0x80070057ull;  // S_OK / E_INVALIDARG
+}
+void s_dwm_ok(GuestCtx& c) { (void)c; c.gpr[RAX] = 0; }  // DwmFlush etc
+void s_get_system_metrics(GuestCtx& c) {
+  int32_t n = (int32_t)c.gpr[RCX];
+  int32_t v = 0;
+  switch (n) {
+    case 0: v = kDisplayW; break;          // SM_CXSCREEN
+    case 1: v = kDisplayH; break;          // SM_CYSCREEN
+    case 2: case 3: v = 17; break;         // scroll bars
+    case 4: v = 32; break;                 // SM_CYCAPTION (matches Adjust)
+    case 5: case 6: v = 1; break;          // SM_CXBORDER/CYBORDER
+    case 7: case 8: v = 1; break;          // fixed frame
+    case 15: v = 20; break;                // SM_CYMENU
+    case 16: v = kDisplayW; break;         // SM_CXFULLSCREEN
+    case 17: v = kDisplayH; break;         // SM_CYFULLSCREEN
+    case 32: case 33: v = 8; break;        // SM_CXFRAME/CYFRAME (thick)
+    case 61: v = kDisplayW; break;         // SM_CXMAXIMIZED
+    case 62: v = kDisplayH; break;         // SM_CYMAXIMIZED
+    case 80: v = 1; break;                 // SM_CMONITORS
+    case 81: v = 1; break;                 // SM_SAMEDISPLAYFORMAT
+    default: v = 0; break;
+  }
+  c.gpr[RAX] = (uint64_t)(int64_t)v;
+}
+void s_get_device_caps(GuestCtx& c) {
+  int32_t idx = (int32_t)c.gpr[RDX];
+  int32_t v = 0;
+  switch (idx) {
+    case 8: v = kDisplayW; break;          // HORZRES
+    case 10: v = kDisplayH; break;         // VERTRES
+    case 12: v = 32; break;                // BITSPIXEL
+    case 14: v = 1; break;                 // PLANES
+    case 88: case 90: v = 96; break;       // LOGPIXELSX/Y
+    case 117: v = kDisplayH; break;        // DESKTOPVERTRES
+    case 118: v = kDisplayW; break;        // DESKTOPHORZRES
+    default: v = 0; break;
+  }
+  c.gpr[RAX] = (uint64_t)(int64_t)v;
+}
+template <bool W> void s_change_display_settings(GuestCtx& c) {
+  // ChangeDisplaySettings[Ex](devmode, flags): accept only modes we
+  // enumerate (or NULL = back to registry/current), else BADMODE.
+  uint64_t dm = c.gpr[RCX];
+  // Ex variant: (device, devmode, hwnd, flags, param) devmode in RDX;
+  // distinguished by registration wrapper below via c.gpr[8] marker.
+  if (c.gpr[8] == 0xE5E5E5E5ull) dm = c.gpr[RDX];
+  if (!dm) { c.gpr[RAX] = 0; return; }     // DISP_CHANGE_SUCCESSFUL
+  uint32_t w = 0, h = 0;
+  guest_read(c, dm + 172, w);
+  guest_read(c, dm + 176, h);
+  bool known = false;
+  for (auto& m : kDisplayModes)
+    if (m[0] == w && m[1] == h) known = true;
+  std::fprintf(stderr,
+      "checkpoint display ChangeDisplaySettings %ux%u ret=%s\n", w, h,
+      known ? "SUCCESSFUL" : "BADMODE");
+  c.gpr[RAX] = known ? 0 : (uint64_t)(int64_t)-2;  // DISP_CHANGE_BADMODE
+}
+void s_change_display_settings_ex_w(GuestCtx& c) {
+  uint64_t saved = c.gpr[8];
+  c.gpr[8] = 0xE5E5E5E5ull;
+  s_change_display_settings<true>(c);
+  c.gpr[8] = saved;
 }
 void s_adjust_rect(GuestCtx& c) {  // (rect,style,menu) no caption metrics model:
   int32_t r[4];                    // border = WS_BORDER/THICKFRAME frame 8px
   for (int i = 0; i < 4; i++)
     if (!guest_read(c, c.gpr[RCX] + i * 4, r[i])) { c.gpr[RAX] = 0; return; }
   uint32_t style = (uint32_t)c.gpr[RDX];
-  int32_t frame = (style & 0x00040000u) ? 8 : ((style & 0x00800000u) ? 1 : 0);
-  int32_t caption = (style & 0x00c00000u) == 0x00c00000u ? 32 : 0;
-  int32_t menu = c.gpr[8] ? 20 : 0;
+  NonClient nc = nonclient_for(style, c.gpr[8] != 0);
+  int32_t frame = nc.frame, caption = nc.caption, menu = nc.menu;
   c.gpr[RAX] = write_rect(c, c.gpr[RCX], r[0] - frame, r[1] - frame - caption - menu,
                           r[2] + frame, r[3] + frame) ? 1 : 0;
 }
@@ -1101,7 +1384,26 @@ void register_user32_window_shims() {
   register_shim("user32.dll", "GetAsyncKeyState", s_async_key);
   register_shim("user32.dll", "GetKeyState", s_key_state);
   register_shim("user32.dll", "SystemParametersInfoW", s_system_params);
-  register_shim("user32.dll", "EnumDisplaySettingsW", s_enum_display);
+  register_shim("user32.dll", "EnumDisplaySettingsW", s_enum_display<true>);
+  register_shim("user32.dll", "EnumDisplaySettingsA", s_enum_display<false>);
+  register_shim("user32.dll", "EnumDisplaySettingsExW", s_enum_display<true>);
+  register_shim("user32.dll", "EnumDisplaySettingsExA", s_enum_display<false>);
+  register_shim("user32.dll", "EnumDisplayDevicesW", s_enum_display_devices<true>);
+  register_shim("user32.dll", "EnumDisplayDevicesA", s_enum_display_devices<false>);
+  register_shim("user32.dll", "MonitorFromWindow", s_monitor_from_window);
+  register_shim("user32.dll", "MonitorFromPoint", s_monitor_from_point);
+  register_shim("user32.dll", "MonitorFromRect", s_monitor_from_rect);
+  register_shim("user32.dll", "GetMonitorInfoW", s_get_monitor_info<true>);
+  register_shim("user32.dll", "GetMonitorInfoA", s_get_monitor_info<false>);
+  register_shim("user32.dll", "EnumDisplayMonitors", s_enum_display_monitors);
+  register_shim("user32.dll", "GetSystemMetrics", s_get_system_metrics);
+  register_shim("user32.dll", "GetSystemMetricsForDpi", s_get_system_metrics);
+  register_shim("user32.dll", "ChangeDisplaySettingsW", s_change_display_settings<true>);
+  register_shim("user32.dll", "ChangeDisplaySettingsExW", s_change_display_settings_ex_w);
+  register_shim("gdi32.dll", "GetDeviceCaps", s_get_device_caps);
+  register_shim("dwmapi.dll", "DwmIsCompositionEnabled", s_dwm_composition);
+  register_shim("dwmapi.dll", "DwmFlush", s_dwm_ok);
+  register_shim("dwmapi.dll", "DwmEnableComposition", s_dwm_ok);
   register_shim("user32.dll", "AdjustWindowRect", s_adjust_rect);
   register_shim("user32.dll", "SetRect", s_set_rect);
   register_shim("user32.dll", "SetPropW", s_set_prop);

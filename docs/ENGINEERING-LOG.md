@@ -491,3 +491,45 @@ below. Dispatch #92 → past 13.19M; defined up to 181,678.
   then 1/4096) after device log spam. Device verdict pending.
 - ⬜ Shader/Present/first frame/title/gameplay/APK integration.
   No boot/title/frame/FPS claim.
+
+## 2026-12-27 clean guest shutdown before shader: Steam local client
+
+Device: 1 round, dispatch 14.85M in 60s, swapchain/GetBuffer/
+backbuffer-RTV proven, `shader=0 presents=0 com_fails=0`, then
+DestroyWindow from the app-object destructor chain and exit 0.
+The guest itself aborted init; no COM failure, no WASAPI/XAudio2
+attempt ever, only WMI. Prime suspect fixed as a category:
+`SteamAPI_Init` returned false and `SteamInternal_CreateInterface`
+null. Now a local/offline Steam client for the player's own copy
+(real `steam_api64.dll` entry still never executed): Init/InitFlat/
+InitSafe succeed offline, RestartAppIfNecessary=false,
+IsSteamRunning=true, nonzero HSteamUser/Pipe, and real vtable
+interface objects (User/Friends/Apps/Utils/RemoteStorage/UserStats/
+UGC/Input/Networking/Matchmaking/HTTP/etc via CreateInterface,
+FindOrCreate*, ContextInit, and flat `SteamApps()`-style accessors)
+with local persona/language/app-id 601150, stats/achievements and
+remote-storage files persisted under the save dir, DLC only when
+listed in `DMC5RT_DLC_INSTALLED`, and server features returning
+empty local results (ioFailure=0, no disconnect/connect-failure
+callback ever delivered, ServersConnected/local-stats callbacks
+delivered as local success) so offline play hits no connection-
+error popup while claiming no real Steam network. Every entry logs `checkpoint steam_call
+name=` / `steam_interface` so one run proves which gate was hit.
+
+Adjacent silent-failure audit, same batch: display was inconsistent
+(Win32 single 2620x1215 mode vs DXGI 1920x1080; GetClientRect/WM_SIZE
+reported the 1922x1114 outer window instead of the 1920x1080
+client) — now one 1920x1080@120 virtual display across
+EnumDisplaySettings[Ex]/Devices, monitor APIs, DWM composition,
+system metrics, device caps and DXGI, with client rect/WM_SIZE/
+coordinate conversion excluding frame+caption. D3D12CreateDevice
+now returns DXGI_ERROR_UNSUPPORTED by name and ordinal so the DX11
+path is chosen. BCryptGenRandom/RtlGenRandom/CryptGenRandom fill
+from host randomness (were unregistered); GetUserNameA/
+GetComputerNameA/Ex added (W size semantics were already correct);
+IsDebuggerPresent already false, CheckRemoteDebuggerPresent added.
+Gate dump now prints before milestone_summary at DestroyWindow,
+open/audio dumps capped at 48, and link_entry's terminal summary
+ends with an extracted gate/steam section so one 1-round tail is
+enough. Host: shim_batch2 198, shim_batch4 439 checks. Device
+proof pending: shader/present/title not claimed.
