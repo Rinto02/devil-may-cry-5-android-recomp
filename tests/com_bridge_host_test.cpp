@@ -7,7 +7,9 @@
 #include "dmc5rt/win32_shim.h"
 #include "dmc5rt/com_bridge.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <cwchar>
 using namespace dmc5rt;
 static GuestCtx ctx;
@@ -166,7 +168,64 @@ static void put_guid(uint64_t at, uint32_t d1, uint16_t d2, uint16_t d3,
   guest_write(ctx,at,d1); guest_write(ctx,at+4,d2); guest_write(ctx,at+6,d3);
   std::memcpy(ctx.mem+at+8,d4,8);
 }
+static bool env_is(const char* k, const char* v) {
+  const char* e = std::getenv(k);
+  return e && std::strcmp(e, v) == 0;
+}
 int main() {
+  // Shell integration (dxvk_shell_setup): Auto/Off/Force x
+  // libs absent/present-but-broken/no window, env + clear-loop
+  // decision + honest fail (env stays on, never fake success).
+  {
+    char tmpl[] = "/tmp/dmc5-dxvk-shell-XXXXXX";
+    char* dir = mkdtemp(tmpl);
+    CHECK(dir != nullptr);
+    void* fake_win = (void*)(uintptr_t)0x1234;
+    CHECK(!dxvk_libs_present(dir));
+    CHECK(!dxvk_libs_present(nullptr));
+    CHECK(!dxvk_libs_present(""));
+    auto r = dxvk_shell_setup(DxvkShellMode::Auto, dir, dir, fake_win);
+    CHECK(!r.enabled && !r.libs_present && r.window_set);
+    CHECK(r.run_clear_loop && env_is("DMC5RT_DXVK", "0"));
+    CHECK(std::strcmp(r.reason, "libs_absent_shell_only") == 0);
+    CHECK(dx11_host_window() == fake_win);
+    r = dxvk_shell_setup(DxvkShellMode::Force, dir, dir, fake_win);
+    CHECK(!r.enabled && !r.run_clear_loop && env_is("DMC5RT_DXVK", "1"));
+    CHECK(std::strcmp(r.reason, "libs_absent_forced") == 0);
+    r = dxvk_shell_setup(DxvkShellMode::Off, dir, dir, fake_win);
+    CHECK(!r.enabled && r.run_clear_loop && env_is("DMC5RT_DXVK", "0"));
+    // Present but empty (not loadable) libs.
+    for (const char* n :
+         {"libdxvk_d3d11.so", "libdxvk_dxgi.so", "libSDL3.so"}) {
+      std::FILE* f = std::fopen((std::string(dir) + "/" + n).c_str(), "wb");
+      CHECK(f != nullptr);
+      if (f) std::fclose(f);
+    }
+    CHECK(dxvk_libs_present(dir));
+    CHECK(dxvk_libs_present((std::string(dir) + "/").c_str()));
+    r = dxvk_shell_setup(DxvkShellMode::Auto, dir, dir, nullptr);
+    CHECK(!r.enabled && r.libs_present && !r.window_set);
+    CHECK(!r.run_clear_loop && env_is("DMC5RT_DXVK", "1"));
+    CHECK(std::strcmp(r.reason, "no_host_window") == 0);
+    CHECK(dx11_host_window() == nullptr);
+    r = dxvk_shell_setup(DxvkShellMode::Auto, dir, dir, fake_win);
+    CHECK(!r.enabled && !r.backend_ok && !r.run_clear_loop);
+    CHECK(env_is("DMC5RT_DXVK", "1"));  // honest fail, no fake path
+    CHECK(std::strcmp(r.reason, "backend_load_failed") == 0);
+    // Failed probe must not poison a later good backend (mock).
+    DxvkBackendFns mock{};
+    mock.create_dxgi_factory1 = (void*)&mock_factory1;
+    com_bridge_set_backend_for_test(&mock);
+    r = dxvk_shell_setup(DxvkShellMode::Auto, dir, dir, fake_win);
+    CHECK(r.enabled && r.backend_ok && !r.run_clear_loop);
+    CHECK(std::strcmp(r.reason, "ready") == 0);
+    CHECK(env_is("DMC5RT_DXVK", "1") && env_is("DMC5RT_DXVK_DIR", dir));
+    CHECK(env_is("DXVK_WSI_DRIVER", "SDL3"));
+    CHECK(env_is("DXVK_LOG_PATH", dir));
+    com_bridge_set_backend_for_test(nullptr);
+    dx11_set_host_window(nullptr);  // mock swapchain expects no window
+    setenv("DMC5RT_DXVK", "0", 1);
+  }
   if (!guest_init(ctx, 8<<20)) return 1;
   ctx.image_base = 0x140000000ull; ctx.gpr[RSP] = 0x8000;
   register_win32_shims();
