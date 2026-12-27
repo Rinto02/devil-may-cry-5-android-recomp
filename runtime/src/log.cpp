@@ -299,8 +299,10 @@ void diag_start_heartbeat() {
             (unsigned long long)g_write_ops.load(),
             (unsigned long long)g_write_bytes.load(),
             g_threads.load(), (unsigned long long)g_msgq.load(),
-            [] { std::lock_guard<std::mutex> g(g_wait_m); return g_waiters.size(); }());
-        std::lock_guard<std::mutex> g(g_wait_m);
+            [] { std::unique_lock<std::mutex> g(g_wait_m, std::try_to_lock);
+                 return g.owns_lock() ? g_waiters.size() : (size_t)0; }());
+        std::unique_lock<std::mutex> g(g_wait_m, std::try_to_lock);
+        if (!g.owns_lock()) { std::fflush(stderr); continue; }
         int shown = 0;
         for (auto& kv : g_waiters) {
           if (shown++ >= 8) break;

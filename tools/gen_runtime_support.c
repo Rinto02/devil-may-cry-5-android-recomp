@@ -208,7 +208,7 @@ static gen_fn lookup(uint64_t target, char *name_out, size_t name_sz,
 
 /* Small open-address cache: dlsym per dispatch is far too slow
  * once init gets past the checkpoint trace. */
-#define CACHE_BITS 14
+#define CACHE_BITS 19 /* 512K slots: 181k lifted fns in 16K cache = constant dlsym thrash */
 #define CACHE_SIZE (1u << CACHE_BITS)
 static uint64_t g_cache_key[CACHE_SIZE];
 static gen_fn g_cache_fn[CACHE_SIZE];
@@ -690,11 +690,6 @@ static void run_guest(gen_fn fn, void *cpu, uint64_t *last,
     frame.prev = g_tramp_top;
     frame.depth = frame.prev ? frame.prev->depth + 1 : 1;
     if (!frame.prev) g_tail_target = 0; /* drop stale */
-    {
-        uint64_t *g0 = (uint64_t *)cpu;
-        for (int i = 0; i < 8; i++) frame.saved[i] = g0[kContSaved[i]];
-        memcpy(frame.xmm, (char *)cpu + 184 + 6 * 16, sizeof frame.xmm);
-    }
     g_tramp_top = &frame;
     if (setjmp(frame.jb) == 0)
         fn(cpu);
@@ -1064,7 +1059,7 @@ void dispatch(void *cpu, uint64_t target) {
      * frames forever (call-shape loop, device #12174243). */
     struct tramp_frame *top = g_tramp_top;
     uint64_t *g = (uint64_t *)cpu;
-    if (top && top->cpu == cpu && top->depth >= 256) {
+    if (top && top->cpu == cpu && top->depth >= 8192) { /* 64MB host stack: collapse rarely, not per loop iteration (stall harness_rc=124) */
         uint64_t rsp = g[4];
         uint64_t ret = 0;
         if (rsp > 0x10000) memcpy(&ret, (void *)(uintptr_t)rsp, 8);
@@ -1074,7 +1069,7 @@ void dispatch(void *cpu, uint64_t target) {
                 g_cont_n--; /* stale continuations, guest moved past */
             struct tramp_frame *resume = top;
             while (resume->prev && resume->prev->cpu == cpu &&
-                   resume->depth > 32)
+                   resume->depth > 1024)
                 resume = resume->prev;
             /* Intermediate frames above resume, innermost first in
              * execution order after this call's continuation:
@@ -1095,7 +1090,7 @@ void dispatch(void *cpu, uint64_t target) {
                     memcpy(&fret, (void *)(uintptr_t)f->entry_rsp, 8);
                 if (fret && fret != EXIT_SENTINEL &&
                     target_plausible(fret))
-                    push_cont(cpu, fret, f->entry_rsp, 1, resume, f);
+                    push_cont(cpu, fret, f->entry_rsp, 1, resume, 0); /* snapshot current regs: frame-entry snapshot resets loop counters (r12) -> livelock */
             }
             free(frames);
             push_cont(cpu, ret, rsp, 1, resume, 0);

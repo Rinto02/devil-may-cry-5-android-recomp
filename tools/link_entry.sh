@@ -225,6 +225,15 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
         _exit(139);
     }
     g_in_fault = 1;
+    if (sig == SIGTERM || sig == SIGINT) {
+        /* Timeout stall (harness_rc=124, no crash, dispatch frozen
+         * after WMI release): dump thread/wait/dispatch state
+         * instead of dying silent. alarm bounds dump deadlock. */
+        static const char m[] =
+            "checkpoint stall_summary timeout=1 dumping state\n";
+        ssize_t w = write(2, m, sizeof m - 1); (void)w;
+        alarm(15);
+    }
     host_fault_line(sig, si, host_pc, host_lr, fault_tid);
     fprintf(stderr, "checkpoint FATAL host tid=%ld host_pc=0x%llx "
             "host_lr=0x%llx si_code=%d\n", fault_tid,
@@ -258,7 +267,7 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
                              (uint64_t)(uintptr_t)(si ? si->si_addr : 0));
     }
     fflush(stderr);
-    _exit(sig == 6 ? 134 : 4);
+    _exit(sig == SIGTERM || sig == SIGINT ? 124 : sig == 6 ? 134 : 4);
 }
 struct recomp_entry_args { int (*run)(void *, void *); void *fn; void *cpu; int ret; };
 void *recomp_entry_tramp(void *a) {
@@ -285,6 +294,7 @@ int main(int argc, char **argv) {
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGABRT, &sa, NULL); sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL);
     void *h = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);
     g_lib = h;
     printf("checkpoint dlopen=%s err=%s\n", h ? "ok" : "fail",
