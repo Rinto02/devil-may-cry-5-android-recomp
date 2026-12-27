@@ -67,7 +67,20 @@ No backend = honest `E_FAIL`, never fake success.
 - Blob GetBufferPointer (copied to guest backing) / GetBufferSize;
   Multithread Enter/Leave/Set/GetMultithreadProtected; Debug
   ReportLiveObjects / SetMuteDebugOutput / GetMuteDebugOutput.
-- Context: GetDevice + private data only.
+- Context slots 3-147 (full category): ID3D11DeviceContext
+  VS/PS/GS/HS/DS/CS/IA/OM/RS/SO setters+getters, Draw*/Dispatch*,
+  Map/Unmap, Clear*, Copy*/Update/Resolve, Begin/End/GetData,
+  predication, command lists, ClearState/Flush/GetType/flags;
+  Context1 Copy/Update1, Discard, Set/GetConstantBuffers1,
+  SwapDeviceContextState, ClearView/DiscardView1; Context2 tiled
+  resources + annotation; Context3 hardware protection; Context4
+  Signal/Wait. COM arrays in/out (incl. second array/out for
+  OMSet/GetRenderTargetsAndUAV) unwrapped/wrapped with identity.
+  Hand overrides: float scalars ClearDepthStencilView (xmm2),
+  SetResourceMinLOD (xmm1), GetResourceMinLOD float return (xmm0);
+  Map pData (identity direct, flat copy-in/out on Unmap); shader
+  getters (ppShader + class-instance array + in/out count);
+  SetMarkerInt/BeginEventInt UTF-16 -> host wchar_t.
 
 ## WCHAR desc override
 
@@ -82,11 +95,6 @@ architecture reference only, no code copied; clean-room here).
 
 ## Not bridged yet (honest E_NOTIMPL, logged once per slot)
 
-- **Context draw/state methods** (slots 7+): VS/PS/IA/OM/RS/SO/CS
-  setters, Draw/Dispatch, Map/Unmap, Clear*, Copy*, Resolve, Begin/End,
-  command lists, etc. This is the next step; a generated signature
-  table (parse dxvk-native headers, own generator) is preferred over
-  hand tables there. Float-scalar args (xmm) must be handled then.
 - D3DCompile stays `E_NOTIMPL` (game ships precompiled shaders;
   compile path is a later category).
 - Anything without a signature returns `E_NOTIMPL` + log line
@@ -96,7 +104,9 @@ architecture reference only, no code copied; clean-room here).
 
 Host: `tests/com_bridge_host_test.cpp` (mock DXVK backend, host
 wchar layout) — wrap identity, WCHAR desc + canary, device+swapchain
-create, GetBuffer wrap, Present forward, context E_NOTIMPL, Release,
+create, GetBuffer wrap, Present forward, context draw/dispatch, array in/out, OM second out/array,
+shader getter, float overrides, Map/Unmap copy, wide marker,
+unknown slot E_NOTIMPL, Release,
 XAudio2_9 LoadLibrary. Device proof pending: triangle PASS already
 proven on this branch (2026-12-27); game shader/Present/title are
 NOT proven by this step.

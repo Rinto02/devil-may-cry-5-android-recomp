@@ -450,9 +450,12 @@ uint32_t get_parent(GuestCtx& c, Kind kind) {
 // Guest wrapper layout reuses the fake-COM object; +232 holds the
 // host COM pointer (0 = fake object, old path). Bridged kinds:
 // factory/adapter/output/swapchain/device/dxgi-device/child/blob/
-// multithread/debug + context GetDevice/private-data. Context draw/
-// state methods are the next step and return honest E_NOTIMPL on a
-// bridged context instead of fake no-op success. Method list and
+// multithread/debug + full context draw/state (slots 3-147:
+// ID3D11DeviceContext + Context1/2/3/4). Hand overrides where the
+// generic signature engine cannot express the ABI: float-scalar
+// args/return (xmm vs AAPCS v-regs), Map pData, shader getters
+// (ppShader + class-instance array + in/out count), annotation
+// wide strings (UTF-16 guest vs 4B host wchar_t). Method list and
 // status per slot: docs/COM-BRIDGE-METHODS.md.
 constexpr uint64_t kHostPtrOff = 232;
 const char* com_slot_name(uint32_t kind, int slot);
@@ -581,12 +584,23 @@ struct MethodSig {
   uint32_t out_cslot = 0;
   int array_count = -1;
   bool ret64 = false;
+  // Second COM array / second COM out (OMSet/GetRenderTargetsAndUAV,
+  // OMGetRenderTargets): 'b' array-in, 'B' array-out, 'q' single out.
+  Kind out2_kind = kChild;
+  uint32_t out2_cslot = 0;
+  int array2_count = -1;
 };
 bool sig_for(Kind kind, int slot, uint32_t cslot, MethodSig& s) {
   auto set = [&](const char* a, Kind ok = kChild, uint32_t cs = 0,
                  int ac = -1, bool r64 = false) {
     s.args = a; s.out_kind = ok; s.out_cslot = cs; s.array_count = ac;
     s.ret64 = r64; return true;
+  };
+  auto set2 = [&](const char* a, Kind ok, uint32_t cs, int ac,
+                  Kind ok2, uint32_t cs2, int ac2) {
+    set(a, ok, cs, ac);
+    s.out2_kind = ok2; s.out2_cslot = cs2; s.array2_count = ac2;
+    return true;
   };
   // IDXGIObject private-data/parent slots shared by DXGI kinds.
   if (kind == kFactory || kind == kAdapter || kind == kSwapChain ||
@@ -721,12 +735,110 @@ bool sig_for(Kind kind, int slot, uint32_t cslot, MethodSig& s) {
       if (slot == 66) return set("s");
       if (slot == 68) return set("ssri");
       return false;
-    case kContext:
+    case kContext: {
+      // ID3D11DeviceContext 3-114 + Context1 115-133 + Context2
+      // 134-143 + Context3 144-145 + Context4 146-147. Chars:
+      // a/A COM array in/out (count=array_count arg), b/B second
+      // array, q second COM out. Float/Map/shader-getter/wide
+      // slots are hand overrides in bridge_context_override and
+      // never reach here (53/55/56/74/76/82/98/102/107/141/142,
+      // Map 14).
       if (slot == 3) return set("o", kDevice);
       if (slot == 4) return set("rpp");
       if (slot == 5) return set("rsp");
       if (slot == 6) return set("rc");
-      return false;  // draw/state: next step, honest E_NOTIMPL
+      // Setters with COM arrays: (Start,Num,array)
+      if (slot==7||slot==8||slot==16||slot==22||slot==25||slot==26||
+          slot==31||slot==32||slot==59||slot==61||slot==62||slot==63||
+          slot==65||slot==66||slot==67||slot==70||slot==71)
+        return set("ssa", kChild, 0, 1);
+      // Shader setters: (shader, classInstances, num)
+      if (slot==9||slot==11||slot==23||slot==60||slot==64||slot==69)
+        return set("cas", kChild, 0, 2);
+      if (slot == 12) return set("sss");            // DrawIndexed
+      if (slot == 13) return set("ss");             // Draw
+      if (slot == 15) return set("cs");             // Unmap
+      if (slot == 17) return set("c");              // IASetInputLayout
+      if (slot == 18) return set("ssapp", kChild, 0, 1);  // IA VBs
+      if (slot == 19) return set("css");            // IASetIndexBuffer
+      if (slot == 20) return set("sssss");
+      if (slot == 21) return set("ssss");
+      if (slot == 24) return set("s");              // topology
+      if (slot == 27 || slot == 28) return set("c");  // Begin/End
+      if (slot == 29) return set("cpss");           // GetData
+      if (slot == 30) return set("cs");             // SetPredication
+      if (slot == 33) return set2("sac", kChild, 0, 0, kChild, 10, -1);
+      if (slot == 34)  // OMSetRTAndUAV: RT array + UAV array
+        return set2("sacssbp", kChild, 0, 0, kChild, 0, 4);
+      if (slot == 35) return set("cps");            // OMSetBlendState
+      if (slot == 36) return set("cs");
+      if (slot == 37) return set("sap", kChild, 0, 0);  // SOSetTargets
+      if (slot == 38) return set("");               // DrawAuto
+      if (slot == 39 || slot == 40 || slot == 42) return set("cs");
+      if (slot == 41) return set("sss");            // Dispatch
+      if (slot == 43) return set("c");              // RSSetState
+      if (slot == 44 || slot == 45) return set("sp");
+      if (slot == 46) return set("csssscsp");       // CopySubresourceRegion
+      if (slot == 47) return set("cc");             // CopyResource
+      if (slot == 48) return set("csppss");         // UpdateSubresource
+      if (slot == 49) return set("csc");            // CopyStructureCount
+      if (slot >= 50 && slot <= 52) return set("cp");  // Clear RTV/UAV
+      if (slot == 54) return set("c");              // GenerateMips
+      if (slot == 57) return set("cscss");          // Resolve
+      if (slot == 58) return set("cs");             // ExecuteCommandList
+      if (slot == 68) return set("ssap", kChild, 0, 1);  // CSSetUAV
+      // Getters (Start,Num,array-out); cslot = creation slot kind.
+      auto get_arr = [&](uint32_t cs) { return set("ssA", kChild, cs, 1); };
+      if (slot==72||slot==77||slot==81||slot==100||slot==104||slot==109)
+        return get_arr(3);                          // constant buffers
+      if (slot==73||slot==84||slot==87||slot==97||slot==101||slot==105)
+        return get_arr(7);                          // SRVs
+      if (slot==75||slot==85||slot==88||slot==99||slot==103||slot==108)
+        return get_arr(23);                         // samplers
+      if (slot == 106) return get_arr(8);           // CSGetUAV
+      if (slot == 78) return set("o", kChild, 11);  // IAGetInputLayout
+      if (slot == 79) return set("ssApp", kChild, 3, 1);
+      if (slot == 80) return set("opp", kChild, 3); // IAGetIndexBuffer
+      if (slot == 83) return set("p");              // topology out
+      if (slot == 86) return set("op", kChild, 25); // GetPredication
+      if (slot == 89)  // OMGetRenderTargets: RTV array + DSV out
+        return set2("sAq", kChild, 9, 0, kChild, 10, -1);
+      if (slot == 90)  // OMGetRTAndUAV
+        return set2("sAqssB", kChild, 9, 0, kChild, 8, 4);
+      if (slot == 91) return set("opp", kChild, 20);
+      if (slot == 92) return set("op", kChild, 21);
+      if (slot == 93) return set("sA", kChild, 3, 0);  // SOGetTargets
+      if (slot == 94) return set("o", kChild, 22);  // RSGetState
+      if (slot == 95 || slot == 96) return set("pp");
+      if (slot == 110 || slot == 111) return set("");  // ClearState/Flush
+      if (slot == 112 || slot == 113) return set("");
+      if (slot == 114) return set("so", kChild, 112);  // FinishCmdList
+      // Context1
+      if (slot == 115) return set("csssscsps");
+      if (slot == 116) return set("csppsss");
+      if (slot == 117 || slot == 118) return set("c");
+      if (slot >= 119 && slot <= 124)
+        return set("ssapp", kChild, 0, 1);          // SetCB1
+      if (slot >= 125 && slot <= 130)
+        return set("ssApp", kChild, 3, 1);          // GetCB1
+      if (slot == 131) return set("co", kChild, 47);
+      if (slot == 132) return set("cpps");          // ClearView
+      if (slot == 133) return set("cps");           // DiscardView1
+      // Context2 (tiled resources + annotation; 141/142 override)
+      if (slot == 134) return set("csspcsppps");    // UpdateTileMappings
+      if (slot == 135) return set("cpcpps");
+      if (slot == 136) return set("cppps");
+      if (slot == 137) return set("cppcss");
+      if (slot == 138) return set("cs");
+      if (slot == 139) return set("cc");
+      if (slot == 140) return set("");              // IsAnnotationEnabled
+      if (slot == 143) return set("");              // EndEvent
+      // Context3/4
+      if (slot == 144) return set("s");
+      if (slot == 145) return set("p");
+      if (slot == 146 || slot == 147) return set("cs");  // Signal/Wait
+      return false;
+    }
     case kChild:
       if (slot == 3) return set("o", kDevice);
       if (slot == 4) return set("rpp");
@@ -788,6 +900,20 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr) {
   } else if (kind == kFactory &&
              (slot == 10 || slot == 15 || slot == 16 || slot == 24)) {
     milestone_note("swapchain_create");
+  } else if (kind == kContext) {
+    auto cat = [&](std::atomic<uint64_t>& ctr, const char* name) {
+      if (ctr.load() == 0) milestone_note(name); else ctr++;
+    };
+    if (slot==12||slot==13||slot==20||slot==21||slot==38||slot==39||
+        slot==40||slot==41||slot==42) cat(g_draw, "draw");
+    else if (slot>=50 && slot<=53) cat(g_clear, "clear");
+    else if (slot==33||slot==34) cat(g_om_rt, "om_rt");
+    else if (slot==44) cat(g_viewport, "viewport");
+    else if (slot==17) cat(g_ia_layout, "ia_layout");
+    else if (slot==111) cat(g_flush, "flush");
+    if ((slot==12||slot==41) && g_draw.load() <= 3)
+      std::fprintf(stderr, "checkpoint dxvk_bridge context slot=%d draw=%llu\n",
+                   slot, (unsigned long long)g_draw.load());
   } else if (kind == kDevice && slot >= 3 && slot <= 28) {
     auto cat = [&](std::atomic<uint64_t>& ctr, const char* name) {
       if (ctr.load() == 0) milestone_note(name); else ctr++;
@@ -892,6 +1018,157 @@ bool bridge_wchar_desc(GuestCtx& c, Kind kind, int slot, void* host,
   c.gpr[RAX] = kSOk;
   return true;
 }
+// Context hand overrides: ABI shapes the signature engine cannot
+// express. Returns true when handled.
+struct MapBacking { uint64_t guest = 0; void* host_data = nullptr;
+                    size_t bytes = 0; };
+std::mutex g_map_m;
+std::map<std::pair<void*,uint32_t>, MapBacking> g_maps;
+bool bridge_context_override(GuestCtx& c, int slot, uint64_t self,
+                             void* host, bool* handled) {
+  *handled = false;
+  void** vt = *reinterpret_cast<void***>(host);
+  auto guest_com = [&](uint64_t g) -> void* {
+    return g ? host_ptr_of(c, g) : nullptr;
+  };
+  if (slot == 53) {  // ClearDepthStencilView(view,flags,float,stencil)
+    *handled = true;
+    void* view = guest_com(c.gpr[RDX]);
+    if (c.gpr[RDX] && !view) { c.gpr[RAX] = kEInvalidArg; return true; }
+    float depth; std::memcpy(&depth, c.ymm[2], 4);  // Win64 xmm2
+    using Fn = void (*)(void*, void*, uint32_t, float, uint8_t);
+    reinterpret_cast<Fn>(vt[slot])(host, view, (uint32_t)c.gpr[8],
+                                   depth, (uint8_t)guest_arg(c, 3));
+    bridge_milestone(kContext, slot, 0);
+    c.gpr[RAX] = 0; return true;
+  }
+  if (slot == 55) {  // SetResourceMinLOD(resource,float xmm1)
+    *handled = true;
+    void* res = guest_com(c.gpr[RDX]);
+    if (c.gpr[RDX] && !res) { c.gpr[RAX] = kEInvalidArg; return true; }
+    float lod; std::memcpy(&lod, c.ymm[1], 4);
+    using Fn = void (*)(void*, void*, float);
+    reinterpret_cast<Fn>(vt[slot])(host, res, lod);
+    c.gpr[RAX] = 0; return true;
+  }
+  if (slot == 56) {  // GetResourceMinLOD(resource) -> float xmm0
+    *handled = true;
+    void* res = guest_com(c.gpr[RDX]);
+    if (c.gpr[RDX] && !res) { c.gpr[RAX] = kEInvalidArg; return true; }
+    using Fn = float (*)(void*, void*);
+    float lod = reinterpret_cast<Fn>(vt[slot])(host, res);
+    std::memset(c.ymm[0], 0, 16); std::memcpy(c.ymm[0], &lod, 4);
+    c.gpr[RAX] = 0; return true;
+  }
+  if (slot == 14) {  // Map(resource,sub,type,flags,pMapped)
+    *handled = true;
+    void* res = guest_com(c.gpr[RDX]);
+    uint64_t pm = guest_arg(c, 4);
+    if ((c.gpr[RDX] && !res) || !pm || !guest_range(c, pm, 16)) {
+      c.gpr[RAX] = kEInvalidArg; return true;
+    }
+    struct Mapped { void* pData; uint32_t row, depth; } hm{};
+    uint64_t ha[11] = {(uint64_t)(uintptr_t)res, c.gpr[8], c.gpr[9],
+                       guest_arg(c, 3), (uint64_t)(uintptr_t)&hm};
+    uint32_t hr = (uint32_t)call_host(host, slot, ha);
+    if ((int32_t)hr < 0) { c.gpr[RAX] = hr; return true; }
+    uint64_t gp = 0;
+    if (c.identity_mem) {
+      gp = guest_untag((uint64_t)(uintptr_t)hm.pData);
+    } else if (hm.pData) {
+      // Flat guest memory (host test): copy into guest backing,
+      // copy back on Unmap. Size from pitches (depth pitch when
+      // present, else 256 rows) capped 64MB.
+      size_t bytes = hm.depth ? hm.depth
+                              : (size_t)hm.row * 256;
+      if (!bytes) bytes = 4096;
+      if (bytes > (64ull << 20)) bytes = 64ull << 20;
+      gp = alloc_guest(c, bytes);
+      if (!gp) { c.gpr[RAX] = kEFail; return true; }
+      std::memcpy(guest_ptr(c, gp), hm.pData, bytes);
+      std::lock_guard<std::mutex> lk(g_map_m);
+      g_maps[{res, (uint32_t)c.gpr[8]}] = {gp, hm.pData, bytes};
+    }
+    guest_write(c, pm, gp);
+    guest_write(c, pm + 8, hm.row);
+    guest_write(c, pm + 12, hm.depth);
+    c.gpr[RAX] = hr; return true;
+  }
+  if (slot == 15 && !c.identity_mem) {  // Unmap copy-back (flat)
+    void* res = guest_com(c.gpr[RDX]);
+    std::lock_guard<std::mutex> lk(g_map_m);
+    auto it = g_maps.find({res, (uint32_t)c.gpr[8]});
+    if (it != g_maps.end()) {
+      std::memcpy(it->second.host_data,
+                  guest_ptr(c, it->second.guest), it->second.bytes);
+      g_maps.erase(it);
+    }
+    // fall through to generic dispatch for the host Unmap call
+    return true;
+  }
+  // Shader getters: (ppShader, ppClassInstances, pNumInstances)
+  static const struct { int slot; uint32_t cs; } kShaderGet[] = {
+    {74,15},{76,12},{82,13},{98,16},{102,17},{107,18}};
+  for (auto& e : kShaderGet) if (slot == e.slot) {
+    *handled = true;
+    uint64_t pp_shader = c.gpr[RDX], pp_inst = c.gpr[8],
+             p_num = c.gpr[9];
+    uint32_t num = 0;
+    if (p_num && guest_range(c, p_num, 4)) guest_read(c, p_num, num);
+    if (num > 4096) { c.gpr[RAX] = kEInvalidArg; return true; }
+    void* shader = nullptr;
+    std::vector<void*> inst(pp_inst ? num : 0, nullptr);
+    uint32_t host_num = num;
+    uint64_t ha[11] = {(uint64_t)(uintptr_t)&shader,
+                       pp_inst ? (uint64_t)(uintptr_t)inst.data() : 0,
+                       (uint64_t)(uintptr_t)&host_num};
+    call_host(host, slot, ha);
+    if (pp_shader) {
+      uint64_t w = shader ? wrap_host(c, kChild, shader, e.cs, self) : 0;
+      if (shader && !w) { c.gpr[RAX] = kEFail; return true; }
+      write_out(c, pp_shader, w, "shader getter pp");
+    } else if (shader) {
+      uint64_t ha2[11] = {}; call_host(shader, 2, ha2);
+    }
+    if (pp_inst) {
+      for (uint32_t i = 0; i < num && i < host_num; i++) {
+        uint64_t w = inst[i] ? wrap_host(c, kChild, inst[i], 100, self) : 0;
+        guest_write(c, pp_inst + i * 8, w);
+      }
+    } else {
+      for (void* o : inst) if (o) { uint64_t h2[11]={}; call_host(o,2,h2); }
+    }
+    if (p_num && guest_range(c, p_num, 4))
+      guest_write(c, p_num, host_num);
+    c.gpr[RAX] = 0; return true;
+  }
+  if (slot == 141 || slot == 142) {  // Set/BeginEventInt(LPCWSTR,INT)
+    *handled = true;
+    std::wstring ws;
+    uint64_t g = c.gpr[RDX];
+    if (g) {
+      if (!guest_range(c, g, 2)) { c.gpr[RAX] = kEInvalidArg; return true; }
+      for (int i = 0; i < 4096; i++) {
+        uint16_t ch = 0; guest_read(c, g + i * 2, ch);
+        if (!ch) break;
+        if (ch >= 0xD800 && ch <= 0xDBFF) {
+          uint16_t lo = 0; guest_read(c, g + (i + 1) * 2, lo);
+          if (lo >= 0xDC00 && lo <= 0xDFFF) {
+            ws += (wchar_t)(0x10000 + ((ch - 0xD800) << 10) +
+                            (lo - 0xDC00));
+            i++; continue;
+          }
+        }
+        ws += (wchar_t)ch;
+      }
+    }
+    uint64_t ha[11] = {(uint64_t)(uintptr_t)(g ? ws.c_str() : nullptr),
+                       c.gpr[8]};
+    c.gpr[RAX] = (uint32_t)call_host(host, slot, ha);
+    return true;
+  }
+  return true;
+}
 bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
                      void* host) {
   if (slot == 0) {  // QueryInterface(riid, ppv)
@@ -942,6 +1219,9 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   { bool handled = false;
     bridge_wchar_desc(c, kind, slot, host, &handled);
     if (handled) return true; }
+  if (kind == kContext) { bool handled = false;
+    bridge_context_override(c, slot, self, host, &handled);
+    if (handled) return true; }
   MethodSig sig;
   uint32_t cslot = field32(c, self, 212);
   if (!sig_for(kind, slot, cslot, sig)) {
@@ -960,9 +1240,12 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   int argc = (int)args.size();
   for (int i = 0; i < argc && i < 11; i++) ga[i] = guest_arg(c, i);
   void* out_host = nullptr;
+  void* out2_host = nullptr;
   uint64_t out_hwnd = 0;
-  int out_idx = -1;
-  std::vector<void*> array_temp;
+  int out_idx = -1, out2_idx = -1;
+  std::vector<void*> array_temp, array2_temp, out_array_temp,
+      out2_array_temp;
+  int out_array_idx = -1, out2_array_idx = -1;
   std::vector<uint8_t> desc_copy;
   auto fail = [&](uint32_t hr, const char* why) {
     std::fprintf(stderr,
@@ -1001,23 +1284,38 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         break;
       }
       case 'H': ha[i] = (uint64_t)(uintptr_t)&out_hwnd; break;
-      case 'a': {
-        uint32_t count = sig.array_count >= 0
-            ? (uint32_t)ga[sig.array_count] : 0;
+      case 'a': case 'b': {
+        int ac = args[i] == 'a' ? sig.array_count : sig.array2_count;
+        uint32_t count = ac >= 0 ? (uint32_t)ga[ac] : 0;
         if (count > 4096) return fail(kEInvalidArg, "COM array too large");
-        array_temp.assign(count, nullptr);
+        auto& temp = args[i] == 'a' ? array_temp : array2_temp;
+        temp.assign(count, nullptr);
         for (uint32_t j = 0; j < count; j++) {
           uint64_t gobj = 0;
           if (ga[i]) guest_read(c, ga[i] + j * 8, gobj);
           if (gobj) {
             void* h = host_ptr_of(c, gobj);
             if (!h) return fail(kEInvalidArg, "fake COM in array arg");
-            array_temp[j] = h;
+            temp[j] = h;
           }
         }
-        ha[i] = (uint64_t)(uintptr_t)array_temp.data();
+        ha[i] = ga[i] ? (uint64_t)(uintptr_t)temp.data() : 0;
         break;
       }
+      case 'A': case 'B': {
+        int ac = args[i] == 'A' ? sig.array_count : sig.array2_count;
+        uint32_t count = ac >= 0 ? (uint32_t)ga[ac] : 0;
+        if (count > 4096) return fail(kEInvalidArg, "COM array too large");
+        auto& temp = args[i] == 'A' ? out_array_temp : out2_array_temp;
+        temp.assign(count, nullptr);
+        if (args[i] == 'A') out_array_idx = i; else out2_array_idx = i;
+        ha[i] = (uint64_t)(uintptr_t)temp.data();
+        break;
+      }
+      case 'q':
+        out2_idx = i;
+        ha[i] = (uint64_t)(uintptr_t)&out2_host;
+        break;
       case 'd': {  // DXGI_SWAP_CHAIN_DESC (72B), OutputWindow @+48
         if (!ga[i] || !guest_range(c, ga[i], 72))
           return fail(kEInvalidArg, "bad swapchain desc");
@@ -1079,6 +1377,48 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         return fail(kEInvalidArg, "bad COM out pointer");
     } else if (pp) {
       write_out(c, pp, 0, "bridge COM out");
+    } else if (out_host) {  // guest passed null pp: drop host ref
+      uint64_t ha2[11] = {}; call_host(out_host, 2, ha2);
+    }
+  }
+  auto wrap_array_out = [&](int idx, std::vector<void*>& temp,
+                            Kind wk, uint32_t cs) {
+    if (idx < 0) return true;
+    uint64_t garr = ga[idx];
+    for (size_t j = 0; j < temp.size(); j++) {
+      void* h = temp[j];
+      if (!garr) {
+        if (h) { uint64_t ha2[11] = {}; call_host(h, 2, ha2); }
+        continue;
+      }
+      uint64_t w = 0;
+      if (h && (int32_t)hr >= 0) {
+        w = wrap_host(c, wk, h, cs, self);
+        if (!w) return false;
+      } else if (h) {
+        uint64_t ha2[11] = {}; call_host(h, 2, ha2);
+      }
+      guest_write(c, garr + j * 8, w);
+    }
+    return true;
+  };
+  if (!wrap_array_out(out_array_idx, out_array_temp, sig.out_kind,
+                      sig.out_cslot) ||
+      !wrap_array_out(out2_array_idx, out2_array_temp, sig.out2_kind,
+                      sig.out2_cslot))
+    return fail(kEFail, "wrap array alloc");
+  if (out2_idx >= 0) {
+    uint64_t pp = ga[out2_idx];
+    if ((int32_t)hr >= 0 && out2_host && pp) {
+      uint64_t w = wrap_host(c, sig.out2_kind, out2_host,
+                             sig.out2_cslot, self);
+      if (!w) return fail(kEFail, "wrap alloc 2");
+      write_out(c, pp, w, "bridge COM out2");
+    } else {
+      if (pp) write_out(c, pp, 0, "bridge COM out2");
+      if (out2_host && !pp) {
+        uint64_t ha2[11] = {}; call_host(out2_host, 2, ha2);
+      }
     }
   }
   for (int i = 0; i < argc; i++) if (args[i] == 'H' && ga[i]) {
@@ -2255,6 +2595,9 @@ const char* com_slot_name(uint32_t kind, int slot) {
   if (kind == kContext) {
     static const char* n[] = {"QI","AddRef","Release","GetDevice","GetPrivateData","SetPrivateData","SetPrivateDataInterface","VSSetConstantBuffers","PSSetShaderResources","PSSetShader","PSSetSamplers","VSSetShader","DrawIndexed","Draw","Map","Unmap","PSSetConstantBuffers","IASetInputLayout","IASetVertexBuffers","IASetIndexBuffer","DrawIndexedInstanced","DrawInstanced","GSSetConstantBuffers","GSSetShader","IASetPrimitiveTopology","VSSetShaderResources","VSSetSamplers","Begin","End","GetData","SetPredication","GSSetShaderResources","GSSetSamplers","OMSetRenderTargets","OMSetRenderTargetsAndUAV","OMSetBlendState","OMSetDepthStencilState","SOSetTargets","DrawAuto","DrawIndexedInstancedIndirect","DrawInstancedIndirect","Dispatch","DispatchIndirect","RSSetState","RSSetViewports","RSSetScissorRects","CopySubresourceRegion","CopyResource","UpdateSubresource","CopyStructureCount","ClearRenderTargetView","ClearUAVUint","ClearUAVFloat","ClearDepthStencilView","GenerateMips","SetResourceMinLOD","GetResourceMinLOD","ResolveSubresource","ExecuteCommandList","HSSetShaderResources","HSSetShader","HSSetSamplers","HSSetConstantBuffers","DSSetShaderResources","DSSetShader","DSSetSamplers","DSSetConstantBuffers","CSSetShaderResources","CSSetUAV","CSSetShader","CSSetSamplers","CSSetConstantBuffers","VSGetConstantBuffers","PSGetShaderResources","PSGetShader","PSGetSamplers","VSGetShader","PSGetConstantBuffers","IAGetInputLayout","IAGetVertexBuffers","IAGetIndexBuffer","GSGetConstantBuffers","GSGetShader","IAGetPrimitiveTopology","VSGetShaderResources","VSGetSamplers","GetPredication","GSGetShaderResources","GSGetSamplers","OMGetRenderTargets","OMGetRenderTargetsAndUAV","OMGetBlendState","OMGetDepthStencilState","SOGetTargets","RSGetState","RSGetViewports","RSGetScissorRects","HSGetShaderResources","HSGetShader","HSGetSamplers","HSGetConstantBuffers","DSGetShaderResources","DSGetShader","DSGetSamplers","DSGetConstantBuffers","CSGetShaderResources","CSGetUAV","CSGetShader","CSGetSamplers","CSGetConstantBuffers","ClearState","Flush","GetType","GetContextFlags","FinishCommandList"};
     if (slot >= 0 && slot < (int)(sizeof n/sizeof n[0])) return n[slot];
+    static const char* x[] = {"CopySubresourceRegion1","UpdateSubresource1","DiscardResource","DiscardView","VSSetConstantBuffers1","HSSetConstantBuffers1","DSSetConstantBuffers1","GSSetConstantBuffers1","PSSetConstantBuffers1","CSSetConstantBuffers1","VSGetConstantBuffers1","HSGetConstantBuffers1","DSGetConstantBuffers1","GSGetConstantBuffers1","PSGetConstantBuffers1","CSGetConstantBuffers1","SwapDeviceContextState","ClearView","DiscardView1","UpdateTileMappings","CopyTileMappings","UpdateTiles","CopyTiles","ResizeTilePool","TiledResourceBarrier","IsAnnotationEnabled","SetMarkerInt","BeginEventInt","EndEvent","SetHardwareProtectionState","GetHardwareProtectionState","Signal","Wait"};
+    if (slot >= 115 && slot < 115 + (int)(sizeof x/sizeof x[0]))
+      return x[slot - 115];
     return "ContextExt";
   }
   if (kind == kDevice) {
