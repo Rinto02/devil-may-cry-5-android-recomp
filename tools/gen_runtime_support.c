@@ -810,6 +810,24 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
             w->seq = ws; w->no = dispatch_no; w->tid = host_tid();
             w->target = target; w->ret = ret_addr;
             w->rcx = g[1]; w->rdx = g[2]; w->r8 = g[8]; w->r9 = g[9];
+            /* First-seen Wwise target immediate log (cap 64): dump
+             * only fires at fault, guard may remove fault. */
+            static uint64_t seen[64]; static unsigned seen_n;
+            int dup = 0;
+            for (unsigned i = 0; i < seen_n; i++)
+                if (seen[i] == target) { dup = 1; break; }
+            if (!dup && seen_n < 64) {
+                seen[seen_n++] = target;
+                fprintf(stderr,
+                        "checkpoint wwise_dispatch_first #%lu target=0x%llx "
+                        "ret=0x%llx rcx=0x%llx rdx=0x%llx r8=0x%llx\n",
+                        dispatch_no, (unsigned long long)target,
+                        (unsigned long long)ret_addr,
+                        (unsigned long long)g[1],
+                        (unsigned long long)g[2],
+                        (unsigned long long)g[8]);
+                fflush(stderr);
+            }
         }
     }
     /* Normalize entry candidate: faulting path-normalize body is
@@ -954,6 +972,31 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                 (unsigned long long)g[6], (unsigned long long)g[7],
                 (unsigned long long)entry_rsp,
                 (unsigned long long)ret_addr);
+    /* Wwise Term guard (device 2026-12-27, seq0-109): gate sequence
+     * proves sink init was NEVER attempted (no xaudio load, only WMI
+     * survey), yet scheduler runs AK Term 0x1427feae0 which derefs
+     * [rdi+0x68] audio-device object = null, fault rip=0x1427feb6b.
+     * Real AK Term on uninitialized engine is a no-op; guard exactly
+     * that: field68==0 -> return 0 without executing teardown.
+     * Audio stays unproven; wwise_dispatch summary names init path. */
+    if (target == 0x1427feae0ULL) {
+        uint64_t obj = ptr_plausible(g[7]) ? g[7] : 0x147e67860ULL;
+        uint64_t field = 0;
+        memcpy(&field, (void *)(uintptr_t)(obj + 0x68), 8);
+        if (!field) {
+            static unsigned long g_term_guards;
+            fprintf(stderr,
+                    "checkpoint wwise_term_guard #%lu count=%lu obj=0x%llx "
+                    "field68=0 ret=0x%llx rcx=0x%llx rdx=0x%llx\n",
+                    dispatch_no, ++g_term_guards,
+                    (unsigned long long)obj,
+                    (unsigned long long)ret_addr,
+                    (unsigned long long)g[1], (unsigned long long)g[2]);
+            fflush(stderr);
+            g[0] = 0; g[4] = entry_rsp + 8; g[16] = ret_addr;
+            return;
+        }
+    }
     uint64_t last_target = target;
     if (!route_special(cpu, target))
         run_guest(resolve(target, kind), cpu, &last_target, entry_rsp);

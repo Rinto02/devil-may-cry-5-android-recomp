@@ -560,6 +560,10 @@ _ww = [l for l in _all if 'wwise_gate_dump' in l or 'wwise_gate_total' in l]
 print('--- wwise gate sequence (%d lines) ---' % len(_ww))
 for l in _ww:
     print(l)
+_wd = [l for l in _all if 'wwise_dispatch' in l or 'wwise_term_guard' in l]
+print('--- wwise dispatch (first 60 of %d lines) ---' % len(_wd))
+for l in _wd[:60]:
+    print(l)
 print('--- gate/steam summary (last %d of %d lines) ---' %
       (min(len(_gate), 60), len(_gate)))
 for l in _gate[-60:]:
