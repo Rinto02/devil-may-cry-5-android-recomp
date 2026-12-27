@@ -19,6 +19,9 @@ add_library(dmc5rt STATIC
   src/vulkan_clear.cpp
 )
 target_include_directories(dmc5rt PUBLIC include)
+# COM bridge dlopens DXVK (Step 4); dl is in libc on Android/bionic
+# and modern glibc, CMAKE_DL_LIBS covers older toolchains.
+target_link_libraries(dmc5rt PUBLIC ${CMAKE_DL_LIBS})
 if(ANDROID)
   target_link_libraries(dmc5rt PUBLIC log android)
 endif()

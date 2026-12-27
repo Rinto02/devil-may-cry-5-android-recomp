@@ -462,6 +462,14 @@ void load_library_impl(GuestCtx& c, const std::string& raw) {
   }
   c.gpr[RAX] = module_base(leaf);
   module_registry()[c.gpr[RAX]] = leaf;
+  if (leaf.rfind("xaudio2", 0) == 0)
+    // Wwise gate check (2026-12-27): Wwise picks XAudio2_9 when
+    // Windows 10 is reported (ours: 10.0.19045) and LoadLibrary
+    // succeeds; log it by name so the device tail settles whether
+    // Wwise ever attempted the sink before Term.
+    std::fprintf(stderr,
+        "checkpoint wwise_gate xaudio_load=%s ok=1 win=10.0.19045\n",
+        leaf.c_str());
   audio_attempt("LoadLibrary", leaf.c_str(), c.gpr[RAX]);
   static unsigned long logs = 0;
   bool audio_mod = leaf.find("xaudio") != std::string::npos ||

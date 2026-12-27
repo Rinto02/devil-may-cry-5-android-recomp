@@ -152,6 +152,34 @@ int main() {
   c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
   c.gpr[RCX]=0x4000; c.gpr[RDX]=hwnd; c.gpr[8]=0x000f; c.gpr[9]=0x000f;
   peek(c); assert(c.gpr[RAX]==0);  // region validated: no more paint
+  // Paint-loop regression (device get=1248 dispatch=1248): dispatching
+  // WM_PAINT to a WndProc that never BeginPaint/ValidateRect must not
+  // regenerate paint forever; DefWindowProc(WM_PAINT) validates too.
+  c.gpr[RCX]=hwnd; c.gpr[RDX]=0; c.gpr[8]=1; invalidate(c);
+  c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
+  c.gpr[RCX]=0x4000; c.gpr[RDX]=hwnd; c.gpr[8]=0x000f; c.gpr[9]=0x000f;
+  peek(c); assert(c.gpr[RAX]==1);
+  c.gpr[RCX]=0x4000; dispatch(c);  // guest proc does not validate
+  c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
+  c.gpr[RCX]=0x4000; c.gpr[RDX]=hwnd; c.gpr[8]=0x000f; c.gpr[9]=0x000f;
+  peek(c); assert(c.gpr[RAX]==0);  // no paint loop
+  c.gpr[RCX]=hwnd; c.gpr[RDX]=0; c.gpr[8]=1; invalidate(c);
+  auto def_proc = find_shim("user32.dll", "DefWindowProcW");
+  assert(def_proc);
+  c.gpr[RCX]=hwnd; c.gpr[RDX]=0x000f; c.gpr[8]=0; c.gpr[9]=0; def_proc(c);
+  c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
+  c.gpr[RCX]=0x4000; c.gpr[RDX]=hwnd; c.gpr[8]=0x000f; c.gpr[9]=0x000f;
+  peek(c); assert(c.gpr[RAX]==0);
+  // UpdateWindow sends paint synchronously and validates.
+  c.gpr[RCX]=hwnd; c.gpr[RDX]=0; c.gpr[8]=1; invalidate(c);
+  auto update = find_shim("user32.dll", "UpdateWindow");
+  assert(update);
+  g_seen_message = 0;
+  c.gpr[RCX]=hwnd; update(c); assert(c.gpr[RAX]==1);
+  assert(g_seen_message==0x000f);
+  c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
+  c.gpr[RCX]=0x4000; c.gpr[RDX]=hwnd; c.gpr[8]=0x000f; c.gpr[9]=0x000f;
+  peek(c); assert(c.gpr[RAX]==0);
   // SetWindowPos SWP_SHOWWINDOW shows + activates a hidden window.
   c.gpr[RCX]=hwnd; c.gpr[RDX]=0; show(c);  // SW_HIDE
   c.gpr[RCX]=hwnd; visible(c); assert(c.gpr[RAX]==0);

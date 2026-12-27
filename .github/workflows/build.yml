@@ -53,6 +53,9 @@ jobs:
           g++ -std=c++17 -Iruntime/include tests/lift_phaseb_differential_test.cpp \
             -Lbuild -ldmc5rt -o build/lift_phaseb_differential_test
           ./build/lift_phaseb_differential_test
+          g++ -std=c++17 -Wall -Wextra -Iruntime/include tests/com_bridge_host_test.cpp \
+            -Lbuild -ldmc5rt -o build/com_bridge_host_test
+          ./build/com_bridge_host_test
           for t in shim_batch shim_batch2 shim_batch3 shim_batch4 vulkan_clear gen_loader audio_save; do
             g++ -std=c++17 -Wall -Wextra -Iruntime/include tests/${t}_host_test.cpp \
               -Lbuild -ldmc5rt -o build/${t}_host_test

@@ -1,4 +1,7 @@
 #include "dmc5rt/dx11_vulkan.h"
+#include "dmc5rt/com_bridge.h"
+#include <dlfcn.h>
+#include <map>
 #include "dmc5rt/guest.h"
 #include "dmc5rt/log.h"
 #include <algorithm>
@@ -443,6 +446,715 @@ uint32_t get_parent(GuestCtx& c, Kind kind) {
                kind, (unsigned long long)obj);
   return kSOk;
 }
+// ---- Step 4 COM bridge to real host COM (DXVK) -------------------
+// Guest wrapper layout reuses the fake-COM object; +232 holds the
+// host COM pointer (0 = fake object, old path). Bridged kinds:
+// factory/adapter/output/swapchain/device/dxgi-device/child/blob/
+// multithread/debug + context GetDevice/private-data. Context draw/
+// state methods are the next step and return honest E_NOTIMPL on a
+// bridged context instead of fake no-op success. Method list and
+// status per slot: docs/COM-BRIDGE-METHODS.md.
+constexpr uint64_t kHostPtrOff = 232;
+const char* com_slot_name(uint32_t kind, int slot);
+void ensure_thunks();
+std::atomic<void*> g_host_window{nullptr};
+std::atomic<uint64_t> g_last_guest_hwnd{0x70000000ull};
+void* host_ptr_of(GuestCtx& c, uint64_t obj) {
+  uint64_t v = 0;
+  if (obj && guest_range(c, obj, 240)) guest_read(c, obj + kHostPtrOff, v);
+  return (void*)(uintptr_t)v;
+}
+struct WrapKey {
+  void* host; uint32_t kind; uintptr_t mem;
+  bool operator<(const WrapKey& o) const {
+    if (host != o.host) return host < o.host;
+    if (kind != o.kind) return kind < o.kind;
+    return mem < o.mem;
+  }
+};
+std::mutex g_wrap_m;
+std::map<WrapKey, uint64_t> g_wrappers;
+uint64_t wrap_host(GuestCtx& c, Kind kind, void* host,
+                   uint32_t creation_slot = 0, uint64_t owner = 0) {
+  if (!host) return 0;
+  ensure_thunks();
+  WrapKey key{host, (uint32_t)kind, (uintptr_t)c.mem};
+  {
+    std::lock_guard<std::mutex> lk(g_wrap_m);
+    auto it = g_wrappers.find(key);
+    if (it != g_wrappers.end()) {
+      uint64_t obj = it->second;
+      // COM identity: same host object + interface = same guest
+      // wrapper. The host reference just returned becomes this
+      // guest reference; only the guest count moves.
+      if (guest_range(c, obj, 240) &&
+          (Kind)field32(c, obj, 12) == kind &&
+          host_ptr_of(c, obj) == host) {
+        add_ref(c, obj);
+        return obj;
+      }
+      g_wrappers.erase(it);
+    }
+  }
+  uint64_t obj = make_object(c, kind);
+  if (!obj) return 0;
+  guest_write(c, obj + kHostPtrOff, (uint64_t)(uintptr_t)host);
+  if (creation_slot) set_field32(c, obj, 212, creation_slot);
+  if (owner) guest_write(c, obj + 16, owner);
+  {
+    std::lock_guard<std::mutex> lk(g_wrap_m);
+    g_wrappers[key] = obj;
+  }
+  return obj;
+}
+using HostFn = uint64_t (*)(void*, uint64_t, uint64_t, uint64_t, uint64_t,
+                            uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                            uint64_t, uint64_t, uint64_t, uint64_t);
+uint64_t call_host(void* host, int slot, const uint64_t* a) {
+  void** vt = *reinterpret_cast<void***>(host);
+  auto fn = reinterpret_cast<HostFn>(vt[slot]);
+  return fn(host, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8],
+            a[9], a[10], 0, 0);
+}
+uint64_t call_host_free(void* fnptr, const uint64_t* a) {
+  auto fn = reinterpret_cast<HostFn>(fnptr);
+  return fn((void*)(uintptr_t)a[0], a[1], a[2], a[3], a[4], a[5], a[6],
+            a[7], a[8], a[9], a[10], a[11], 0, 0);
+}
+Kind kind_from_iid(const Guid& g, uint32_t* cslot) {
+  if (cslot) *cslot = 0;
+  if (is_factory_iid(g)) return kFactory;
+  if (is_adapter_iid(g)) return kAdapter;
+  if (is_output_iid(g)) return kOutput;
+  if (iid_in(g, {kIidSwapChain, kIidSwapChain1, kIidSwapChain2,
+                 kIidSwapChain3, kIidSwapChain4})) return kSwapChain;
+  if (is_d3d11_device_iid(g)) return kDevice;
+  if (is_dxgi_device_iid(g)) return kDxgiDevice;
+  if (guid_eq(g, kIidMultithread)) return kMultithread;
+  if (guid_eq(g, kIidBlob)) return kBlob;
+  if (iid_in(g, {kIidDxgiDebug, kIidDxgiDebug1, kIidDxgiInfoQueue,
+                 kIidD3d11Debug, kIidD3d11InfoQueue})) return kDebug;
+  if (iid_in(g, {kIidContext, kIidContext1, kIidContext2, kIidContext3,
+                 kIidContext4})) return kContext;
+  static const struct { Guid g; uint32_t cs; } kChildIidTable[] = {
+    {{0xdc8e63f3,0xd12b,0x4952,{0xb4,0x7b,0x5e,0x45,0x02,0x6a,0x86,0x2d}}, 3},   // Buffer
+    {{0x806f5a1d,0xdb53,0x448c,{0x86,0x5c,0x43,0x9a,0xf2,0x62,0x56,0x4c}}, 4},   // Texture1D
+    {{0x6f15aaf2,0xd208,0x4e89,{0x9a,0xb4,0x48,0x95,0x35,0xd3,0x4f,0x9c}}, 5},   // Texture2D
+    {{0x037e866c,0xf56d,0x4357,{0xa8,0xaf,0x9d,0xab,0xbe,0x6e,0x25,0x0e}}, 6},   // Texture3D
+    {{0xb0e06fe0,0x8192,0x4e1a,{0xb1,0xca,0x36,0xd7,0x41,0x47,0x10,0xb2}}, 7},   // SRV
+    {{0x28acf509,0x7f5c,0x48f6,{0x86,0x11,0xf3,0x16,0x01,0x0a,0x63,0x80}}, 8},   // UAV
+    {{0xdfdba072,0x0b8d,0x4865,{0x87,0x5b,0xd7,0xb4,0x51,0x6c,0xc1,0x64}}, 9},   // RTV
+    {{0x9fdacc5a,0x1876,0x48c3,{0xaf,0xad,0x25,0xb9,0x4f,0x84,0xa9,0xb6}}, 10},  // DSV
+    {{0xe47bba1d,0x3d84,0x458e,{0xb8,0x36,0x46,0x68,0x04,0x96,0x92,0x85}}, 11},  // InputLayout
+    {{0x3b301d64,0xd678,0x4289,{0x88,0x97,0x22,0xf8,0x92,0x8b,0x72,0xf3}}, 12},  // VertexShader
+    {{0x38325b96,0xeffb,0x4022,{0xba,0x02,0x2e,0x79,0x5b,0x70,0x27,0x7c}}, 13},  // GeometryShader
+    {{0xea82e40d,0x51dc,0x4f33,{0x93,0xd4,0xdb,0x4c,0x91,0x8c,0x38,0x81}}, 15},  // PixelShader
+    {{0x8e5c6061,0x628a,0x4c8e,{0x82,0x64,0xbb,0xe4,0x5c,0xb2,0xd5,0xdd}}, 16},  // HullShader
+    {{0xf582c508,0x0f36,0x490c,{0x99,0x77,0x31,0x98,0x63,0x72,0x63,0x3a}}, 17},  // DomainShader
+    {{0x4f5b196e,0xc2bd,0x495e,{0xbd,0x01,0x1f,0xde,0xd3,0x8e,0x49,0x0b}}, 18},  // ComputeShader
+    {{0xa7c7c4ce,0x8b9a,0x47f2,{0x8d,0x3b,0x0c,0xfb,0x0d,0xb9,0x0d,0x3b}}, 19},  // ClassLinkage
+    {{0x75b68faa,0x974d,0x47e4,{0xa0,0x1c,0x0f,0x29,0x9d,0x88,0xfc,0xe1}}, 20},  // BlendState
+    {{0x03823efb,0x8d8f,0x4e1c,{0x9a,0xa2,0xf6,0x4b,0xb2,0xcb,0xfd,0xf1}}, 21},  // DepthStencilState
+    {{0x9bb4ab81,0xab1a,0x4d8f,{0xb5,0x06,0xfc,0x04,0x20,0x0b,0x6e,0xe7}}, 22},  // RasterizerState
+    {{0xda6fea51,0x564c,0x4487,{0x98,0x10,0xf0,0xd0,0xf9,0xb4,0xe3,0xa5}}, 23},  // SamplerState
+    {{0xd6c00747,0x87b7,0x425e,{0xb8,0x4d,0x44,0xd1,0x08,0x56,0x0a,0xfd}}, 24},  // Query
+    {{0x9eb576dd,0x9f77,0x4d86,{0x81,0xaa,0x8b,0xab,0x6f,0x63,0x3f,0xd3}}, 25},  // Predicate
+    {{0x6e8c49fb,0xa371,0x4770,{0xa4,0x40,0x29,0x08,0x60,0x22,0xb3,0x08}}, 26},  // Counter
+    {{0xef6db6a1,0x1640,0x4775,{0x88,0xeb,0x96,0x35,0xd6,0x23,0xcb,0x8c}}, 112}, // CommandList
+    {{0xcafcb56c,0x6ac3,0x4889,{0xbf,0x47,0x9e,0x23,0xbb,0xd2,0x60,0xec}}, 5},   // DXGISurface ~ Tex2D
+    {{0x034fc5a4,0x6a76,0x4d4a,{0xa3,0x3a,0x0d,0x1e,0x55,0x5d,0x7a,0x04}}, 5},   // DXGIResource
+  };
+  for (auto& e : kChildIidTable) if (guid_eq(g, e.g)) {
+    if (cslot) *cslot = e.cs;
+    return kChild;
+  }
+  return kChild;  // unknown interface: generic child wrapper, logged at QI
+}
+// Signature chars (arg0 = rdx, arg1 = r8, arg2 = r9, arg3+ = stack):
+// s scalar/handle, p guest pointer, r riid pointer, c guest COM
+// (unwrap), o COM out (wrap as out_kind), i COM out (kind from riid
+// arg), h HWND in, H HWND out, a COM array in (count = array_count
+// arg), d DXGI_SWAP_CHAIN_DESC copy with HWND patched.
+struct MethodSig {
+  const char* args = nullptr;
+  Kind out_kind = kChild;
+  uint32_t out_cslot = 0;
+  int array_count = -1;
+  bool ret64 = false;
+};
+bool sig_for(Kind kind, int slot, uint32_t cslot, MethodSig& s) {
+  auto set = [&](const char* a, Kind ok = kChild, uint32_t cs = 0,
+                 int ac = -1, bool r64 = false) {
+    s.args = a; s.out_kind = ok; s.out_cslot = cs; s.array_count = ac;
+    s.ret64 = r64; return true;
+  };
+  // IDXGIObject private-data/parent slots shared by DXGI kinds.
+  if (kind == kFactory || kind == kAdapter || kind == kSwapChain ||
+      kind == kOutput || kind == kDxgiDevice) {
+    if (slot == 3) return set("rsp");
+    if (slot == 4) return set("rc");
+    if (slot == 5) return set("rpp");
+    if (slot == 6) return set("ri");
+  }
+  switch (kind) {
+    case kFactory:
+      switch (slot) {
+        case 7: case 12: return set("so", kAdapter);
+        case 8: return set("hs");
+        case 9: return set("H");
+        case 10: return set("cdo", kSwapChain);
+        case 11: return set("so", kAdapter);
+        case 13: case 14: case 25: return set("");
+        case 15: return set("chppco", kSwapChain);
+        case 16: return set("cppco", kSwapChain);
+        case 17: return set("sp");
+        case 18: case 21: return set("hsp");
+        case 19: case 22: case 30: return set("sp");
+        case 20: case 23: case 31: return set("s");
+        case 24: return set("cpco", kSwapChain);
+        case 26: return set("sri");
+        case 27: return set("ri");
+        case 28: return set("sps");
+        case 29: return set("ssri");
+      }
+      return false;
+    case kAdapter:
+      switch (slot) {
+        case 7: return set("so", kOutput);
+        case 8: case 10: case 11: case 18: return set("p");
+        case 9: return set("rp");
+        case 12: case 16: return set("sp");
+        case 13: case 17: return set("s");
+        case 14: return set("ssp");
+        case 15: return set("sss");
+      }
+      return false;
+    case kOutput:
+      switch (slot) {
+        case 7: case 10: case 12: case 13: case 15: case 17:
+          return set(slot == 10 || slot == 12 ? "" : "p");
+        case 8: case 18: return set("sspp");
+        case 9: case 19: return set("ppc");
+        case 11: return set("cs");
+        case 14: return set("p");
+        case 16: case 20: return set("c");
+        case 21: return set("co", kChild, 5);
+        case 27: return set("p");  // Output6 GetDesc1 (WCHAR override)
+      }
+      return false;
+    case kSwapChain:
+      switch (slot) {
+        case 7: return set("ri");
+        case 8: case 22: return set(slot == 8 ? "ss" : "ssp");
+        case 9: return set("sri");
+        case 10: return set("sc");
+        case 11: return set("po", kOutput);
+        case 12: case 18: case 19: case 26: case 28: case 35:
+          return set("p");
+        case 13: return set("sssss");
+        case 39: return set("ssssspa", kChild, 0, 0);
+        case 14: return set("p");
+        case 15: case 24: return set("o", kOutput);
+        case 16: case 17: case 30: case 32: return set("p");
+        case 20: return set("H");
+        case 21: return set("ri");
+        case 23: case 33: case 36: return set("", kChild, 0, -1,
+                                             slot == 33);
+        case 25: case 27: case 29: case 31: case 34: case 38: case 40:
+          return set(slot == 29 ? "ss" : slot == 25 || slot == 34 ||
+                     slot == 40 ? "p" : "s");
+        case 37: return set("sp");
+      }
+      return false;
+    case kDxgiDevice:
+      switch (slot) {
+        case 7: return set("o", kAdapter);
+        case 8: return set("psspo", kChild, 5);
+        case 9: return set("asp", kChild, 0, 1);
+        case 10: return set("p");
+        case 11: case 12: return set("s");
+        case 13: return set("p");
+        case 14: return set("sas", kChild, 0, 0);
+        case 15: return set("sap", kChild, 0, 0);
+        case 16: return set("s");
+        case 17: return set("");
+        case 18: return set("sass", kChild, 0, 0);
+        case 19: return set("sap", kChild, 0, 0);
+      }
+      return false;
+    case kDevice:
+      if (slot >= 3 && slot <= 6) return set("ppo", kChild, slot);
+      if (slot >= 7 && slot <= 10) return set("cpo", kChild, slot);
+      if (slot == 11) return set("pspso", kChild, 11);
+      if (slot >= 12 && slot <= 18 && slot != 14)
+        return set("psco", kChild, slot);
+      if (slot == 14) return set("pspspssco", kChild, 14);
+      if (slot == 19) return set("o", kChild, 19);
+      if (slot >= 20 && slot <= 26) return set("po", kChild, slot);
+      if (slot == 27 || slot == 44 || slot == 51 || slot == 62)
+        return set("so", kContext);
+      if (slot == 28 || slot == 48 || slot == 67) return set("sri");
+      if (slot == 29) return set("sp");
+      if (slot == 30) return set("ssp");
+      if (slot == 31) return set("p");
+      if (slot == 32) return set("ppppppppp");
+      if (slot == 33) return set("sps");
+      if (slot == 34) return set("rpp");
+      if (slot == 35) return set("rsp");
+      if (slot == 36) return set("rc");
+      if (slot == 37 || slot == 38 || slot == 39 || slot == 42)
+        return set("");
+      if (slot == 40 || slot == 43 || slot == 50 || slot == 61)
+        return set("o", kContext);
+      if (slot == 41) return set("s");
+      if (slot == 45 || slot == 46 || slot == 56 || slot == 60)
+        return set("po", kChild, slot);
+      if (slot == 47) return set("spss rpo", kChild, 47);
+      if (slot == 49) return set("psri");
+      if (slot == 52) return set("cppppsp");
+      if (slot == 53) return set("sssp");
+      if (slot == 54 || slot == 55) return set("ppo", kChild, slot - 49);
+      if (slot >= 57 && slot <= 59) return set("cpo", kChild, slot - 50);
+      if (slot == 63) return set("csppss");
+      if (slot == 64) return set("psscsp");
+      if (slot == 65) return set("sp");
+      if (slot == 66) return set("s");
+      if (slot == 68) return set("ssri");
+      return false;
+    case kContext:
+      if (slot == 3) return set("o", kDevice);
+      if (slot == 4) return set("rpp");
+      if (slot == 5) return set("rsp");
+      if (slot == 6) return set("rc");
+      return false;  // draw/state: next step, honest E_NOTIMPL
+    case kChild:
+      if (slot == 3) return set("o", kDevice);
+      if (slot == 4) return set("rpp");
+      if (slot == 5) return set("rsp");
+      if (slot == 6) return set("rc");
+      if (cslot >= 3 && cslot <= 6) {  // resource
+        if (slot == 7 || slot == 10) return set("p");
+        if (slot == 8) return set("s");
+        if (slot == 9) return set("");
+      }
+      if (cslot >= 7 && cslot <= 10) {  // view
+        if (slot == 7) return set("o", kChild, 5);
+        if (slot == 8) return set("p");
+      }
+      if ((cslot >= 20 && cslot <= 26) || cslot == 45 || cslot == 46 ||
+          cslot == 56 || cslot == 60) {
+        if (slot == 7) return set("p");
+      }
+      if (cslot == 19) {  // ClassLinkage
+        if (slot == 7) return set("pso", kChild, 100);
+        if (slot == 8) return set("psssso", kChild, 100);
+      }
+      return false;
+    case kBlob:
+      if (slot == 3 || slot == 4) return set("", kChild, 0, -1, true);
+      return false;
+    case kMultithread:
+      if (slot == 3 || slot == 4 || slot == 6) return set("");
+      if (slot == 5) return set("s");
+      return false;
+    case kDebug:
+      if (slot == 3) return set("ss");
+      if (slot == 4 || slot == 5) return set("s");
+      if (slot == 6) return set("");
+      return false;
+    default:
+      return false;
+  }
+}
+uint64_t guest_arg(GuestCtx& c, int i) {
+  if (i == 0) return c.gpr[RDX];
+  if (i == 1) return c.gpr[8];
+  if (i == 2) return c.gpr[9];
+  uint64_t v = 0;
+  guest_read(c, c.gpr[RSP] + 0x28 + (uint64_t)(i - 3) * 8, v);
+  return v;
+}
+void bridge_milestone(Kind kind, int slot, uint32_t hr) {
+  if ((int32_t)hr < 0) return;
+  if (kind == kSwapChain && (slot == 8 || slot == 22)) {
+    if (!g_init) dx11_init(nullptr);
+    dx11_present();
+    if (dx11_present_count() <= 3) milestone_note("present");
+    if (dx11_present_count() <= 3 || dx11_present_count() % 60 == 0)
+      std::fprintf(stderr, "checkpoint dxvk_bridge Present count=%llu\n",
+                   (unsigned long long)dx11_present_count());
+  } else if (kind == kSwapChain && slot == 9) {
+    milestone_note("getbuffer");
+  } else if (kind == kFactory &&
+             (slot == 10 || slot == 15 || slot == 16 || slot == 24)) {
+    milestone_note("swapchain_create");
+  } else if (kind == kDevice && slot >= 3 && slot <= 28) {
+    auto cat = [&](std::atomic<uint64_t>& ctr, const char* name) {
+      if (ctr.load() == 0) milestone_note(name); else ctr++;
+    };
+    if (slot == 3) cat(g_buffer, "buffer");
+    else if (slot >= 4 && slot <= 6) cat(g_texture, "texture");
+    else if (slot == 7 || slot == 8) cat(g_view, "view");
+    else if (slot == 9) cat(g_rtv, "rtv");
+    else if (slot == 10) cat(g_dsv, "dsv");
+    else if (slot == 11) cat(g_input_layout, "input_layout");
+    else if (slot >= 12 && slot <= 18) cat(g_shader, "shader");
+    else if (slot >= 20 && slot <= 23) cat(g_state, "state");
+  }
+}
+
+// WCHAR desc override (Spider-Man repo idea, clean-room): dxvk-native
+// structs use host wchar_t (4B on Android/Linux), guest Win64 WCHAR
+// is UTF-16 (2B). Passing the guest desc pointer straight to DXVK
+// for Adapter/Output GetDesc would write a 4-byte-wchar description
+// over the guest buffer (corruption past the struct). Call host into
+// a host-sized buffer, translate name to UTF-16, copy fields at
+// guest offsets. Covers DXGI_ADAPTER_DESC/1/2/3 + OUTPUT_DESC/1.
+void host_wide_to_guest(GuestCtx& c, uint64_t dst, const uint8_t* src,
+                        int max_chars) {
+  int out = 0;
+  for (int i = 0; i < max_chars && out < max_chars - 1; i++) {
+    uint32_t cp = 0;
+    std::memcpy(&cp, src + i * sizeof(wchar_t), sizeof(wchar_t));
+    if (!cp) break;
+    if (cp >= 0x10000 && out + 2 < max_chars) {
+      cp -= 0x10000;
+      guest_write(c, dst + out * 2, (uint16_t)(0xD800 + (cp >> 10)));
+      guest_write(c, dst + (out + 1) * 2,
+                  (uint16_t)(0xDC00 + (cp & 0x3FF)));
+      out += 2;
+    } else {
+      guest_write(c, dst + out * 2, (uint16_t)cp);
+      out++;
+    }
+  }
+  guest_write(c, dst + out * 2, (uint16_t)0);
+}
+bool bridge_wchar_desc(GuestCtx& c, Kind kind, int slot, void* host,
+                       bool* handled) {
+  *handled = false;
+  bool adapter = kind == kAdapter &&
+                 (slot == 8 || slot == 10 || slot == 11 || slot == 18);
+  bool output = kind == kOutput && (slot == 7 || slot == 27);
+  if (!adapter && !output) return true;
+  *handled = true;
+  uint64_t desc = c.gpr[RDX];
+  uint32_t guest_size = adapter ? (slot == 8 ? 304 : slot == 11 ? 316 : 312)
+                                : (slot == 7 ? 96 : 148);
+  if (!desc || !guest_range(c, desc, guest_size)) {
+    c.gpr[RAX] = kEInvalidArg; return true;
+  }
+  std::vector<uint8_t> hb(768, 0);
+  uint64_t ha[11] = {(uint64_t)(uintptr_t)hb.data()};
+  uint32_t hr = (uint32_t)call_host(host, slot, ha);
+  if ((int32_t)hr < 0) { c.gpr[RAX] = hr; return true; }
+  std::memset(guest_ptr(c, desc), 0, guest_size);
+  auto rd32 = [&](size_t off) { uint32_t v; std::memcpy(&v, hb.data()+off,4); return v; };
+  auto rd64 = [&](size_t off) { uint64_t v; std::memcpy(&v, hb.data()+off,8); return v; };
+  if (adapter) {
+    size_t name_b = 128 * sizeof(wchar_t);
+    host_wide_to_guest(c, desc, hb.data(), 128);
+    guest_write(c, desc + 256, rd32(name_b));      // VendorId
+    guest_write(c, desc + 260, rd32(name_b + 4));  // DeviceId
+    guest_write(c, desc + 264, rd32(name_b + 8));  // SubSysId
+    guest_write(c, desc + 268, rd32(name_b + 12)); // Revision
+    size_t mem = (name_b + 16 + 7) & ~size_t(7);
+    guest_write(c, desc + 272, rd64(mem));         // DedicatedVideo
+    guest_write(c, desc + 280, rd64(mem + 8));     // DedicatedSystem
+    guest_write(c, desc + 288, rd64(mem + 16));    // SharedSystem
+    guest_write(c, desc + 296, rd64(mem + 24));    // AdapterLuid
+    if (slot != 8) guest_write(c, desc + 304, rd32(mem + 32));  // Flags
+    if (slot == 11) {  // Desc2 granularity enums
+      guest_write(c, desc + 308, rd32(mem + 36));
+      guest_write(c, desc + 312, rd32(mem + 40));
+    }
+  } else {
+    size_t name_b = 32 * sizeof(wchar_t);
+    host_wide_to_guest(c, desc, hb.data(), 32);
+    for (int i = 0; i < 4; i++)  // DesktopCoordinates RECT
+      guest_write(c, desc + 64 + i * 4, rd32(name_b + i * 4));
+    guest_write(c, desc + 80, rd32(name_b + 16));  // AttachedToDesktop
+    guest_write(c, desc + 84, rd32(name_b + 20));  // Rotation
+    size_t mon = (name_b + 24 + 7) & ~size_t(7);
+    guest_write(c, desc + 88, rd64(mon));          // Monitor (host ptr,
+                                                   // guest only compares)
+    if (slot == 27) {  // Desc1 tail: bits/colorspace/primaries/lum.
+      size_t tail_h = mon + 8, tail_g = 96;
+      for (int i = 0; i < 13; i++)
+        guest_write(c, desc + tail_g + i * 4, rd32(tail_h + i * 4));
+    }
+  }
+  static std::atomic<int> logs{0};
+  if (logs.fetch_add(1) < 8)
+    std::fprintf(stderr,
+        "checkpoint dxvk_bridge wchar_desc kind=%u slot=%d guest_size=%u\n",
+        kind, slot, guest_size);
+  c.gpr[RAX] = kSOk;
+  return true;
+}
+bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
+                     void* host) {
+  if (slot == 0) {  // QueryInterface(riid, ppv)
+    Guid g{};
+    if (!c.gpr[RDX] || !c.gpr[8] || !guest_read(c, c.gpr[RDX], g)) {
+      c.gpr[RAX] = kEInvalidArg; return true;
+    }
+    void* out = nullptr;
+    uint64_t ha[11] = {(uint64_t)(uintptr_t)guest_ptr(c, c.gpr[RDX]),
+                       (uint64_t)(uintptr_t)&out};
+    uint32_t hr = (uint32_t)call_host(host, 0, ha);
+    if ((int32_t)hr >= 0 && out) {
+      uint32_t cs = 0;
+      Kind wk = kind_from_iid(g, &cs);
+      uint64_t wrap = wrap_host(c, wk, out, cs, self);
+      if (!wrap) { c.gpr[RAX] = kEFail; return true; }
+      write_out(c, c.gpr[8], wrap, "bridge QI ppv");
+      log_iid("bridge QI OK", kind, g);
+    } else {
+      write_out(c, c.gpr[8], 0, "bridge QI ppv");
+      log_iid("bridge QI fail", kind, g);
+    }
+    c.gpr[RAX] = hr; return true;
+  }
+  if (slot == 1) {  // AddRef
+    uint64_t ha[11] = {};
+    uint32_t r = (uint32_t)call_host(host, 1, ha);
+    add_ref(c, self);
+    c.gpr[RAX] = r; return true;
+  }
+  if (slot == 2) {  // Release
+    uint64_t ha[11] = {};
+    uint32_t r = (uint32_t)call_host(host, 2, ha);
+    uint32_t gr = field32(c, self, 8);
+    gr = gr ? gr - 1 : 0;
+    set_field32(c, self, 8, gr);
+    if (!gr) {
+      guest_write(c, self + kHostPtrOff, (uint64_t)0);
+      set_field32(c, self, 12, kDead);
+      std::lock_guard<std::mutex> lk(g_wrap_m);
+      for (auto it = g_wrappers.begin(); it != g_wrappers.end();) {
+        if (it->second == self) it = g_wrappers.erase(it);
+        else ++it;
+      }
+    }
+    c.gpr[RAX] = r; return true;
+  }
+  { bool handled = false;
+    bridge_wchar_desc(c, kind, slot, host, &handled);
+    if (handled) return true; }
+  MethodSig sig;
+  uint32_t cslot = field32(c, self, 212);
+  if (!sig_for(kind, slot, cslot, sig)) {
+    static std::map<uint32_t, int> seen;
+    uint32_t key = ((uint32_t)kind << 16) | (uint32_t)slot;
+    if (++seen[key] <= 2)
+      std::fprintf(stderr,
+          "checkpoint dxvk_bridge E_NOTIMPL kind=%u slot=%d name=%s "
+          "(next step)\n", kind, slot, com_slot_name(kind, slot));
+    c.gpr[RAX] = kENotImpl; return true;
+  }
+  // Strip spaces from the one spaced signature (CreateDeviceContextState).
+  std::string args;
+  for (const char* p = sig.args; *p; p++) if (*p != ' ') args += *p;
+  uint64_t ga[11] = {}, ha[11] = {};
+  int argc = (int)args.size();
+  for (int i = 0; i < argc && i < 11; i++) ga[i] = guest_arg(c, i);
+  void* out_host = nullptr;
+  uint64_t out_hwnd = 0;
+  int out_idx = -1;
+  std::vector<void*> array_temp;
+  std::vector<uint8_t> desc_copy;
+  auto fail = [&](uint32_t hr, const char* why) {
+    std::fprintf(stderr,
+        "checkpoint dxvk_bridge FAIL kind=%u slot=%d name=%s hr=0x%x %s\n",
+        kind, slot, com_slot_name(kind, slot), hr, why);
+    c.gpr[RAX] = hr;
+    return true;
+  };
+  for (int i = 0; i < argc; i++) {
+    switch (args[i]) {
+      case 's': ha[i] = ga[i]; break;
+      case 'p': case 'r':
+        if (ga[i] && !guest_range(c, ga[i], 1))
+          return fail(kEInvalidArg, "bad guest pointer arg");
+        ha[i] = ga[i] ? (uint64_t)(uintptr_t)guest_ptr(c, ga[i]) : 0;
+        break;
+      case 'c': {
+        if (!ga[i]) { ha[i] = 0; break; }
+        void* h = host_ptr_of(c, ga[i]);
+        if (!h) return fail(kEInvalidArg, "fake COM arg to bridged call");
+        ha[i] = (uint64_t)(uintptr_t)h;
+        break;
+      }
+      case 'o': case 'i':
+        out_idx = i;
+        ha[i] = (uint64_t)(uintptr_t)&out_host;
+        break;
+      case 'h': {
+        if (ga[i]) g_last_guest_hwnd.store(ga[i]);
+        void* hw = g_host_window.load();
+        if (ga[i] && !hw &&
+            (kind == kFactory && (slot == 15 || slot == 18 || slot == 21)))
+          return fail(kDxgiUnsupported,
+                      "no host window set (APK shell must set it)");
+        ha[i] = ga[i] ? (uint64_t)(uintptr_t)hw : 0;
+        break;
+      }
+      case 'H': ha[i] = (uint64_t)(uintptr_t)&out_hwnd; break;
+      case 'a': {
+        uint32_t count = sig.array_count >= 0
+            ? (uint32_t)ga[sig.array_count] : 0;
+        if (count > 4096) return fail(kEInvalidArg, "COM array too large");
+        array_temp.assign(count, nullptr);
+        for (uint32_t j = 0; j < count; j++) {
+          uint64_t gobj = 0;
+          if (ga[i]) guest_read(c, ga[i] + j * 8, gobj);
+          if (gobj) {
+            void* h = host_ptr_of(c, gobj);
+            if (!h) return fail(kEInvalidArg, "fake COM in array arg");
+            array_temp[j] = h;
+          }
+        }
+        ha[i] = (uint64_t)(uintptr_t)array_temp.data();
+        break;
+      }
+      case 'd': {  // DXGI_SWAP_CHAIN_DESC (72B), OutputWindow @+48
+        if (!ga[i] || !guest_range(c, ga[i], 72))
+          return fail(kEInvalidArg, "bad swapchain desc");
+        desc_copy.assign(guest_ptr(c, ga[i]), guest_ptr(c, ga[i]) + 72);
+        uint64_t ghwnd = 0;
+        std::memcpy(&ghwnd, desc_copy.data() + 48, 8);
+        if (ghwnd) g_last_guest_hwnd.store(ghwnd);
+        void* hw = g_host_window.load();
+        if (ghwnd && !hw)
+          return fail(kDxgiUnsupported,
+                      "no host window set (APK shell must set it)");
+        uint64_t hv = (uint64_t)(uintptr_t)hw;
+        std::memcpy(desc_copy.data() + 48, &hv, 8);
+        ha[i] = (uint64_t)(uintptr_t)desc_copy.data();
+        break;
+      }
+      default: return fail(kEFail, "bad signature");
+    }
+  }
+  uint64_t ret = call_host(host, slot, ha);
+  uint32_t hr = (uint32_t)ret;
+  // Blob buffer pointer must be guest-readable.
+  if (kind == kBlob && slot == 3 && ret && !c.identity_mem) {
+    uint64_t ha2[11] = {};
+    uint64_t size = call_host(host, 4, ha2);
+    uint64_t backing = 0;
+    guest_read(c, self + 24, backing);
+    if (!backing) {
+      backing = alloc_guest(c, size ? size : 1);
+      if (backing && size)
+        std::memcpy(guest_ptr(c, backing), (void*)(uintptr_t)ret,
+                    (size_t)size);
+      guest_write(c, self + 24, backing);
+    }
+    c.gpr[RAX] = backing;
+    return true;
+  }
+  if (out_idx >= 0) {
+    uint64_t pp = ga[out_idx];
+    if ((int32_t)hr >= 0 && out_host) {
+      Kind wk = sig.out_kind;
+      uint32_t cs = sig.out_cslot;
+      if (args[out_idx] == 'i') {
+        // Kind from the riid argument ('r' in the signature).
+        for (int i = 0; i < argc; i++) if (args[i] == 'r') {
+          Guid g{};
+          if (ga[i] && guest_read(c, ga[i], g)) wk = kind_from_iid(g, &cs);
+          break;
+        }
+      }
+      uint64_t owner = (wk == kChild || wk == kContext) ? self : 0;
+      if (kind == kSwapChain && slot == 9) cs = 5;  // backbuffer Tex2D
+      uint64_t wrap = wrap_host(c, wk, out_host, cs, owner);
+      if (!wrap) return fail(kEFail, "wrap alloc");
+      if (kind == kSwapChain && slot == 9)
+        set_field32(c, wrap, 224, 1);  // backbuffer mark (RTV check)
+      if (wk == kContext) guest_write(c, wrap + 16, self);
+      if (!write_out(c, pp, wrap, "bridge COM out"))
+        return fail(kEInvalidArg, "bad COM out pointer");
+    } else if (pp) {
+      write_out(c, pp, 0, "bridge COM out");
+    }
+  }
+  for (int i = 0; i < argc; i++) if (args[i] == 'H' && ga[i]) {
+    uint64_t gv = out_hwnd ? g_last_guest_hwnd.load() : 0;
+    guest_write(c, ga[i], gv);
+  }
+  bridge_milestone(kind, slot, hr);
+  c.gpr[RAX] = sig.ret64 ? ret : hr;
+  return true;
+}
+// Backend loading (dlopen DXVK) + test injection.
+struct Backend {
+  bool tried = false, ok = false;
+  void* create_device = nullptr;
+  void* create_device_and_swapchain = nullptr;
+  void* create_dxgi_factory1 = nullptr;
+  void* create_dxgi_factory2 = nullptr;
+  void* dxgi_get_debug_interface1 = nullptr;
+};
+Backend g_backend;
+DxvkBackendFns g_test_backend;
+bool g_test_backend_set = false;
+bool bridge_enabled() {
+  if (g_test_backend_set) return true;
+  const char* e = std::getenv("DMC5RT_DXVK");
+  return e && e[0] == '1';
+}
+const Backend* load_backend() {
+  if (g_test_backend_set) {
+    static Backend b;
+    b.tried = b.ok = true;
+    b.create_device = g_test_backend.create_device;
+    b.create_device_and_swapchain =
+        g_test_backend.create_device_and_swapchain;
+    b.create_dxgi_factory1 = g_test_backend.create_dxgi_factory1;
+    b.create_dxgi_factory2 = g_test_backend.create_dxgi_factory2;
+    b.dxgi_get_debug_interface1 =
+        g_test_backend.dxgi_get_debug_interface1;
+    return &b;
+  }
+  if (g_backend.tried) return g_backend.ok ? &g_backend : nullptr;
+  g_backend.tried = true;
+#if defined(__unix__) || defined(__ANDROID__)
+  const char* dir = std::getenv("DMC5RT_DXVK_DIR");
+  auto path = [&](const char* name) {
+    return dir ? std::string(dir) + "/" + name : std::string(name);
+  };
+  void* d3d = dlopen(path("libdxvk_d3d11.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+  void* dxgi = dlopen(path("libdxvk_dxgi.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!d3d || !dxgi) {
+    std::fprintf(stderr,
+        "checkpoint dxvk_bridge load FAIL d3d11=%p dxgi=%p err=%s\n",
+        d3d, dxgi, dlerror() ? dlerror() : "?");
+    return nullptr;
+  }
+  g_backend.create_device = dlsym(d3d, "D3D11CreateDevice");
+  g_backend.create_device_and_swapchain =
+      dlsym(d3d, "D3D11CreateDeviceAndSwapChain");
+  g_backend.create_dxgi_factory1 = dlsym(dxgi, "CreateDXGIFactory1");
+  g_backend.create_dxgi_factory2 = dlsym(dxgi, "CreateDXGIFactory2");
+  g_backend.dxgi_get_debug_interface1 =
+      dlsym(dxgi, "DXGIGetDebugInterface1");
+  g_backend.ok = g_backend.create_device &&
+                 g_backend.create_device_and_swapchain &&
+                 g_backend.create_dxgi_factory1;
+  std::fprintf(stderr,
+      "checkpoint dxvk_bridge load ok=%d create=%p swap=%p factory=%p\n",
+      g_backend.ok ? 1 : 0, g_backend.create_device,
+      g_backend.create_device_and_swapchain,
+      g_backend.create_dxgi_factory1);
+  return g_backend.ok ? &g_backend : nullptr;
+#else
+  return nullptr;
+#endif
+}
+
 void com_dispatch_inner(GuestCtx& c, int slot) {
   uint64_t self = c.gpr[RCX];
   if (!guest_range(c, self, 160)) {
@@ -451,6 +1163,10 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
     c.gpr[RAX] = kEInvalidArg; return;
   }
   Kind kind = (Kind)field32(c, self, 12);
+  if (void* host = host_ptr_of(c, self)) {
+    bridge_dispatch(c, kind, slot, self, host);
+    return;
+  }
   {  // Name every COM call once per kind+slot: after-latency fatal
      // had no log between SetMaximumFrameLatency and FatalAppExitW.
     static std::map<uint32_t, int> seen;
@@ -1596,6 +2312,30 @@ void s_create_dxgi_factory1(GuestCtx& c) {  // (riid, ppFactory)
   if (!c.gpr[RCX] || !c.gpr[RDX] || !guest_read(c, c.gpr[RCX], g)) {
     c.gpr[RAX] = kEInvalidArg; return;
   }
+  if (bridge_enabled()) {
+    const Backend* b = load_backend();
+    if (!b || !b->create_dxgi_factory1) {
+      guest_write(c, c.gpr[RDX], (uint64_t)0);
+      std::fprintf(stderr, "checkpoint dxvk_bridge factory FAIL no backend\n");
+      c.gpr[RAX] = kEFail; return;
+    }
+    void* out = nullptr;
+    uint64_t ha[12] = {(uint64_t)(uintptr_t)guest_ptr(c, c.gpr[RCX]),
+                       (uint64_t)(uintptr_t)&out};
+    uint32_t hr = (uint32_t)call_host_free(b->create_dxgi_factory1, ha);
+    if ((int32_t)hr >= 0 && out) {
+      uint64_t wrap = wrap_host(c, kFactory, out);
+      guest_write(c, c.gpr[RDX], wrap);
+      std::fprintf(stderr,
+          "checkpoint dxvk_bridge CreateDXGIFactory1 wrap=0x%llx\n",
+          (unsigned long long)wrap);
+      c.gpr[RAX] = wrap ? kSOk : kEFail;
+    } else {
+      guest_write(c, c.gpr[RDX], (uint64_t)0);
+      c.gpr[RAX] = hr;
+    }
+    return;
+  }
   if (!iid_allowed(kFactory, g)) {
     guest_write(c, c.gpr[RDX], (uint64_t)0);
     log_iid("E_NOINTERFACE factory", kFactory, g);
@@ -1621,6 +2361,23 @@ void s_dxgi_debug_interface(GuestCtx& c) {  // (flags, riid, ppDebug)
   Guid g{};
   if (!c.gpr[RDX] || !c.gpr[8] || !guest_read(c, c.gpr[RDX], g)) {
     c.gpr[RAX] = kEInvalidArg; return;
+  }
+  if (bridge_enabled()) {
+    const Backend* b = load_backend();
+    if (!b || !b->dxgi_get_debug_interface1) {
+      guest_write(c, c.gpr[8], (uint64_t)0);
+      c.gpr[RAX] = kENotImpl; return;
+    }
+    void* out = nullptr;
+    uint64_t ha[12] = {c.gpr[RCX],
+                       (uint64_t)(uintptr_t)guest_ptr(c, c.gpr[RDX]),
+                       (uint64_t)(uintptr_t)&out};
+    uint32_t hr = (uint32_t)call_host_free(b->dxgi_get_debug_interface1, ha);
+    if ((int32_t)hr >= 0 && out)
+      guest_write(c, c.gpr[8], wrap_host(c, kDebug, out));
+    else
+      guest_write(c, c.gpr[8], (uint64_t)0);
+    c.gpr[RAX] = hr; return;
   }
   if (!iid_allowed(kDebug, g)) {
     guest_write(c, c.gpr[8], (uint64_t)0);
@@ -1673,6 +2430,77 @@ void d3d11_create_common(GuestCtx& c, bool with_swap) {
     std::fprintf(stderr, "checkpoint d3d11_create FAIL hr=0x%x %s\n", hr, why);
     c.gpr[RAX] = hr;
   };
+  if (bridge_enabled()) {
+    const Backend* b = load_backend();
+    void* fn = with_swap ? (b ? b->create_device_and_swapchain : nullptr)
+                         : (b ? b->create_device : nullptr);
+    if (!fn) { fail(kEFail, "dxvk_bridge no backend"); return; }
+    void* host_adapter = nullptr;
+    if (adapter) {
+      host_adapter = host_ptr_of(c, adapter);
+      if (!host_adapter) { fail(kEInvalidArg, "fake adapter to bridged create"); return; }
+    }
+    std::vector<uint8_t> desc_copy;
+    void* desc_ptr = nullptr;
+    if (with_swap) {
+      if (!swap_desc || !guest_range(c, swap_desc, 72)) {
+        fail(kEInvalidArg, "bad swapchain desc"); return;
+      }
+      desc_copy.assign(guest_ptr(c, swap_desc), guest_ptr(c, swap_desc) + 72);
+      uint64_t ghwnd = 0;
+      std::memcpy(&ghwnd, desc_copy.data() + 48, 8);
+      if (ghwnd) g_last_guest_hwnd.store(ghwnd);
+      void* hw = g_host_window.load();
+      if (ghwnd && !hw) {
+        fail(kDxgiUnsupported, "dxvk_bridge no host window set"); return;
+      }
+      uint64_t hv = (uint64_t)(uintptr_t)hw;
+      std::memcpy(desc_copy.data() + 48, &hv, 8);
+      desc_ptr = desc_copy.data();
+    }
+    void *out_dev = nullptr, *out_ctx = nullptr, *out_swap = nullptr;
+    uint32_t out_level = 0;
+    uint64_t ha[12] = {};
+    ha[0] = (uint64_t)(uintptr_t)host_adapter;
+    ha[1] = driver;
+    ha[2] = c.gpr[8];  // software module handle
+    ha[3] = flags;
+    ha[4] = levels ? (uint64_t)(uintptr_t)guest_ptr(c, levels) : 0;
+    ha[5] = num_levels;
+    ha[6] = sdk;
+    if (with_swap) {
+      ha[7] = (uint64_t)(uintptr_t)desc_ptr;
+      ha[8] = (uint64_t)(uintptr_t)&out_swap;
+      ha[9] = (uint64_t)(uintptr_t)&out_dev;
+      ha[10] = (uint64_t)(uintptr_t)&out_level;
+      ha[11] = (uint64_t)(uintptr_t)&out_ctx;
+    } else {
+      ha[7] = (uint64_t)(uintptr_t)&out_dev;
+      ha[8] = (uint64_t)(uintptr_t)&out_level;
+      ha[9] = (uint64_t)(uintptr_t)&out_ctx;
+    }
+    uint32_t hr = (uint32_t)call_host_free(fn, ha);
+    if ((int32_t)hr < 0 || !out_dev) {
+      fail(hr ? hr : kEFail, "dxvk_bridge create"); return;
+    }
+    uint64_t dev = wrap_host(c, kDevice, out_dev);
+    uint64_t ctx = out_ctx ? wrap_host(c, kContext, out_ctx, 0, dev) : 0;
+    uint64_t swap = out_swap ? wrap_host(c, kSwapChain, out_swap) : 0;
+    if (ctx) guest_write(c, ctx + 16, dev);
+    if (dev) { set_field32(c, dev, 24, out_level); set_field32(c, dev, 28, flags); }
+    if (pp_device) guest_write(c, pp_device, dev);
+    if (pp_ctx) guest_write(c, pp_ctx, ctx);
+    if (pp_swap) guest_write(c, pp_swap, swap);
+    if (p_level) guest_write(c, p_level, out_level);
+    if (!g_init) dx11_init(nullptr);
+    milestone_note(with_swap ? "swapchain_and_device" : "device_create");
+    std::fprintf(stderr,
+        "checkpoint dxvk_bridge d3d11_create OK dev=0x%llx ctx=0x%llx "
+        "swap=0x%llx level=0x%x\n", (unsigned long long)dev,
+        (unsigned long long)ctx, (unsigned long long)swap, out_level);
+    c.gpr[RAX] = kSOk;
+    return;
+  }
   if (sdk != 7) { fail(kEInvalidArg, "sdk!=7"); return; }
   if (adapter && driver != 0) { fail(kEInvalidArg, "adapter+driverType"); return; }
   if (driver == 2 || driver == 3) {  // REFERENCE/SOFTWARE: none here
@@ -1792,6 +2620,23 @@ void s_d3d_compile(GuestCtx& c) {
   c.gpr[RAX] = kENotImpl;
 }
 }  // namespace
+void dx11_set_host_window(void* native_window) {
+  g_host_window.store(native_window);
+  std::fprintf(stderr, "checkpoint dxvk_bridge host_window=%p\n",
+               native_window);
+}
+void* dx11_host_window() { return g_host_window.load(); }
+bool dxvk_bridge_enabled() { return bridge_enabled(); }
+uint64_t com_bridge_wrap_host(GuestCtx& c, uint32_t kind, void* host_obj) {
+  return wrap_host(c, (Kind)kind, host_obj);
+}
+void* com_bridge_host_ptr(GuestCtx& c, uint64_t guest_obj) {
+  return host_ptr_of(c, guest_obj);
+}
+void com_bridge_set_backend_for_test(const DxvkBackendFns* fns) {
+  if (fns) { g_test_backend = *fns; g_test_backend_set = true; }
+  else g_test_backend_set = false;
+}
 void register_dx_shims() {
   register_shim("dxgi.dll", "CreateDXGIFactory", s_create_dxgi_factory1);
   register_shim("dxgi.dll", "CreateDXGIFactory1", s_create_dxgi_factory1);
