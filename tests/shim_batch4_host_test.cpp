@@ -783,6 +783,99 @@ int main() {
   uint64_t qsink=0; guest_read(ctx,PP,qsink); CHECK(qsink!=0);
   CHECK(com_call(qsink,3,1,PP)==0);  // Indicate on our sink
   CHECK(com_call(qsink,4,0,0)==0);   // SetStatus
+  // Wwise gate batch: EnumAudioEndpoints pp is R9 (was stack arg --
+  // collection written to garbage, caller pp left uninitialized).
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(enumerator,3,0,1,PP)==0);
+  uint64_t coll=0; guest_read(ctx,PP,coll); CHECK(coll!=0);
+  uint32_t coll_n=0; guest_write(ctx,PP,(uint32_t)0);
+  CHECK(com_call(coll,3,PP)==0); guest_read(ctx,PP,coll_n); CHECK(coll_n==1);
+  // IAudioClient2/3 slots (QI succeeds, E_NOTIMPL was silent abort).
+  guest_write(ctx,PP,(uint32_t)0xdead);
+  CHECK(com_call(client3,15,0,PP)==0);  // IsOffloadCapable -> FALSE
+  uint32_t offload=9; guest_read(ctx,PP,offload); CHECK(offload==0);
+  stack(0,PP+16); stack(1,PP+24);
+  CHECK(com_call(client3,18,mix,PP,PP+8)==0);  // shared-mode period
+  uint32_t def_frames=0; guest_read(ctx,PP,def_frames); CHECK(def_frames==480);
+  stack(0,0);
+  CHECK(com_call(client3,20,0,480,mix)==0);  // InitializeSharedAudioStream
+  // Session/endpoint out-params must be written, not S_OK-only.
+  put_guid(G2,0xF4B1A599,0x7266,0x4319,{0xA8,0xCA,0xE7,0x0A,0xCB,0x11,0xE8,0xCD});
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(client,14,G2,PP)==0);  // GetService session control
+  uint64_t sess=0; guest_read(ctx,PP,sess); CHECK(sess!=0);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(sess,4,PP)==0);  // GetDisplayName
+  uint64_t sess_name=0; guest_read(ctx,PP,sess_name); CHECK(sess_name!=0);
+  CHECK(com_call(sess,15)==1);  // IsSystemSoundsSession S_FALSE
+  put_guid(G2,0x5CDF2C82,0x841E,0x4546,{0x97,0x22,0x0C,0xF7,0x40,0x78,0x22,0x9A});
+  stack(0,PP); guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(device,3,G2,0x17,0)==0);  // Activate endpoint volume
+  uint64_t epv=0; guest_read(ctx,PP,epv); CHECK(epv!=0);
+  std::memset(ctx.mem+PP,0xEE,32);
+  CHECK(com_call(epv,20,PP,PP+8,PP+16)==0);  // GetVolumeRange
+  float vmax=9; std::memcpy(&vmax,ctx.mem+PP+8,4); CHECK(vmax==0.0f);
+  // XAudio2 voice outs + submix format + honest bad-format/mastering.
+  // (original source was Released above: fresh voice for out-params)
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(xa,5,PP,mix,0)==0);
+  uint64_t source2=0; guest_read(ctx,PP,source2); CHECK(source2!=0);
+  std::memset(ctx.mem+PP,0,32);
+  CHECK(com_call(source2,18,2,PP)==0);  // GetChannelVolumes
+  float vol0=0; std::memcpy(&vol0,ctx.mem+PP,4); CHECK(vol0==1.0f);
+  std::memset(ctx.mem+PP,0xEE,16);
+  CHECK(com_call(source2,10,PP)==0);  // GetFilterParameters
+  float ffreq=0; std::memcpy(&ffreq,ctx.mem+PP+4,4); CHECK(ffreq==1.0f);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(xa,6,PP,2,44100)==0);  // CreateSubmixVoice ch/rate
+  uint64_t submix=0; guest_read(ctx,PP,submix); CHECK(submix!=0);
+  std::memset(ctx.mem+PP,0,16);
+  CHECK(com_call(submix,3,PP)==0);  // GetVoiceDetails
+  uint32_t sub_rate=0; guest_read(ctx,PP+4,sub_rate); CHECK(sub_rate==44100);
+  std::memset(ctx.mem+BUF,0,64); guest_write(ctx,PP,(uint64_t)0xdead);
+  CHECK(com_call(xa,5,PP,BUF,0)==0x88960001ull);  // bad source format
+  guest_write(ctx,PP,(uint64_t)0xdead);
+  CHECK(com_call(xa,7,PP,99,48000)==0x88960001ull);  // bad mastering ch
+  uint64_t ppv2=1; guest_read(ctx,PP,ppv2); CHECK(ppv2==0);
+  // CoCreateInstanceEx / CoGetClassObject / ActivateAudioInterfaceAsync.
+  put_guid(G1,0xBCDE0395,0xE52F,0x467C,{0x8E,0x3D,0xC4,0x57,0x92,0x91,0x69,0x2E});
+  put_guid(G2,0xA95664D2,0x9614,0x4F35,{0xA7,0x46,0xDE,0x8D,0xB6,0x36,0x17,0xE6});
+  std::memset(ctx.mem+BUF,0,64); guest_write(ctx,BUF,G2);
+  stack(0,1); stack(1,BUF);
+  CHECK(call("ole32.dll","CoCreateInstanceEx",G1,0,0x17,0)==0);
+  uint64_t ex_obj=0; guest_read(ctx,BUF+8,ex_obj); CHECK(ex_obj!=0);
+  put_guid(G2,0x00000001,0,0,{0xC0,0,0,0,0,0,0,0x46});
+  stack(0,PP); guest_write(ctx,PP,(uint64_t)0);
+  CHECK(call("ole32.dll","CoGetClassObject",G1,1,0,G2)==0);
+  uint64_t factory=0; guest_read(ctx,PP,factory); CHECK(factory!=0);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(factory,3,0,G2,PP)==0);  // IClassFactory::CreateInstance
+  uint64_t fact_obj=0; guest_read(ctx,PP,fact_obj); CHECK(fact_obj!=0);
+  put16(A,"{0.0.0.00000000}.{dmc5rt}");
+  put_guid(G2,0x1CB9AD4C,0xDBFA,0x4C32,{0xB1,0x78,0xC2,0xF5,0x68,0xA7,0x03,0xB2});
+  indicate_calls=0;
+  // Fresh handler object: sink_obj (0x9100) aliases G2 in this test.
+  uint64_t handler_vt=0x9800, handler_obj=0x9900;
+  for (int i=0;i<5;i++) guest_write(ctx,handler_vt+i*8,(uint64_t)0);
+  guest_write(ctx,handler_vt+3*8,0x7FF190000000ull);  // ActivateCompleted
+  guest_write(ctx,handler_obj,handler_vt);
+  stack(0,PP); guest_write(ctx,PP,(uint64_t)0);
+  CHECK(call("mmdevapi.dll","ActivateAudioInterfaceAsync",A,G2,0,handler_obj)==0);
+  uint64_t act_op=0; guest_read(ctx,PP,act_op); CHECK(act_op!=0);
+  CHECK(indicate_calls==1);  // ActivateCompleted delivered
+  guest_write(ctx,PP+8,(uint32_t)0xdead); guest_write(ctx,PP+16,(uint64_t)0);
+  CHECK(com_call(act_op,3,PP+8,PP+16)==0);  // GetActivateResult
+  uint32_t act_hr=9; guest_read(ctx,PP+8,act_hr); CHECK(act_hr==0);
+  uint64_t act_iface=0; guest_read(ctx,PP+16,act_iface); CHECK(act_iface!=0);
+  // avrt task-name / responsiveness + redist version-info create.
+  put16(A,"Pro Audio"); guest_write(ctx,PP,(uint32_t)0xdead);
+  CHECK(call("avrt.dll","AvSetMmThreadCharacteristicsW",A,PP)!=0);
+  guest_write(ctx,PP,(uint32_t)0);
+  CHECK(call("avrt.dll","AvQuerySystemResponsiveness",PP)==1);
+  uint32_t resp=0; guest_read(ctx,PP,resp); CHECK(resp==20);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(call("xaudio2_9redist.dll","XAudio2CreateWithVersionInfo",PP,0,0,0x0A000000)==0);
+  uint64_t xa3=0; guest_read(ctx,PP,xa3); CHECK(xa3!=0);
   CHECK(call("ole32.dll","CoInitializeSecurity",0,0xFFFFFFFFull,0,10)==0);
   std::printf("shim_batch4: %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;

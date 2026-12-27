@@ -147,6 +147,47 @@ int main() {
   guest_write(ctx,E,(uint32_t)276);
   CHECK(call(K,"GetVersionExW",E)==1);
   CHECK(call(K,"GetVersion")==((19045ull<<16)|10));
+  // Wwise gate category (device: no wwise_gate load line, xaudio2=0):
+  // GetModuleHandle must NOT mint a base for a never-loaded dynamic
+  // audio module; after LoadLibrary it must. ExW + A-version forms.
+  put16(A,"xaudio2_9.dll");
+  CHECK(call(K,"GetModuleHandleW",A)==0 && call(K,"GetLastError")==126);
+  guest_write(ctx,E,(uint64_t)0xdead);
+  CHECK(call(K,"GetModuleHandleExW",0,A,E)==0);
+  uint64_t ex_out=1; guest_read(ctx,E,ex_out); CHECK(ex_out==0);
+  uint64_t xa_mod = call(K,"LoadLibraryW",A); CHECK(xa_mod!=0);
+  CHECK(call(K,"GetModuleHandleW",A)==xa_mod);
+  guest_write(ctx,E,(uint64_t)0);
+  CHECK(call(K,"GetModuleHandleExW",0,A,E)==1);
+  guest_read(ctx,E,ex_out); CHECK(ex_out==xa_mod);
+  put8(B,"XAudio2Create");
+  CHECK(call(K,"GetProcAddress",xa_mod,B)!=0);
+  // VerifyVersionInfoA / GetVersionExA EX tail at A offsets (148..).
+  std::memset(ctx.mem+E,0,284);
+  guest_write(ctx,E,(uint32_t)156); guest_write(ctx,E+4,(uint32_t)10);
+  mask = call(K,"VerSetConditionMask",0,2,3);
+  CHECK(call(K,"VerifyVersionInfoA",E,2,mask)==1);
+  std::memset(ctx.mem+E,0xff,284); guest_write(ctx,E,(uint32_t)156);
+  CHECK(call(K,"GetVersionExA",E)==1);
+  CHECK(ctx.mem[E+154]==1 && ctx.mem[E+20]==0);  // product=workstation
+  // CoInitialize model tracking: changed model is RPC_E_CHANGED_MODE.
+  CHECK(call("ole32.dll","CoInitializeEx",0,0)==0);        // multi S_OK
+  CHECK(call("ole32.dll","CoInitializeEx",0,0)==1);        // S_FALSE
+  CHECK(call("ole32.dll","CoInitializeEx",0,2)==0x80010106ull);
+  call("ole32.dll","CoUninitialize"); call("ole32.dll","CoUninitialize");
+  CHECK(call("ole32.dll","CoInitialize",0)==0);            // apartment
+  call("ole32.dll","CoUninitialize");
+  // winmm scheduler/device surface.
+  CHECK(call("winmm.dll","timeBeginPeriod",1)==0);
+  CHECK(call("winmm.dll","timeBeginPeriod",0)==97);
+  CHECK(call("winmm.dll","timeEndPeriod",1)==0);
+  std::memset(ctx.mem+E,0,16);
+  CHECK(call("winmm.dll","timeGetDevCaps",E,8)==0);
+  uint32_t period_min=0; guest_read(ctx,E,period_min); CHECK(period_min==1);
+  CHECK(call("winmm.dll","waveOutGetNumDevs")==1);
+  std::memset(ctx.mem+E,0,128);
+  CHECK(call("winmm.dll","waveOutGetDevCapsW",0,E,104)==0);
+  uint16_t wch=0; guest_read(ctx,E+8+64+4,wch); CHECK(wch==2);
   // D3DKMT synthetic adapter success (dispatch 5372: NOT_SUPPORTED
   // left driver path empty -> normalize underflow)
   put8(A,"gdi32.dll"); uint64_t gmod=call(K,"LoadLibraryA",A); CHECK(gmod!=0);

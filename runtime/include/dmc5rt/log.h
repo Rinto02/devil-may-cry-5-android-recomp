@@ -51,5 +51,27 @@ void open_trace(const char* op, const char* path, uint64_t result,
 // recomp_dump_shutdown (harness dlsym). No shutdown event before
 // Term = main flow stopped/parked, not exiting.
 void shutdown_trace(const char* what, const char* detail, int64_t code);
+// Unified Wwise-gate trace (device 2026-12-27: paint fixed, Term fault
+// same, NO wwise_gate line -- the old log only fired inside a
+// successful LoadLibrary of an xaudio2* leaf, so absence proved
+// nothing about where init stopped). Every step that precedes the
+// sink now emits one ordered line under the same grep:
+//   checkpoint wwise_gate seq=N dispatch=N stage=S detail=D result=0xR
+// stages: verify_version/get_version/load_library/get_module_handle/
+// get_proc_address/co_initialize/co_create/xaudio2_create/wasapi/
+// avrt/time_period/config/scheduler/shutdown/audio_summary.
+// First 8 occurrences per stage+detail print; repeats are counted
+// silently so a polling caller cannot flood the tail.
+void wwise_gate(const char* stage, const char* detail, uint64_t result);
+// Loaded-module registry with real GetModuleHandle semantics: only
+// statically imported / system modules start loaded. Dynamic audio
+// modules (xaudio2*, mmdevapi, dsound, avrt, x3daudio, xapofx) and
+// delay-imports (d3d12, steam_api64) are NOT loaded until a
+// LoadLibrary marks them. The old known-list GetModuleHandle handed
+// back a base for xaudio2_9.dll before any load, so a
+// probe-then-load (or probe-or-disable-audio) caller would skip
+// LoadLibrary entirely -- exactly the absent wwise_gate signature.
+bool gate_module_loaded(const char* leaf_lower);
+void gate_module_mark_loaded(const char* leaf_lower);
 }  // namespace dmc5rt
 #define DMC5RT_LOG(tag, msg) ::dmc5rt::log_line(tag, msg)

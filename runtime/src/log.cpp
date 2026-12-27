@@ -182,6 +182,65 @@ void shutdown_trace(const char* what, const char* detail, int64_t code) {
       (unsigned long long)n, (unsigned long long)e.dispatch,
       (unsigned long long)e.tid, e.what, e.detail, (long long)code);
   std::fflush(stderr);
+  // Term-caller in the same ordered grep as the init steps: a
+  // shutdown gate line with no preceding verify/load/co_create
+  // lines proves teardown ran without sink init ever starting.
+  char d[160];
+  std::snprintf(d, sizeof d, "%s %s", what ? what : "?", detail ? detail : "");
+  wwise_gate("shutdown", d, (uint64_t)code);
+}
+std::atomic<uint64_t> g_wwise_gate_n{0};
+void wwise_gate(const char* stage, const char* detail, uint64_t result) {
+  static std::mutex m;
+  static std::unordered_map<std::string, uint32_t> seen;
+  std::string key = std::string(stage ? stage : "?") + "|" +
+                    (detail ? detail : "");
+  uint64_t n = g_wwise_gate_n++;
+  {
+    std::lock_guard<std::mutex> g(m);
+    if (++seen[key] > 8) return;  // first 8 per stage+detail only
+  }
+  std::fprintf(stderr,
+      "checkpoint wwise_gate seq=%llu dispatch=%llu stage=%s detail=%s "
+      "result=0x%llx\n",
+      (unsigned long long)n,
+      (unsigned long long)(recomp_last_dispatch_no
+                               ? recomp_last_dispatch_no() : 0),
+      stage ? stage : "?", detail ? detail : "",
+      (unsigned long long)result);
+  std::fflush(stderr);
+}
+namespace {
+std::mutex g_loaded_m;
+std::unordered_set<std::string>& loaded_modules() {
+  static std::unordered_set<std::string> s = {
+      // Statically imported by the exe (census) + always-loaded
+      // system modules. Dynamic audio / delay-import modules are
+      // deliberately absent until LoadLibrary marks them.
+      "kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll",
+      "gdi32.dll", "advapi32.dll", "ole32.dll", "oleaut32.dll",
+      "shell32.dll", "winmm.dll", "ws2_32.dll", "winhttp.dll",
+      "d3d11.dll", "dxgi.dll", "vcruntime140.dll", "msvcp140.dll",
+      "concrt140.dll", "ucrtbase.dll", "dbghelp.dll", "setupapi.dll",
+      "hid.dll", "mfplat.dll", "mfreadwrite.dll", "xinput1_3.dll",
+      "dinput8.dll", "imm32.dll", "iphlpapi.dll", "amd_ags_x64.dll",
+      "bcrypt.dll", "cfgmgr32.dll", "combase.dll", "rpcrt4.dll",
+      "sechost.dll", "shcore.dll", "propsys.dll", "powrprof.dll"};
+  return s;
+}
+}  // namespace
+bool gate_module_loaded(const char* leaf_lower) {
+  if (!leaf_lower) return false;
+  std::string leaf = leaf_lower;
+  if (leaf.rfind("api-ms-win-", 0) == 0 ||
+      leaf.rfind("ext-ms-win-", 0) == 0) return true;
+  std::lock_guard<std::mutex> g(g_loaded_m);
+  return loaded_modules().count(leaf) != 0;
+}
+void gate_module_mark_loaded(const char* leaf_lower) {
+  if (!leaf_lower || !*leaf_lower) return;
+  std::lock_guard<std::mutex> g(g_loaded_m);
+  loaded_modules().insert(leaf_lower);
 }
 }  // namespace dmc5rt
 extern "C" int recomp_guest_thread_count() {
