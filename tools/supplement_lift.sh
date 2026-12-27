@@ -26,7 +26,7 @@ if [ -d "$PC" ]; then
 $(find "$PC" -name '*.h' -exec dirname {} \; 2>/dev/null | sort -u | head -20)
 EOF
 fi
-FLAGS_SIG="v4 cc=$CC opt=-O0 -fPIC -g0 extra="
+FLAGS_SIG="v4 cc=$CC opt=${OPT:--O0} -fPIC -g0 extra="
 # Closure can need many rounds (owner run: 1827 -> 652 -> 406 after
 # 3 rounds, still missing). Iterate until missing=0, stagnation
 # (lifter not emitting requested symbols), or MAX_ROUNDS.
@@ -255,7 +255,7 @@ if ! ls "$GEN"/supp-*.c | xargs -P "$WORKERS" -I{} bash -c '
     exit 0
   fi
   # shellcheck disable=SC2086
-  "$CC" -c -O0 -fPIC -g0 -w -ferror-limit=20 $INCLUDES \
+  "$CC" -c ${OPT:--O0} -fPIC -g0 -w -ferror-limit=20 $INCLUDES \
     "$cf" -o "$OUT/obj/$base.o.tmp" > "$OUT/logs/$base-compile.log" 2>&1
   rc=$?
   if [ $rc -ne 0 ] || [ ! -s "$OUT/obj/$base.o.tmp" ]; then

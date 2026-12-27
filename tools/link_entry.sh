@@ -17,6 +17,7 @@ if [ -f "$GAME_DIR/re_chunk_000.pak" ]; then _pak=1; else _pak=0; fi
 if [ -z "${EXE:-}" ] && [ -f "$GAME_DIR/DevilMayCry5.exe" ]; then
   EXE="$GAME_DIR/DevilMayCry5.exe"; export EXE
 fi
+_T0=$(date +%s)
 echo "checkpoint game_dir=$GAME_DIR pak_present=$_pak exe=${EXE:-unset}"
 # Indirect/mid closure automation: a computed jump target that is
 # not a literal in generated C (dispatch 2611162 -> 0x14251067b)
@@ -113,8 +114,14 @@ done
 [ "$STALE" -gt 0 ] && echo "WARNING: $STALE objects lack -fPIC stamp; run tools/compile_generated.sh first (stale objects recompile in place)"
 # Symbol census (names only, no game code leaves device in summary
 # beyond counts + entry candidate + top undefined names).
-nm -g --defined-only $OBJS > "$LOG/defined.txt" 2>/dev/null || true
-nm -u $OBJS > "$LOG/undefined.txt" 2>/dev/null || true
+_manifest=$(ls -l $OBJS 2>/dev/null | md5sum | cut -d' ' -f1)
+if [ -f "$LOG/nm.stamp" ] && [ "$(cat "$LOG/nm.stamp")" = "$_manifest" ] && [ -s "$LOG/defined.txt" ]; then
+  echo "checkpoint nm_census cached=1"
+else
+  nm -g --defined-only $OBJS > "$LOG/defined.txt" 2>/dev/null || true
+  nm -u $OBJS > "$LOG/undefined.txt" 2>/dev/null || true
+  echo "$_manifest" > "$LOG/nm.stamp"
+fi
 # Link shared lib with runtime support (dispatch/dispatch_jmp/
 # g_image_delta). Atomics/emutls come from libatomic/compiler-rt;
 # try each, first that links wins.
@@ -133,18 +140,34 @@ $ROOT/runtime/src/win32_raw_input.cpp $ROOT/runtime/src/input.cpp
 $ROOT/runtime/src/audio.cpp $ROOT/runtime/src/save.cpp
 $ROOT/runtime/src/gen_loader.cpp $ROOT/runtime/src/dx11_vulkan.cpp"
 LINK_RC=1; USED_EXTRA=""
-# -llog first (Termux/Android log.cpp), then atomic/emutls variants;
-# host has no liblog, so those attempts fail and fall through.
-for EXTRA in "-llog -latomic" "-llog -latomic -lgcc" "-llog" \
+# Speed batch 2026-12-27: runtime/support compiled -O2 ONCE to
+# stamped objects in parallel (was serial -O0 recompile of 16 files
+# every round, up to 7x on EXTRA fallthrough). Winning EXTRA cached.
+RT_OBJ="$OUT/rt-obj"; mkdir -p "$RT_OBJ"
+_rt_srcs="$SCRIPT_DIR/gen_runtime_support.c $SCRIPT_DIR/gen_image_map.c $SCRIPT_DIR/gen_import_adapter.cpp $RT_SRC"
+_rt_objs=""; _rt_pending=""
+for _f in $_rt_srcs; do
+  _o="$RT_OBJ/$(basename "$_f").o"; _rt_objs="$_rt_objs $_o"
+  if [ ! -f "$_o" ] || [ "$_f" -nt "$_o" ] || [ ! -f "$_o.o2" ]; then
+    _rt_pending="$_rt_pending $_f"
+  fi
+done
+if [ -n "$_rt_pending" ]; then
+  echo "checkpoint rt_compile pending=$(echo $_rt_pending | wc -w) opt=-O2"
+  printf '%s\n' $_rt_pending | xargs -P "${WORKERS:-8}" -I{} sh -c '
+    o="$1/$(basename "$2").o"
+    case "$2" in *.c) cc="${CC:-clang}"; std="-std=c11";; *) cc="${CXX:-c++}"; std="-std=c++17";; esac
+    "$cc" -c -fPIC -O2 -g0 -w $std -I"$3/runtime/include" "$2" -o "$o" && touch "$o.o2"
+  ' _ "$RT_OBJ" {} "$ROOT" || echo "checkpoint rt_compile FAIL"
+fi
+_cached_extra=$(cat "$LOG/extra.stamp" 2>/dev/null || true)
+for EXTRA in "$_cached_extra" "-llog -latomic" "-llog -latomic -lgcc" "-llog" \
              "-latomic" "-latomic -lgcc" "-lgcc" ""; do
   # shellcheck disable=SC2086
-  if "$CXX" -shared -fPIC -O0 -g0 -w -std=c++17 \
-       -I"$ROOT/runtime/include" $OBJS \
-       "$SCRIPT_DIR/gen_runtime_support.c" \
-       "$SCRIPT_DIR/gen_image_map.c" \
-       "$SCRIPT_DIR/gen_import_adapter.cpp" $RT_SRC \
+  if "$CXX" -shared -fPIC -O2 -g0 -w -std=c++17 \
+       $OBJS $_rt_objs \
        -o "$OUT/libdmc5gen.so" -lm -ldl $EXTRA > "$LOG/link.log" 2>&1; then
-    LINK_RC=0; USED_EXTRA="$EXTRA"
+    LINK_RC=0; USED_EXTRA="$EXTRA"; echo "$EXTRA" > "$LOG/extra.stamp"
     echo "link extra libs: ${EXTRA:-none}"; break
   fi
 done
@@ -421,7 +444,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-if "$CC" -O0 -g0 -w "$LOG/harness.c" -o "$LOG/harness" -ldl -lpthread 2>"$LOG/harness-build.log"; then
+if "$CC" -O2 -g0 -w "$LOG/harness.c" -o "$LOG/harness" -ldl -lpthread 2>"$LOG/harness-build.log"; then
   HARNESS_RC=skip
 else
   HARNESS_RC=build_fail
@@ -502,4 +525,5 @@ for l in s['entry_log'][-40:]:
     print(l)
 print('='*60)
 PY
+echo "checkpoint timing total_secs=$(( $(date +%s) - _T0 ))"
 echo "DONE (terminal output above is enough; summary file: $OUT/link-summary.json)"

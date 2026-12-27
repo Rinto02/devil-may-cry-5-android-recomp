@@ -2199,7 +2199,7 @@ std::string format_core(GuestCtx& c, const std::string& fmt, uint64_t va,
 // formatting itself is never throttled, only the diagnostic line.
 bool printf_log_on(std::atomic<uint64_t>& seq, uint64_t& n) {
   n = seq.fetch_add(1) + 1;
-  return n <= 8 || (n % 4096) == 0;
+  return n <= 8 || (n % 65536) == 0;
 }
 void s_stdio_vsprintf(GuestCtx& c) {  // (buffer, format, va) via options arg
   // __stdio_common_vsprintf(options, buffer, count, format, locale, va)
