@@ -129,3 +129,52 @@ assert s['missing'] == 0 and not s['mid_function'], s
 assert s['stop_reason'] == 'complete', s
 print('supplement mid-alias mock OK', s)
 PY
+
+# Batch-target case (device 2026-12-28): vtable qwords + address-taken
+# constant pointing at leaf functions (no .pdata, no dispatch literal)
+# must ALL lift in one supplement pass, not one per game restart.
+TMP4=$(mktemp -d); trap 'rm -rf "$TMP" "$TMP2" "$TMP3" "$TMP4"' EXIT
+mkdir -p "$TMP4/obj" "$TMP4/generated" "$TMP4/pcrecomp/tools/lift" \
+  "$TMP4/pcrecomp/runtime/recomp64_cpu"
+cp "$TMP/pcrecomp/runtime/recomp64_cpu/cpu64.h" \
+   "$TMP4/pcrecomp/runtime/recomp64_cpu/"
+cp "$TMP/pcrecomp/tools/lift/lift64_cpu.py" "$TMP4/pcrecomp/tools/lift/"
+cat > "$TMP4/generated/chunk-0000.c" <<'EOF4'
+void dispatch(void *cpu, unsigned long long t);
+void L_000144494c50(void *cpu) { (void)cpu; }
+unsigned long long cb = 0x140001300ULL;
+EOF4
+printf '0x144494c50 100 sub_144494c50\n' > "$TMP4/funcs.txt"
+cc -c -O0 -fPIC "$TMP4/generated/chunk-0000.c" -o "$TMP4/obj/chunk-0000.o"
+python3 - "$TMP4/fake.exe" <<'PY'
+import struct, sys
+data = bytearray(0x3000); data[0:2] = b'MZ'
+struct.pack_into('<I', data, 0x3c, 0x80); data[0x80:0x84] = b'PE\0\0'
+struct.pack_into('<HHIIIHH', data, 0x84, 0x8664, 2, 0, 0, 0, 240, 0x22)
+opt = 0x98
+struct.pack_into('<H', data, opt, 0x20b)
+struct.pack_into('<Q', data, opt + 24, 0x140000000)
+sec = opt + 240
+data[sec:sec+8] = b'.text\0\0\0'
+struct.pack_into('<IIII', data, sec + 8, 0x1000, 0x1000, 0x1000, 0x1000)
+struct.pack_into('<I', data, sec + 36, 0x60000020)  # CODE|EXECUTE|READ
+sec += 40
+data[sec:sec+8] = b'.rdata\0\0'
+struct.pack_into('<IIII', data, sec + 8, 0x1000, 0x2000, 0x1000, 0x2000)
+struct.pack_into('<I', data, sec + 36, 0x40000040)  # INITIALIZED|READ
+# vtable: two leaf-fn pointers + one data pointer (must be ignored)
+struct.pack_into('<QQQ', data, 0x2000, 0x140001100, 0x140001200, 0x140002100)
+open(sys.argv[1], 'wb').write(data)
+PY
+LIFT_OUT="$TMP4" PCRECOMP_DIR="$TMP4/pcrecomp" \
+  bash tools/supplement_lift.sh "$TMP4/fake.exe" > "$TMP4/out.txt"
+grep -q 'batch_targets=3' "$TMP4/out.txt" || { cat "$TMP4/out.txt"; exit 1; }
+for sym in L_000140001100 L_000140001200 L_000140001300; do
+  nm -g --defined-only "$TMP4"/obj/supp-*.o | grep -qi "$sym"
+done
+python3 - "$TMP4/supp-summary.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s['missing'] == 0 and s['stop_reason'] == 'complete', s
+print('supplement batch-target mock OK', s)
+PY
