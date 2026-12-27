@@ -124,6 +124,30 @@ int main() {
   auto unnotify=find_shim("user32.dll","UnregisterDeviceNotification");assert(unnotify);
   c.gpr[RCX]=notification;unnotify(c);assert(c.gpr[RAX]==1);
 
+  // Virtual HID gamepad: absent by default (no phantom), arrival
+  // notifies RIDEV_DEVNOTIFY usage-5 registrants and joins enumeration.
+  assert(guest_write(c,0x2200,uint32_t{0}));
+  c.gpr[RCX]=0;c.gpr[RDX]=0x2200;c.gpr[8]=16;list(c);
+  assert(c.gpr[RAX]==2);
+  assert(!raw_input_set_device_present(99,true));
+  assert(raw_input_set_device_present(RIM_TYPEHID,true));
+  assert(!raw_input_set_device_present(RIM_TYPEHID,true));  // no transition
+  assert(guest_write(c,0x2200,uint32_t{0}));
+  c.gpr[RCX]=0;c.gpr[RDX]=0x2200;c.gpr[8]=16;list(c);
+  assert(c.gpr[RAX]==3);
+  assert(guest_write(c,0x2400,uint32_t{32}));
+  assert(guest_write(c,0x2500,uint32_t{32}));
+  c.gpr[RCX]=0x71000003ull;c.gpr[RDX]=RIDI_DEVICEINFO;
+  c.gpr[8]=0x2400;c.gpr[9]=0x2500;info(c);
+  assert(c.gpr[RAX]==32);
+  assert(guest_read(c,0x2404,type)&&type==RIM_TYPEHID);
+  uint16_t page=0;assert(guest_read(c,0x2414,page)&&page==1);
+  assert(guest_read(c,0x2416,usage)&&usage==5);
+  assert(raw_input_set_device_present(RIM_TYPEHID,false));
+  assert(guest_write(c,0x2200,uint32_t{0}));
+  c.gpr[RCX]=0;c.gpr[RDX]=0x2200;c.gpr[8]=16;list(c);
+  assert(c.gpr[RAX]==2);
+
   guest_shutdown(c);
   std::puts("[raw-input-host-test] registration, device enumeration/info, WM_INPUT and GetRawInputData OK");
   return 0;

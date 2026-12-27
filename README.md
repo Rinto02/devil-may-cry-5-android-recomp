@@ -6,65 +6,64 @@ the game's x86_64 code is translated ahead of time, on the player's own
 machine, from the player's own legally owned copy, into native ARM64 code.
 No emulation, no JIT, no shader Prepare step.
 
-> **Status (2026-12-26): lift + compile complete, game init running on
-> device to D3D11 swapchain/backbuffer; blocked at the Wwise audio
-> init/Term gate. The game does not boot yet** — no shader, no first
-> Present, no title screen. Full proven/remaining list below.
+> **Status (2026-12-27): lift + compile complete, Steam gate passed,
+> message pump flowing, game init to D3D11 swapchain/backbuffer on
+> device; blocked at the Wwise audio init/Term gate. The game does
+> not boot yet** — `shader=0 presents=0`, no title screen. DXVK COM
+> bridge + APK Prepare scaffolding are host/CI-proven, device ⬜.
+> Full proven/remaining list below.
 > This repository contains no game code, no generated code, no game files,
 > no keys, and no assets. Generated code is produced locally by each player
 > from their own copy and must never be committed here.
 
-## Status update (2026-12-26)
+## Status update (2026-12-27)
 
 Device-proven so far (owner phone, REDMI Turbo 4 Pro / Adreno 825):
 
 - ✅ Whole-image lift **179/179 chunks, 178,664 functions, TODO 956,
   unresolved 0**; ARM64 compile **179/179**; **Gate B PASS** (lifter
-  qualified — not a boot claim). Auto-closure lift runs locally in
-  Termux for indirect/mid-function targets (defined up to **181,678**).
-- ✅ Entry/init: global constructors run (`_initterm called=2183
-  unresolved=0`), guest window created (1922x1114), game folder tracked,
-  `re_chunk_000.pak` (33,451,416,458 bytes) + patch files through
-  `patch_008` read (`patch_009` absent, expected), `dmc5config.ini`
-  read with `TargetPlatform=DirectX11`.
-- ✅ D3D11 setup: `D3D11CreateDevice` OK (feature level `0xb000`),
-  `IDXGIDevice1` QI + `SetMaximumFrameLatency=1`, GetParent/adapter/
-  output/display-mode path, **swapchain created**, backbuffer
-  `GetBuffer` (1920x1080, format 28) and backbuffer RTV (`rtv_bb=1`).
-  Counters at the gate: `rtv=30 dsv=128 buffer=114 texture=12
-  view=797 state=30 create_fail=0`. Dispatch has passed **13.19M**.
-- ✅ Android shell D1/D3: APK launches, Vulkan clear/present loop
-  presents on device (shell only, **not** a game frame).
+  qualified — not a boot claim). Pre-closure lift of all .pdata starts:
+  defined **364,214**, missing **0**.
+- ✅ Entry/init: global constructors (`_initterm called=2183
+  unresolved=0`), window, pak + patches through `patch_008` read,
+  `dmc5config.ini` DX11 config, D3D11 device/swapchain/backbuffer RTV
+  (`rtv_bb=1`). GetDisplayModeList 28-byte-stride heap corruption
+  root-fixed. Message pump flows (`get=1248 dispatch=1248 paint=1`).
+- ✅ Steam gate passed (2026-12-27): honest local/offline shim from the
+  player's own copy (real `steam_api64.dll` exports read only, never
+  executed/bundled), app id 601150, `steam_init ret=1 local_offline=1`,
+  no online features, no network error.
+- ✅ Android shell D1/D3 (Vulkan clear/present, shell only — **not** a
+  game frame); DXVK triangle test PASS on device (standalone, not game
+  rendering).
 
-Current gate — ⏳ **Wwise audio init/Term**:
+Host/CI-proven, device proof ⬜:
 
-- Audio shutdown (AK Term destructors) runs while the audio-device
-  object was never created: fault `rip=0x1427feb6b rcx=0`, field
-  `[this+0x68]` null. Init flag sets (`wwise_watch flag=1`) but
-  `term_field68=0`; **no WASAPI/XAudio2 attempt is ever made**
-  (`endpoint=0 activate_ok=0 init=0 xaudio2=0`). WMI, sync,
-  scheduler/config and affinity/priority are proven side paths.
-  Init and Term tasks run concurrently; main thread parks in
-  `GetMessageW`/`Sleep`, `shutdown_total=0`. Message-pump batch
-  `c42ea82` + host-fault-capture batch `a51bc69` are in; next rerun
-  captured `host_fault sig11` in thread-exit teardown
-  (`pump post=2 get=1 dispatch=1`) — teardown fix (harness waits
-  for guest threads + `_exit`, dead-owner queue/timer/window purge,
-  forensics dead-CPU guard) and printf log throttling are in this
-  batch, device verdict pending.
+- ✅ Step 4 COM bridge to DXVK (opt-in `DMC5RT_DXVK=1`): guest COM
+  wrappers forward to real DXVK D3D11/DXGI — factory/adapter/output/
+  swapchain/device/child + context slots 3–147, WCHAR desc override,
+  mock-backend host test. Game shader/Present through it ⬜.
+- ✅ APK Prepare scaffolding: SAF game-folder pick, exe size/SHA-256
+  pinned-build validation, cache-key/stale detection for
+  `libdmc5gen.so`, save export/import bundle (CRC, backup-before-
+  overwrite), AAudio output stream, touch buttons + remap, Raw Input
+  device-arrival frontend. In-APK lift/compile stage and audible
+  audio ⬜; folder validation is not a boot claim.
 
-Still remaining — ⬜:
+Current gate — ⏳ **Wwise audio init/Term**: Term destructors run with
+the audio-device object never created (`fault_addr=0x0
+rip=0x1427feb6b`, `term_field68=0`, no WASAPI/XAudio2 attempt yet;
+XAudio2_9 LoadLibrary already succeeds). `shader=0 presents=0`.
+
+Still remaining — ⬜ (device-only unless named):
 
 - ⬜ Wwise init completion / WASAPI-XAudio2 device creation, audible
-  audio output (AAudio).
-- ⬜ Shader creation (`shader=0`), input layout / OM render targets /
-  viewport / draw / clear / flush (all 0), **first Present**
-  (`presents=0`), real D3D11→Vulkan rendering (dxvk-native is the
-  candidate, not integrated), first game frame.
-- ⬜ Title screen (D5), save/load, gameplay (D6), stability (D7).
-- ⬜ APK integration: on-phone Prepare from the player's own folder
-  caching `libdmc5gen.so` (planned, not implemented), touch/HUD,
-  FPS/heat tuning. No boot/title/frame/FPS claim until device proof.
+  audio output.
+- ⬜ Shader creation, first Present, real game frame through DXVK,
+  title screen (D5), save/load in game, gameplay (D6), stability
+  (D7), FPS/heat. No boot/title/frame/FPS claim until device proof.
+- ⬜ In-APK Prepare lift/compile producing `libdmc5gen.so` (Termux
+  pipeline is the proven path today), final touch/HUD design.
 
 ## Why static recompilation
 
@@ -90,12 +89,15 @@ Still remaining — ⬜:
    179/179 chunks, 178,664 functions, ARM64 compile 179/179.
 4. The hand-written runtime in `runtime/` provides the Win32/DX11
    surface the generated code calls (553/553 imports registered):
-   window/input, files/saves, threads, timing are device-proven to
-   the Wwise gate; DX11→Vulkan rendering and XAudio2/Wwise→AAudio
-   audible output are ⬜ remaining.
+   window/input, files/saves, threads, timing, Steam local/offline
+   are device-proven to the Wwise gate. DX11→Vulkan is bridged to
+   DXVK host/CI-side (device game frame ⬜); AAudio output stream
+   exists, audible output ⬜ until Wwise reaches device creation.
 5. Android shell in `android/` is D1/D3 device-proven (Vulkan
-   clear/present). Packaging runtime + generated code into the
-   single-game APK with launcher/touch/HUD is ⬜ remaining.
+   clear/present) with Prepare folder validation, save export/import,
+   touch buttons and device-arrival wiring host/CI-proven (device
+   ⬜). In-APK lift/compile to `libdmc5gen.so` and final launcher/
+   HUD design are ⬜ remaining.
 
 ## Layout
 

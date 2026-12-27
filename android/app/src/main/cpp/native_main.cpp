@@ -24,9 +24,17 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
+#include "dmc5rt/audio.h"
+#include "dmc5rt/com_bridge.h"
 #include "dmc5rt/input.h"
+#include "dmc5rt/prepare.h"
+#include "dmc5rt/raw_input.h"
+#include "dmc5rt/save.h"
 #include "dmc5rt/log.h"
 #include "dmc5rt/vulkan_clear.h"
 
@@ -63,6 +71,8 @@ std::atomic<uint32_t> g_desired_w{0};
 std::atomic<uint32_t> g_desired_h{0};
 std::thread g_thread;
 ANativeWindow* g_window = nullptr;  // owned by render thread while running
+std::string g_private_dir;          // app-private files dir (saves/prepare)
+std::atomic<uint32_t> g_touch_buttons{0};
 
 struct Renderer {
   VkInstance instance = VK_NULL_HANDLE;
@@ -515,6 +525,7 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceCreated(JNIEnv* env,
     return;
   }
   g_window = window;  // render thread releases it
+  dx11_set_host_window(window);  // COM bridge swapchain host window
   g_running = true;
   g_recreate = true;
   shell_log(fmt("[shell-v1] surface created window=%dx%d, starting Vulkan clear thread",
@@ -536,6 +547,7 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceChanged(JNIEnv*, jobject,
 JNIEXPORT void JNICALL
 Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceDestroyed(JNIEnv*, jobject) {
   shell_log("[shell-v1] surface destroyed; joining Vulkan clear thread");
+  dx11_set_host_window(nullptr);
   stop_render_thread();
   set_status("surface destroyed");
 }
@@ -543,14 +555,16 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceDestroyed(JNIEnv*, jobject
 JNIEXPORT void JNICALL
 Java_dev_rinto02_dmc5recomp_MainActivity_nativePause(JNIEnv*, jobject) {
   g_paused = true;
-  shell_log("[shell-v1] native pause");
+  audio_pause();
+  shell_log("[shell-v1] native pause (audio paused, buffered frames kept)");
 }
 
 JNIEXPORT void JNICALL
 Java_dev_rinto02_dmc5recomp_MainActivity_nativeResume(JNIEnv*, jobject) {
   g_paused = false;
   g_recreate = true;
-  shell_log("[shell-v1] native resume");
+  audio_resume();
+  shell_log("[shell-v1] native resume (audio resumed/reopened if needed)");
 }
 
 JNIEXPORT void JNICALL
@@ -621,6 +635,144 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeOnPadState(JNIEnv*, jobject,
                   (unsigned)buttons, (double)lx, (double)ly, (double)rx,
                   (double)ry));
   }
+}
+
+
+JNIEXPORT void JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeSetPrivateDir(JNIEnv* env,
+                                                             jobject,
+                                                             jstring dir) {
+  const char* text = env->GetStringUTFChars(dir, nullptr);
+  g_private_dir = text ? text : "";
+  if (text) env->ReleaseStringUTFChars(dir, text);
+  std::error_code ec;
+  std::filesystem::create_directories(g_private_dir + "/saves", ec);
+  std::filesystem::create_directories(g_private_dir + "/prepare", ec);
+  setenv("DMC5RT_SAVE_DIR", (g_private_dir + "/saves").c_str(), 1);
+  bool cache = std::filesystem::exists(
+      g_private_dir + "/prepare/libdmc5gen.so", ec);
+  audio_init();  // opens AAudio on Android; audible proof still pending
+  shell_log(fmt("[prepare-v1] private_dir set saves=%s cache_lib=%d "
+                "audio_device_open=%d (folder not selected yet)",
+                (g_private_dir + "/saves").c_str(), cache ? 1 : 0,
+                audio_device_open() ? 1 : 0));
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativePrepareEvaluate(
+    JNIEnv* env, jobject, jobjectArray names, jlongArray sizes,
+    jstring exe_sha) {
+  PrepareInput in;
+  jsize n = names ? env->GetArrayLength(names) : 0;
+  jsize ns = sizes ? env->GetArrayLength(sizes) : 0;
+  std::vector<jlong> sz(ns > 0 ? ns : 0);
+  if (ns > 0) env->GetLongArrayRegion(sizes, 0, ns, sz.data());
+  for (jsize i = 0; i < n; ++i) {
+    auto name = (jstring)env->GetObjectArrayElement(names, i);
+    const char* text = name ? env->GetStringUTFChars(name, nullptr) : nullptr;
+    in.files.push_back({text ? text : "",
+                        i < ns && sz[i] > 0 ? (uint64_t)sz[i] : 0});
+    if (text) env->ReleaseStringUTFChars(name, text);
+    if (name) env->DeleteLocalRef(name);
+  }
+  const char* sha = exe_sha ? env->GetStringUTFChars(exe_sha, nullptr) : nullptr;
+  in.exe_sha256 = sha ? sha : "";
+  if (sha) env->ReleaseStringUTFChars(exe_sha, sha);
+  std::error_code ec;
+  in.cached_lib_present = std::filesystem::exists(
+      g_private_dir + "/prepare/libdmc5gen.so", ec);
+  std::ifstream mf(g_private_dir + "/prepare/prepare.state");
+  if (mf) {
+    std::string text((std::istreambuf_iterator<char>(mf)),
+                     std::istreambuf_iterator<char>());
+    std::string sha2, ver;
+    if (!prepare_manifest_parse(text, in.cached_cache_key, sha2, ver))
+      in.cached_cache_key = "invalid-manifest";
+  }
+  PrepareVerdict v = prepare_evaluate(in);
+  std::string out = fmt("[prepare-v1] state=%s cache_key=%s files=%zu",
+                        prepare_state_name(v.state),
+                        v.cache_key.empty() ? "-" : v.cache_key.c_str(),
+                        in.files.size());
+  for (const auto& m : v.missing) out += " missing=" + m;
+  for (const auto& w : v.warnings) out += "\n[prepare-v1] warning: " + w;
+  for (const auto& r : v.reasons) out += "\n[prepare-v1] " + r;
+  shell_log(out);
+  set_status(out);
+  return env->NewStringUTF(out.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeSaveExport(JNIEnv* env,
+                                                          jobject,
+                                                          jstring path) {
+  const char* text = env->GetStringUTFChars(path, nullptr);
+  std::string dst = text ? text : "";
+  if (text) env->ReleaseStringUTFChars(path, text);
+  std::vector<uint8_t> bundle;
+  std::string out;
+  if (!save_export_bundle(bundle)) {
+    out = "[save-v1] export FAILED (no readable saves or bundle too large)";
+  } else {
+    std::ofstream f(dst, std::ios::binary);
+    f.write((const char*)bundle.data(), (std::streamsize)bundle.size());
+    out = f ? fmt("[save-v1] export ok files=%zu bytes=%zu",
+                  save_list().size(), bundle.size())
+            : "[save-v1] export FAILED writing bundle file";
+  }
+  shell_log(out);
+  return env->NewStringUTF(out.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeSaveImport(JNIEnv* env,
+                                                          jobject,
+                                                          jstring path) {
+  const char* text = env->GetStringUTFChars(path, nullptr);
+  std::string src = text ? text : "";
+  if (text) env->ReleaseStringUTFChars(path, text);
+  std::ifstream f(src, std::ios::binary);
+  std::vector<uint8_t> bundle((std::istreambuf_iterator<char>(f)),
+                               std::istreambuf_iterator<char>());
+  std::vector<std::string> imported;
+  std::string out;
+  if (!f && bundle.empty()) {
+    out = "[save-v1] import FAILED (bundle file unreadable)";
+  } else if (!save_import_bundle(bundle, &imported)) {
+    out = "[save-v1] import REJECTED (corrupt/invalid bundle; "
+          "existing saves unchanged)";
+  } else {
+    out = fmt("[save-v1] import ok files=%zu (overwritten saves backed "
+              "up under saves/backup/)", imported.size());
+    for (const auto& name : imported) out += " " + name;
+  }
+  shell_log(out);
+  return env->NewStringUTF(out.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeOnDevicePresent(
+    JNIEnv*, jobject, jint type, jboolean present) {
+  bool ok = raw_input_set_device_present((uint32_t)type, present == JNI_TRUE);
+  if (type == (jint)RIM_TYPEHID && present != JNI_TRUE)
+    input_set_pad_state(PadState{});  // gamepad gone: no stuck buttons
+  shell_log(fmt("[input-v1] device type=%d present=%d raw_input_notify=%d",
+                (int)type, present == JNI_TRUE ? 1 : 0, ok ? 1 : 0));
+}
+
+JNIEXPORT void JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeOnTouchButton(
+    JNIEnv*, jobject, jint bit, jboolean down) {
+  uint32_t cur = g_touch_buttons.load();
+  uint32_t next = down == JNI_TRUE ? (cur | (uint32_t)bit)
+                                   : (cur & ~(uint32_t)bit);
+  g_touch_buttons = next;
+  PadState touch;
+  touch.buttons = next;
+  input_set_touch_pad_state(touch);
+  shell_log(fmt("[input-v1] touch button bit=0x%x down=%d touch=0x%x "
+                "effective=0x%x", (unsigned)bit,
+                down == JNI_TRUE ? 1 : 0, next, pad_state().buttons));
 }
 
 JNIEXPORT jstring JNICALL
