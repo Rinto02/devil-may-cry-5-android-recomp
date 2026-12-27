@@ -144,8 +144,26 @@ int main() {
   c.gpr[RCX]=hwnd; c.gpr[RDX]=0; c.gpr[8]=1; invalidate(c); invalidate(c);
   c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
   c.gpr[RCX]=0x4000; c.gpr[RDX]=hwnd; c.gpr[8]=0x000f; c.gpr[9]=0x000f;
-  peek(c); assert(c.gpr[RAX]==1); peek(c); assert(c.gpr[RAX]==0);
+  peek(c); assert(c.gpr[RAX]==1);
+  // Update region still dirty (no BeginPaint yet): Win32 synthesizes
+  // WM_PAINT again instead of reporting an empty queue.
+  peek(c); assert(c.gpr[RAX]==1);
   c.gpr[RCX]=hwnd; c.gpr[RDX]=0x6000; begin_paint(c); assert(c.gpr[RAX]!=0);
+  c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
+  c.gpr[RCX]=0x4000; c.gpr[RDX]=hwnd; c.gpr[8]=0x000f; c.gpr[9]=0x000f;
+  peek(c); assert(c.gpr[RAX]==0);  // region validated: no more paint
+  // SetWindowPos SWP_SHOWWINDOW shows + activates a hidden window.
+  c.gpr[RCX]=hwnd; c.gpr[RDX]=0; show(c);  // SW_HIDE
+  c.gpr[RCX]=hwnd; visible(c); assert(c.gpr[RAX]==0);
+  c.gpr[RSP]=0x8000;
+  put_stack_arg(c,0x28,800); put_stack_arg(c,0x30,600);
+  put_stack_arg(c,0x38,0x0040 /*SWP_SHOWWINDOW*/ | 0x0003);
+  c.gpr[RCX]=hwnd; c.gpr[RDX]=0; c.gpr[8]=0; c.gpr[9]=0; set_pos(c);
+  assert(c.gpr[RAX]==1);
+  c.gpr[RCX]=hwnd; visible(c); assert(c.gpr[RAX]==1);
+  c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
+  c.gpr[RCX]=0x4000; c.gpr[RDX]=hwnd; c.gpr[8]=0x0018; c.gpr[9]=0x0018;
+  peek(c); assert(c.gpr[RAX]==1);  // WM_SHOWWINDOW delivered
   // PostThreadMessage to main tid (0x1000) is peekable; bad hwnd fails.
   auto post_thread = find_shim("user32.dll", "PostThreadMessageW");
   assert(post_thread);
