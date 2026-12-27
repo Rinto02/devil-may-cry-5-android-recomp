@@ -64,7 +64,7 @@ int main() {
   CHECK(call(U,"GetPropW",hwnd,B)==0x1234);
   put16(B,"Nope"); CHECK(call(U,"GetPropW",hwnd,B)==0);
   CHECK(call(U,"GetDesktopWindow")!=0);
-  CHECK(call(U,"SetActiveWindow",hwnd)==0);
+  CHECK(call(U,"SetActiveWindow",hwnd)==hwnd);  // prev active: create-visible already activated it (gate batch)
   CHECK(call(U,"GetActiveWindow")==hwnd);
   CHECK(call(U,"GetForegroundWindow")==hwnd);
   CHECK(call(U,"GetParent",hwnd)==0);
