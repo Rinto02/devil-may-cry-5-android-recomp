@@ -190,22 +190,44 @@ void shutdown_trace(const char* what, const char* detail, int64_t code) {
   wwise_gate("shutdown", d, (uint64_t)code);
 }
 std::atomic<uint64_t> g_wwise_gate_n{0};
+// First-512 gate ring, dumped at fault (recomp_dump_wwise_gate).
+// Device 2026-12-27 (f39069b): the rerun grep tail -60 showed only
+// seq52-105 -- WMI CoCreate + scheduler CreateThread spam -- so the
+// verify_version/load_library/get_proc_address steps at seq<52 were
+// cut off and the run could not name where sink init stopped.
+// Scheduler stage is capped hard (first 6 prints total) and the
+// fault dump replays the ordered non-scheduler sequence from seq0,
+// so one terminal tail always contains the whole gate story.
+struct GateEntry { uint64_t seq, dispatch, result; char stage[24];
+                   char detail[160]; };
+GateEntry g_gate_ring[512];
+std::mutex g_gate_m;
 void wwise_gate(const char* stage, const char* detail, uint64_t result) {
-  static std::mutex m;
   static std::unordered_map<std::string, uint32_t> seen;
+  static uint32_t scheduler_prints = 0;
   std::string key = std::string(stage ? stage : "?") + "|" +
                     (detail ? detail : "");
-  uint64_t n = g_wwise_gate_n++;
+  uint64_t dispatch = recomp_last_dispatch_no
+                          ? recomp_last_dispatch_no() : 0;
+  uint64_t n;
   {
-    std::lock_guard<std::mutex> g(m);
+    std::lock_guard<std::mutex> g(g_gate_m);
+    n = g_wwise_gate_n++;
+    if (n < 512) {
+      GateEntry& e = g_gate_ring[n];
+      e.seq = n; e.dispatch = dispatch; e.result = result;
+      std::snprintf(e.stage, sizeof e.stage, "%s", stage ? stage : "?");
+      std::snprintf(e.detail, sizeof e.detail, "%s", detail ? detail : "");
+    }
+    if (stage && std::strcmp(stage, "scheduler") == 0 &&
+        ++scheduler_prints > 6)
+      return;  // scheduler thread spam must not bury the gate steps
     if (++seen[key] > 8) return;  // first 8 per stage+detail only
   }
   std::fprintf(stderr,
       "checkpoint wwise_gate seq=%llu dispatch=%llu stage=%s detail=%s "
       "result=0x%llx\n",
-      (unsigned long long)n,
-      (unsigned long long)(recomp_last_dispatch_no
-                               ? recomp_last_dispatch_no() : 0),
+      (unsigned long long)n, (unsigned long long)dispatch,
       stage ? stage : "?", detail ? detail : "",
       (unsigned long long)result);
   std::fflush(stderr);
@@ -288,6 +310,26 @@ extern "C" void recomp_dump_audio_attempts() {
         (unsigned long long)e.seq, (unsigned long long)e.dispatch, e.what,
         e.detail, (unsigned long long)e.result);
   }
+}
+extern "C" void recomp_dump_wwise_gate() {
+  using namespace dmc5rt;
+  uint64_t n = g_wwise_gate_n.load();
+  std::fprintf(stderr, "checkpoint wwise_gate_total=%llu\n",
+               (unsigned long long)n);
+  // Replay from seq0, scheduler filtered: verify/load/proc/co steps
+  // precede the WMI/scheduler noise and must survive the tail cut.
+  uint64_t shown = 0;
+  for (uint64_t i = 0; i < n && i < 512 && shown < 110; i++) {
+    const GateEntry& e = g_gate_ring[i];
+    if (std::strcmp(e.stage, "scheduler") == 0 && shown > 0) continue;
+    std::fprintf(stderr,
+        "checkpoint wwise_gate_dump seq=%llu dispatch=%llu stage=%s "
+        "detail=%s result=0x%llx\n",
+        (unsigned long long)e.seq, (unsigned long long)e.dispatch,
+        e.stage, e.detail, (unsigned long long)e.result);
+    shown++;
+  }
+  std::fflush(stderr);
 }
 extern "C" void recomp_dump_waits() {
   using namespace dmc5rt;

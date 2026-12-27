@@ -89,8 +89,12 @@ run_scan() {
   python3 - "$OUT" "$EXE" <<'PY'
 import glob, json, os, re, struct, subprocess, sys
 out, exe = sys.argv[1], sys.argv[2]
-targets = set()
+targets = set(); consts = set()
 pat = re.compile(r'dispatch(?:_jmp)?\s*\([^)]*?(0x[0-9a-fA-F]+)')
+# Address-taken constants (lea function pointer stored/passed, later
+# called indirectly) never appear as dispatch literals; collect
+# every hex constant, filter to executable sections after PE parse.
+cpat = re.compile(r'0x(14[0-9a-fA-F]{7,9})(?![0-9a-fA-F])')
 # Per-file scan cache (device 2026-12-27 auto-closure rounds):
 # rescanning every generated chunk + nm over every object + the
 # 136MB exe on every round made each round minutes before the game
@@ -106,13 +110,14 @@ for cf in glob.glob(os.path.join(out, 'generated', '*.c')):
     st = os.stat(cf)
     key = os.path.basename(cf)
     ent = _files.get(key)
-    if ent and ent[0] == st.st_size and ent[1] == st.st_mtime_ns:
-        targets.update(ent[2])
+    if ent and len(ent) > 3 and ent[0] == st.st_size and ent[1] == st.st_mtime_ns:
+        targets.update(ent[2]); consts.update(ent[3])
         continue
     t = open(cf, errors='ignore').read()
     found = sorted({int(m.group(1), 16) for m in pat.finditer(t)})
-    _files[key] = [st.st_size, st.st_mtime_ns, found]
-    targets.update(found)
+    cfound = sorted({int(m.group(1), 16) for m in cpat.finditer(t)})
+    _files[key] = [st.st_size, st.st_mtime_ns, found, cfound]
+    targets.update(found); consts.update(cfound)
 # Explicit known first miss + owner extras.
 targets.add(0x144494c50)
 for x in os.environ.get('EXTRA_TARGETS', '').split():
@@ -162,9 +167,10 @@ secs = []
 for i in range(nsec):
     s = opt + opt_size + i * 40
     vs, va, rs, rp = struct.unpack_from('<IIII', data, s + 8)
-    secs.append((va, vs, rp, rs))
+    chars = struct.unpack_from('<I', data, s + 36)[0]
+    secs.append((va, vs, rp, rs, chars))
 def rva_off(rva):
-    for va, vs, rp, rs in secs:
+    for va, vs, rp, rs, _ch in secs:
         if va <= rva < va + max(vs, rs): return rp + (rva - va)
     return None
 exc_rva, exc_sz = struct.unpack_from('<II', data, opt + 112 + 3 * 8)
@@ -182,6 +188,33 @@ if o is not None:
 # SUPP_ALL_PDATA=0 restores literal+harvested-only scan.
 if os.environ.get('SUPP_ALL_PDATA', '1') != '0':
     targets.update(sizes)
+# Batch closure (device 2026-12-28: auto-closure lifted ONE computed
+# target per ~60s game restart -- 0x142b603d5, 0x14449a220,
+# 0x1444acae0 -- because vtable/function-pointer targets appear
+# neither as dispatch literals nor as .pdata starts: leaf functions
+# have no unwind entry). Lift every reachable candidate in THIS
+# pass: (a) qwords in non-exec sections pointing into exec sections
+# (vtables, callback tables, RTTI), (b) address-taken constants in
+# generated C pointing into exec sections. Undefined ones lift now;
+# defined ones cost nothing. SUPP_BATCH_TARGETS=0 restores old scan.
+_batch = 0
+if os.environ.get('SUPP_BATCH_TARGETS', '1') != '0':
+    _exec = [(base + va, base + va + max(vs, rs))
+             for va, vs, rp, rs, ch in secs if ch & 0x20000000]
+    def _in_exec(v):
+        return any(lo <= v < hi for lo, hi in _exec)
+    for v in consts:
+        if _in_exec(v) and v not in targets:
+            targets.add(v); _batch += 1
+    for va, vs, rp, rs, ch in secs:
+        if ch & 0x20000000 or not rs:
+            continue
+        blob = data[rp:rp + rs]
+        for off in range(0, len(blob) - 7, 8):
+            v = struct.unpack_from('<Q', blob, off)[0]
+            if _in_exec(v) and v not in targets:
+                targets.add(v); _batch += 1
+print('supp batch_targets=%d (vtable/const candidates added)' % _batch)
 missing = sorted(t for t in targets
                  if t not in defined and 0x140001000 <= t < 0x145200000)
 # Mid-function targets (jump-table / bnd-jcc labels inside a defined
