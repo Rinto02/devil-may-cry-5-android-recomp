@@ -184,6 +184,57 @@ bool queue_has(uint32_t tid, uint64_t hwnd, uint32_t min_msg, uint32_t max_msg) 
   return std::any_of(it->second.begin(), it->second.end(),
       [&](const VirtualMessage& m){ return matches(m,hwnd,min_msg,max_msg); });
 }
+// Device 2026-12-27 (Steam pass, Wwise Term fault dispatch 12.13M):
+// pump_summary post=5 get=0 dispatch=0 depth=5 -- five messages sat
+// queued while the GetMessage thread parked 40s+. Either the queue
+// owner tid differs from the pumper tid or the GetMessage min/max
+// filter excludes them; the summary alone cannot separate those.
+// Dump per-queue tid/depth/first messages at fault and log the
+// first GetMessage/PeekMessage filters so one tail settles it.
+void pump_queue_dump_locked(const char* why) {
+  for (auto& kv : g_queues) {
+    if (kv.second.empty()) continue;
+    std::fprintf(stderr,
+        "checkpoint pump_queue why=%s tid=%u depth=%zu msgs=",
+        why, kv.first, kv.second.size());
+    int shown = 0;
+    for (auto& m : kv.second) {
+      if (shown++ >= 8) break;
+      std::fprintf(stderr, "%s0x%x@0x%llx", shown > 1 ? "," : "",
+                   m.message, (unsigned long long)m.hwnd);
+    }
+    std::fprintf(stderr, "\n");
+  }
+  for (auto& kv : g_windows)
+    std::fprintf(stderr,
+        "checkpoint pump_window hwnd=0x%llx owner_tid=%u visible=%d "
+        "paint_dirty=%d class=%s\n",
+        (unsigned long long)kv.first, kv.second.owner_tid,
+        kv.second.visible ? 1 : 0, kv.second.paint_dirty ? 1 : 0,
+        kv.second.class_name.c_str());
+}
+// Win32 synthesizes WM_PAINT from a non-empty update region when the
+// queue has no higher-priority message; it is not only the queued
+// copy. If the queued paint was consumed/purged while the region is
+// still dirty (no BeginPaint/ValidateRect yet), GetMessage must
+// still return WM_PAINT instead of parking forever.
+bool synth_paint_locked(uint32_t tid, uint64_t hwnd, uint32_t min_msg,
+                        uint32_t max_msg, VirtualMessage& out) {
+  VirtualMessage paint{0, 0x000f, 0, 0};
+  if (!matches(paint, hwnd, min_msg, max_msg) && hwnd) {
+    paint.hwnd = hwnd;
+    if (!matches(paint, hwnd, min_msg, max_msg)) return false;
+  }
+  for (auto& kv : g_windows) {
+    if (kv.second.owner_tid != tid || !kv.second.paint_dirty) continue;
+    if (hwnd && kv.first != hwnd) continue;
+    paint.hwnd = kv.first;
+    if (!matches(paint, hwnd, min_msg, max_msg)) continue;
+    out = paint;
+    return true;
+  }
+  return false;
+}
 extern "C" __attribute__((weak)) uint64_t recomp_call_guest_proc(
     uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9);
 uint64_t call_window_proc(GuestCtx& c, uint64_t proc, const VirtualMessage& m) {
@@ -256,15 +307,22 @@ void activate_window(uint64_t hwnd) {
   enqueue(VirtualMessage{hwnd, 0x001c /*WM_ACTIVATEAPP*/, 1, 0});
   enqueue(VirtualMessage{hwnd, 0x0006 /*WM_ACTIVATE*/, 1 /*WA_ACTIVE*/, 0});
   enqueue(VirtualMessage{hwnd, 0x0007 /*WM_SETFOCUS*/, 0, 0});
-  std::fprintf(stderr, "checkpoint window activate hwnd=0x%llx\n",
-               (unsigned long long)hwnd);
+  uint32_t owner = 0;
+  { std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_windows.find(hwnd);
+    if (it != g_windows.end()) owner = it->second.owner_tid; }
+  std::fprintf(stderr,
+               "checkpoint window activate hwnd=0x%llx owner_tid=%u "
+               "caller_tid=%u\n",
+               (unsigned long long)hwnd, owner, guest_current_tid());
 }
 void pump_summary_log(const char* why) {
   // try_lock: this also runs from the harness fault dump; if the
   // faulting thread died holding g_mutex, blocking here would eat
   // the whole dump (harness_rc=139 with no fault_summary).
   long long depth = -1;
-  if (g_mutex.try_lock()) { depth = (long long)queue_depth_locked(); g_mutex.unlock(); }
+  bool locked = g_mutex.try_lock();
+  if (locked) depth = (long long)queue_depth_locked();
   std::fprintf(stderr,
     "checkpoint pump_summary why=%s post=%llu get=%llu dispatch=%llu "
     "paint=%llu timer=%llu post_fail=%llu drop=%llu depth=%lld\n", why,
@@ -275,6 +333,8 @@ void pump_summary_log(const char* why) {
     (unsigned long long)g_pump_timer.load(),
     (unsigned long long)g_pump_post_fail.load(),
     (unsigned long long)g_pump_drop.load(), depth);
+  if (locked) { pump_queue_dump_locked(why); g_mutex.unlock(); }
+  std::fflush(stderr);
 }
 std::atomic<int> g_pump_log{0};
 bool pump_log_on() { return g_pump_log.fetch_add(1) < 64; }
@@ -371,9 +431,9 @@ void s_create_window(GuestCtx& c) {
                                             (uint16_t)client_w)});
   std::fprintf(stderr,
                "checkpoint window create hwnd=0x%llx class=%s %dx%d "
-               "client=%dx%d style=0x%x\n",
+               "client=%dx%d style=0x%x owner_tid=%u\n",
                (unsigned long long)handle, class_name.c_str(), win_w, win_h,
-               client_w, client_h, win_style);
+               client_w, client_h, win_style, guest_current_tid());
   if (win_style & 0x10000000u) {  // WS_VISIBLE
     std::unique_lock<std::mutex> lock(g_mutex);
     auto it = g_windows.find(handle);
@@ -451,19 +511,33 @@ void s_destroy_window(GuestCtx& c) {
   c.gpr[RAX] = 1;
 }
 void s_show_window(GuestCtx& c) {
-  bool show = false;
+  bool show = false, activate = false;
+  const int32_t command = static_cast<int32_t>(c.gpr[RDX]);
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_windows.find(c.gpr[RCX]);
     if (it == g_windows.end()) { c.gpr[RAX] = 0; return; }
     const bool was_visible = it->second.visible;
-    const int32_t command = static_cast<int32_t>(c.gpr[RDX]);
-    it->second.visible = command != 0;
+    it->second.visible = command != 0;  // SW_HIDE=0
     show = it->second.visible;
+    // SW_SHOWNOACTIVATE=4 / SW_SHOWNA=8 show without activation;
+    // every other show command activates (foreground + focus).
+    activate = show && command != 4 && command != 8;
+    if (show) it->second.paint_dirty = true;
     c.gpr[RAX] = was_visible ? 1 : 0;
   }
-  if (show) {
+  std::fprintf(stderr,
+      "checkpoint window ShowWindow hwnd=0x%llx cmd=%d show=%d "
+      "activate=%d caller_tid=%u\n",
+      (unsigned long long)c.gpr[RCX], command, show ? 1 : 0,
+      activate ? 1 : 0, guest_current_tid());
+  if (!show) {
+    enqueue(VirtualMessage{c.gpr[RCX], 0x0018 /*WM_SHOWWINDOW*/, 0, 0});
+  } else if (activate) {
     activate_window(c.gpr[RCX]);
+    enqueue(VirtualMessage{c.gpr[RCX], 0x000f /*WM_PAINT*/, 0, 0});
+  } else {
+    enqueue(VirtualMessage{c.gpr[RCX], 0x0018 /*WM_SHOWWINDOW*/, 1, 0});
     enqueue(VirtualMessage{c.gpr[RCX], 0x000f /*WM_PAINT*/, 0, 0});
   }
 }
@@ -523,9 +597,20 @@ void s_peek_message(GuestCtx& c) {
   const uint64_t max_value = c.gpr[9];
   VirtualMessage message;
   {
+    static std::atomic<int> peek_logs{0};
+    if (peek_logs.fetch_add(1) < 16)
+      std::fprintf(stderr,
+          "checkpoint pump PeekMessageW tid=%u hwnd=0x%llx min=0x%llx "
+          "max=0x%llx flags=0x%llx\n",
+          guest_current_tid(), (unsigned long long)c.gpr[RDX],
+          (unsigned long long)min_value, (unsigned long long)max_value,
+          (unsigned long long)flags);
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!take_message(guest_current_tid(), message, c.gpr[RDX], static_cast<uint32_t>(min_value),
-                      static_cast<uint32_t>(max_value), (flags & PM_REMOVE) != 0)) {
+                      static_cast<uint32_t>(max_value), (flags & PM_REMOVE) != 0) &&
+        !synth_paint_locked(guest_current_tid(), c.gpr[RDX],
+                            static_cast<uint32_t>(min_value),
+                            static_cast<uint32_t>(max_value), message)) {
       c.gpr[RAX] = 0;
       return;
     }
@@ -539,13 +624,30 @@ void s_get_message(GuestCtx& c) {
   uint64_t tok = diag_wait_begin("GetMessageW", c.gpr[RDX], 0xffffffffu);
   {
     const uint32_t tid = guest_current_tid();
+    static std::atomic<int> get_logs{0};
+    if (get_logs.fetch_add(1) < 16) {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      std::fprintf(stderr,
+          "checkpoint pump GetMessageW begin tid=%u hwnd=0x%llx "
+          "min=0x%llx max=0x%llx\n",
+          tid, (unsigned long long)c.gpr[RDX],
+          (unsigned long long)min_value, (unsigned long long)max_value);
+      pump_queue_dump_locked("getmessage_begin");
+      std::fflush(stderr);
+    }
     std::unique_lock<std::mutex> lock(g_mutex);
     g_message_cv.wait(lock, [&] {
+      VirtualMessage synth;
       return queue_has(tid, c.gpr[RDX], static_cast<uint32_t>(min_value),
-                       static_cast<uint32_t>(max_value));
+                       static_cast<uint32_t>(max_value)) ||
+             synth_paint_locked(tid, c.gpr[RDX],
+                                static_cast<uint32_t>(min_value),
+                                static_cast<uint32_t>(max_value), synth);
     });
-    take_message(tid, message, c.gpr[RDX], static_cast<uint32_t>(min_value),
-                 static_cast<uint32_t>(max_value), true);
+    if (!take_message(tid, message, c.gpr[RDX], static_cast<uint32_t>(min_value),
+                      static_cast<uint32_t>(max_value), true))
+      synth_paint_locked(tid, c.gpr[RDX], static_cast<uint32_t>(min_value),
+                         static_cast<uint32_t>(max_value), message);
   }
   diag_wait_end(tok, "message");
   if ((g_pump_get.fetch_add(1) & 1023) == 1023) pump_summary_log("get1024");
@@ -755,7 +857,7 @@ void s_set_window_pos(GuestCtx& c) {
   const int32_t x = static_cast<int32_t>(c.gpr[8]);
   const int32_t y = static_cast<int32_t>(c.gpr[9]);
   int32_t cw = 0, ch = 0, ox = 0, oy = 0;
-  bool moved = false, sized = false;
+  bool moved = false, sized = false, show = false, hide = false;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_windows.find(c.gpr[RCX]);
@@ -767,17 +869,36 @@ void s_set_window_pos(GuestCtx& c) {
       w.height = static_cast<int32_t>(height);
       sized = true;
     }
+    // SWP_SHOWWINDOW/SWP_HIDEWINDOW: engines commonly show the main
+    // window this way instead of ShowWindow; ignoring the flags left
+    // it invisible/unactivated with no WM_SHOWWINDOW/ACTIVATE/PAINT.
+    if (flags & 0x0040u) { show = !w.visible; w.visible = true;
+                           w.paint_dirty = true; }
+    if (flags & 0x0080u) { hide = w.visible; w.visible = false; }
+    if (flags & 0x0020u) sized = true;  // SWP_FRAMECHANGED -> WM_SIZE
     client_size(w, cw, ch);
     NonClient n = nonclient_for(w.style, w.menu != 0);
     ox = w.x + n.frame;
     oy = w.y + n.frame + n.caption + n.menu;
   }
+  std::fprintf(stderr,
+      "checkpoint window SetWindowPos hwnd=0x%llx flags=0x%llx "
+      "show=%d hide=%d caller_tid=%u\n",
+      (unsigned long long)c.gpr[RCX], (unsigned long long)flags,
+      show ? 1 : 0, hide ? 1 : 0, guest_current_tid());
   if (moved)
     enqueue(VirtualMessage{c.gpr[RCX], 0x0003 /*WM_MOVE*/, 0,
         (uint64_t)(uint32_t)ox | ((uint64_t)(uint32_t)oy << 16)});
   if (sized)
     enqueue(VirtualMessage{c.gpr[RCX], 0x0005 /*WM_SIZE*/, 0,
         (uint64_t)(uint16_t)cw | ((uint64_t)(uint16_t)ch << 16)});
+  if (hide)
+    enqueue(VirtualMessage{c.gpr[RCX], 0x0018 /*WM_SHOWWINDOW*/, 0, 0});
+  if (show) {
+    if (!(flags & 0x0010u)) activate_window(c.gpr[RCX]);  // !SWP_NOACTIVATE
+    else enqueue(VirtualMessage{c.gpr[RCX], 0x0018 /*WM_SHOWWINDOW*/, 1, 0});
+    enqueue(VirtualMessage{c.gpr[RCX], 0x000f /*WM_PAINT*/, 0, 0});
+  }
   c.gpr[RAX] = 1;
 }
 void s_call_window_proc_shim(GuestCtx& c) {  // (proc,hwnd,msg,wparam,lparam)
