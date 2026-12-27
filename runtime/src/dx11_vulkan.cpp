@@ -1464,14 +1464,42 @@ const Backend* load_backend() {
 #if defined(__unix__) || defined(__ANDROID__)
   const char* dir = std::getenv("DMC5RT_DXVK_DIR");
   auto path = [&](const char* name) {
-    return dir ? std::string(dir) + "/" + name : std::string(name);
+    if (!dir || !*dir) return std::string(name);
+    std::string d(dir);
+    while (d.size() > 1 && d.back() == '/') d.pop_back();
+    return d + "/" + name;
   };
-  void* d3d = dlopen(path("libdxvk_d3d11.so").c_str(), RTLD_NOW | RTLD_LOCAL);
-  void* dxgi = dlopen(path("libdxvk_dxgi.so").c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (!d3d || !dxgi) {
+  // Preload the SDL3 WSI shim GLOBAL first: DXVK dlopens
+  // "libSDL3.so" by bare name at WSI init, which only resolves if
+  // the shim is already loaded (APK native lib dir / Termux dir is
+  // not guaranteed on the bare-name search path). Same for dxgi
+  // before d3d11 (inter-lib DT_NEEDED). A dir was given => the
+  // shim must come from there; no dir => bare-name best effort.
+  void* sdl = dlopen(path("libSDL3.so").c_str(), RTLD_NOW | RTLD_GLOBAL);
+  if (!sdl) {
+    const char* err = dlerror();
     std::fprintf(stderr,
-        "checkpoint dxvk_bridge load FAIL d3d11=%p dxgi=%p err=%s\n",
-        d3d, dxgi, dlerror() ? dlerror() : "?");
+        "checkpoint dxvk_bridge load %s libSDL3.so dir=%s err=%s\n",
+        (dir && *dir) ? "FAIL" : "WARN", dir ? dir : "(unset)",
+        err ? err : "?");
+    if (dir && *dir) return nullptr;
+  }
+  void* dxgi = dlopen(path("libdxvk_dxgi.so").c_str(),
+                      RTLD_NOW | RTLD_GLOBAL);
+  if (!dxgi) {
+    const char* err = dlerror();
+    std::fprintf(stderr,
+        "checkpoint dxvk_bridge load FAIL libdxvk_dxgi.so dir=%s err=%s\n",
+        dir ? dir : "(unset)", err ? err : "?");
+    return nullptr;
+  }
+  void* d3d = dlopen(path("libdxvk_d3d11.so").c_str(),
+                     RTLD_NOW | RTLD_GLOBAL);
+  if (!d3d) {
+    const char* err = dlerror();
+    std::fprintf(stderr,
+        "checkpoint dxvk_bridge load FAIL libdxvk_d3d11.so dir=%s err=%s\n",
+        dir ? dir : "(unset)", err ? err : "?");
     return nullptr;
   }
   g_backend.create_device = dlsym(d3d, "D3D11CreateDevice");
@@ -1495,6 +1523,11 @@ const Backend* load_backend() {
 #endif
 }
 
+// A failed probe must not poison a later corrected dir (shell
+// surface recreate / env fix): forget failure, keep success.
+void reset_failed_backend() {
+  if (!g_backend.ok) g_backend = Backend{};
+}
 void com_dispatch_inner(GuestCtx& c, int slot) {
   uint64_t self = c.gpr[RCX];
   if (!guest_range(c, self, 160)) {
@@ -2970,6 +3003,67 @@ void dx11_set_host_window(void* native_window) {
 }
 void* dx11_host_window() { return g_host_window.load(); }
 bool dxvk_bridge_enabled() { return bridge_enabled(); }
+bool dxvk_libs_present(const char* dir) {
+  if (!dir || !*dir) return false;
+  std::string d(dir);
+  while (d.size() > 1 && d.back() == '/') d.pop_back();
+  for (const char* name :
+       {"libdxvk_d3d11.so", "libdxvk_dxgi.so", "libSDL3.so"}) {
+    std::FILE* f = std::fopen((d + "/" + name).c_str(), "rb");
+    if (!f) return false;
+    std::fclose(f);
+  }
+  return true;
+}
+bool dxvk_backend_loadable() { return load_backend() != nullptr; }
+DxvkShellSetup dxvk_shell_setup(DxvkShellMode mode,
+                                const char* native_lib_dir,
+                                const char* files_dir,
+                                void* native_window) {
+  DxvkShellSetup r;
+  r.libs_present = dxvk_libs_present(native_lib_dir);
+  r.window_set = native_window != nullptr;
+  dx11_set_host_window(native_window);
+  if (native_lib_dir && *native_lib_dir)
+    setenv("DMC5RT_DXVK_DIR", native_lib_dir, 1);
+  if (files_dir && *files_dir) setenv("DXVK_LOG_PATH", files_dir, 1);
+  setenv("DXVK_WSI_DRIVER", "SDL3", 1);
+  auto finish = [&](bool env_on, bool clear, const char* reason) {
+    setenv("DMC5RT_DXVK", env_on ? "1" : "0", 1);
+    r.run_clear_loop = clear;
+    r.reason = reason;
+    std::fprintf(stderr,
+        "checkpoint dxvk_shell mode=%d enabled=%d libs=%d window=%d "
+        "backend=%d clear_loop=%d env_dxvk=%d dir=%s reason=%s\n",
+        (int)mode, r.enabled ? 1 : 0, r.libs_present ? 1 : 0,
+        r.window_set ? 1 : 0, r.backend_ok ? 1 : 0, clear ? 1 : 0,
+        env_on ? 1 : 0, native_lib_dir ? native_lib_dir : "(null)",
+        reason);
+    return r;
+  };
+  if (mode == DxvkShellMode::Off)
+    return finish(false, true, "disabled_by_mode");
+  if (!r.libs_present) {
+    // Auto + no libs = shell-only APK (build.yml): env off, the
+    // Vulkan clear diagnostic owns the surface, no DXVK claim.
+    // Force + no libs = honest fail: env stays on so guest D3D11
+    // creation returns E_FAIL instead of fake-COM success.
+    if (mode == DxvkShellMode::Force)
+      return finish(true, false, "libs_absent_forced");
+    return finish(false, true, "libs_absent_shell_only");
+  }
+  if (!r.window_set)
+    // Libs bundled but no surface yet: env on, swapchain creation
+    // fails DXGI_ERROR_UNSUPPORTED until a window is set.
+    return finish(true, false, "no_host_window");
+  reset_failed_backend();
+  setenv("DMC5RT_DXVK", "1", 1);  // probe under the real env
+  r.backend_ok = dxvk_backend_loadable();
+  if (!r.backend_ok)
+    return finish(true, false, "backend_load_failed");
+  r.enabled = true;
+  return finish(true, false, "ready");
+}
 uint64_t com_bridge_wrap_host(GuestCtx& c, uint32_t kind, void* host_obj) {
   return wrap_host(c, (Kind)kind, host_obj);
 }

@@ -6,5 +6,10 @@ Separate from the game: does DXVK's D3D11 draw on an Android phone?
 - `src/triangle.cpp`: clears, draws one triangle, reads a pixel back, presents.
 - `test_host.sh`: same test on a Linux PC with a headless Vulkan surface.
 - APK: GitHub Actions workflow "DXVK triangle test", artifact `dxvk-test-apk`.
+- Same workflow also bundles the same DXVK libs into the game shell
+  (`android/`), artifact `dmc5-recomp-dxvk-shell-apk` (contents
+  verified in CI). Shell sets host window + `DMC5RT_DXVK=1` via
+  `dxvk_shell_setup()`; game code not integrated yet, so it proves
+  bundling + bridge-ready/fail status only. See `android/README.md`.
 
 Pass: orange triangle on blue and `RESULT: PASS` on screen. Tap the text to copy it.

@@ -37,6 +37,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     // Native entry points (android/app/src/main/cpp/native_main.cpp).
+    private native void nativeInit(String libDir, String filesDir, int dxvkMode);
     private native void nativeSurfaceCreated(Surface surface);
     private native void nativeSurfaceChanged(int width, int height);
     private native void nativeSurfaceDestroyed();
@@ -74,6 +75,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         lifecycle("onCreate sdk=" + Build.VERSION.SDK_INT
                 + " device=" + Build.MANUFACTURER + " " + Build.MODEL
                 + " abi=" + Build.SUPPORTED_ABIS[0]);
+
+        // DXVK wiring: nativeLibraryDir holds bundled DXVK libs when
+        // present (dxvk-test workflow APK); intent extra
+        // dmc5rt_dxvk: -1 auto (default), 0 off, 1 force.
+        // adb: am start -n dev.rinto02.dmc5recomp/.MainActivity --ei dmc5rt_dxvk 1
+        int dxvkMode = getIntent() != null
+                ? getIntent().getIntExtra("dmc5rt_dxvk", -1) : -1;
+        Log.i(TAG, "[dxvk-shell-v1] mode=" + dxvkMode
+                + " libDir=" + getApplicationInfo().nativeLibraryDir);
+        if (nativeLoaded) {
+            nativeInit(getApplicationInfo().nativeLibraryDir,
+                    getFilesDir().getAbsolutePath(), dxvkMode);
+        }
 
         PackageManager pm = getPackageManager();
         boolean vulkanLevel = pm.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL);

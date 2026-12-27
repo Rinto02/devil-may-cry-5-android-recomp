@@ -54,7 +54,14 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging false
+            // Legacy (extracted) packaging: DXVK libs bundled by the
+            // dxvk-test workflow must exist as real files in
+            // nativeLibraryDir for dlopen-by-path (DMC5RT_DXVK_DIR)
+            // and DXVK's bare-name libSDL3.so WSI load. Shell-only
+            // APKs (build.yml) simply have no DXVK libs to extract.
+            useLegacyPackaging true
+            pickFirsts += ['**/libdxvk_d3d11.so', '**/libdxvk_dxgi.so',
+                           '**/libSDL3.so']
         }
     }
 }

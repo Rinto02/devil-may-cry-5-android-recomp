@@ -11,10 +11,44 @@ guest wrapper (identity map).
 
 Activation (opt-in, fake-COM gate work unchanged):
 `DMC5RT_DXVK=1`, `DMC5RT_DXVK_DIR=<dir with libdxvk_d3d11.so/
-libdxvk_dxgi.so>`, host window via `dx11_set_host_window()` (APK
-shell). Without a host window, swapchain creation fails honestly
-(`DXGI_ERROR_UNSUPPORTED`) instead of passing a fake HWND to DXVK.
-No backend = honest `E_FAIL`, never fake success.
+libdxvk_dxgi.so/libSDL3.so>`, `DXVK_WSI_DRIVER=SDL3`, host window
+via `dx11_set_host_window()`. Without a host window, swapchain
+creation fails honestly (`DXGI_ERROR_UNSUPPORTED`) instead of
+passing a fake HWND to DXVK. No backend = honest `E_FAIL`, never
+fake success. Backend load preloads `libSDL3.so` (WSI shim,
+`RTLD_GLOBAL`, DXVK dlopens it by bare name) then dxgi then d3d11,
+each failure logged with dir + dlerror; a failed probe does not
+poison a later corrected dir.
+
+APK shell integration (`dxvk_shell_setup()` in
+`runtime/src/dx11_vulkan.cpp`, called from `native_main.cpp` on
+surface creation; Java passes `nativeLibraryDir` + `filesDir` +
+intent extra `dmc5rt_dxvk`): mode `-1` auto (default: DXVK on iff
+libs bundled in jniLibs), `0` off, `1` force
+(`adb shell am start -n dev.rinto02.dmc5recomp/.MainActivity --ei
+dmc5rt_dxvk 1`). Setup sets host window, `DMC5RT_DXVK`,
+`DMC5RT_DXVK_DIR`, `DXVK_WSI_DRIVER=SDL3`, `DXVK_LOG_PATH=filesDir`,
+dlopen-probes the backend, logs
+`[dxvk-shell-v1] mode= enabled= libs= window= backend= clear_loop=
+reason=` and shows ready/FAIL on the status line. Auto + no libs =
+shell-only APK, env off, Vulkan clear diagnostic owns the surface.
+Force/bundled + absent/broken libs or no window = env stays on
+(guest D3D11 creation fails honestly), clear loop does not take
+the surface. The `dxvk-test` workflow builds DXVK once and bundles
+the same libs into both the triangle APK and the shell APK
+(artifact `dmc5-recomp-dxvk-shell-apk`, contents verified in CI);
+`build.yml`'s shell APK stays DXVK-free. Game code is not yet
+integrated into the shell APK, so that APK proves bundling +
+bridge-ready/fail status only — no game frame claim.
+
+Termux/link_entry: `DMC5RT_DXVK=1 DMC5RT_DXVK_DIR=<libs dir>
+ENTRY_CALL=1 bash tools/link_entry.sh` — env exported through to
+the harness, `DXVK_WSI_DRIVER`/`DXVK_LOG_PATH` defaulted,
+`checkpoint dxvk_env enabled=1 dir= libs_present= wsi= log_path=
+host_window=none-termux` logged (also `dxvk_env` in
+link-summary.json). Termux has no ANativeWindow, so swapchain
+creation fails `DXGI_ERROR_UNSUPPORTED` there; swapchain/Present
+proof needs the APK shell window.
 
 ## Bridged now (device + swapchain first, per plan)
 
@@ -103,7 +137,9 @@ architecture reference only, no code copied; clean-room here).
 ## Proof
 
 Host: `tests/com_bridge_host_test.cpp` (mock DXVK backend, host
-wchar layout) — wrap identity, WCHAR desc + canary, device+swapchain
+wchar layout) — shell setup Auto/Off/Force x absent/broken libs/no
+window/env/clear-loop decision, wrap identity, WCHAR desc + canary,
+device+swapchain
 create, GetBuffer wrap, Present forward, context draw/dispatch, array in/out, OM second out/array,
 shader getter, float overrides, Map/Unmap copy, wide marker,
 unknown slot E_NOTIMPL, Release,
