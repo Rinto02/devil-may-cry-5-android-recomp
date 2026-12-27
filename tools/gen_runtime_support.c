@@ -299,7 +299,7 @@ static int route_special(void *cpu, uint64_t target) {
     if (target == EXIT_SENTINEL && g_entry_armed) {
         fprintf(stderr, "checkpoint entry_returned via sentinel\n");
         fflush(stderr);
-        longjmp(g_entry_jmp, 1);
+        _longjmp(g_entry_jmp, 1);
     }
     return 0;
 }
@@ -354,7 +354,7 @@ static struct {
 static volatile long g_main_tid;
 static __thread int g_thread_slot = -1;
 static __thread void *g_thread_cpu;
-static long host_tid(void) { return (long)syscall(SYS_gettid); }
+static long host_tid(void) { static __thread long t; if (!t) t=(long)syscall(SYS_gettid); return t; } /* cached: was syscall/dispatch */
 static void register_thread_cpu(void *cpu, unsigned long no,
                                 uint64_t target, uint64_t ret) {
     if (g_thread_cpu != cpu || g_thread_slot < 0) {
@@ -580,7 +580,7 @@ static void guard_target(void *cpu, uint64_t target, const char *kind) {
  * here for guest and import targets alike, and log the boundary
  * that actually clobbered (first 32) so the device run names it.
  * Only on a normal return (rip == stacked return address, rsp
- * popped by 8..0x88 for ret/ret-imm): longjmp/SEH/fiber targets
+ * popped by 8..0x88 for ret/ret-imm): SEH/fiber targets
  * move rsp+rip themselves and keep their restored regs. A target
  * that falls through without ret (rsp/rip untouched) gets its
  * return address popped here instead of leaking rsp by 8 into the
@@ -607,7 +607,7 @@ static unsigned long g_callee_saved_restores;
  * boundary (entry_rsp, pointing at the return address). At a
  * dispatch_jmp, guest rsp R says which guest frames are already
  * popped: a host frame with entry_rsp < R belongs to a guest
- * frame that no longer exists, so longjmp-unwind to the
+ * frame that no longer exists, so unwind to the
  * innermost frame with entry_rsp >= R (never past the outermost
  * frame for this cpu, never across a cpu boundary -- a callback
  * on a fresh guest stack has an unrelated rsp) and execute the
@@ -633,7 +633,7 @@ struct tramp_frame {
     struct tramp_frame *prev;
     /* Callee-saved snapshot at frame entry (= caller values at
      * dispatch): captured continuations restore these, since
-     * their dispatch call_target frames are longjmped over. */
+     * their dispatch call_target frames are unwound over. */
     uint64_t saved[8];
     unsigned char xmm[10][16];
 };
@@ -701,7 +701,7 @@ static void run_guest(gen_fn fn, void *cpu, uint64_t *last,
     frame.depth = frame.prev ? frame.prev->depth + 1 : 1;
     if (!frame.prev) g_tail_target = 0; /* drop stale */
     g_tramp_top = &frame;
-    if (setjmp(frame.jb) == 0)
+    if (_setjmp(frame.jb) == 0)
         fn(cpu);
     /* Resumed by longjmp from dispatch_jmp / stack collapse:
      * g_tail_target holds the jump to execute in this frame, and
@@ -726,7 +726,7 @@ static void run_guest(gen_fn fn, void *cpu, uint64_t *last,
             if (last) *last = t;
             g[16] = t;
             unsigned long hops =
-                __sync_fetch_and_add(&g_tail_hops, 1) + 1;
+                __atomic_add_fetch(&g_tail_hops, 1, __ATOMIC_RELAXED);
             if (hops == 1 || hops % 1000000 == 0)
                 fprintf(stderr, "checkpoint tail_trampoline hops=%lu "
                                 "target=0x%llx\n", hops,
@@ -742,7 +742,7 @@ static void run_guest(gen_fn fn, void *cpu, uint64_t *last,
             /* Only the owning resume frame executes its captured
              * continuations; nested loops returning normally must
              * not consume them out of order. If the owner frame is
-             * no longer in the tramp chain (longjmp/SEH over it),
+             * no longer in the tramp chain (SEH over it),
              * the continuation is dead: prune. */
             int alive = 0;
             for (struct tramp_frame *f = &frame; f; f = f->prev)
@@ -963,7 +963,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * code for every guest-to-guest call: device rerun dispatch
      * #68 rcx=0x40 again with no callee_saved_restore log. A
      * normal return is rsp popped by 8..0x88 (ret/ret-imm) and
-     * rip not the exit sentinel; longjmp/SEH move rsp to another
+     * rip not the exit sentinel; SEH move rsp to another
      * frame, outside that window. */
     int normal = ret_addr && g[16] != EXIT_SENTINEL &&
                  g[4] >= entry_rsp + 8 && g[4] <= entry_rsp + 8 + 0x80;
@@ -972,7 +972,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * machine drained in a collapsed frame): pop it here. rip
      * need not equal last_target after captured continuations. */
     int fallthrough = ret_addr && g[4] == entry_rsp;
-    if (!normal && !fallthrough) return; /* longjmp/SEH: regs are theirs */
+    if (!normal && !fallthrough) return; /* SEH: regs are theirs */
     if (fallthrough) {
         g[4] = entry_rsp + 8;
         g[16] = ret_addr;
@@ -1117,7 +1117,7 @@ void dispatch(void *cpu, uint64_t target) {
                         g_cont_n, (unsigned long long)target,
                         (unsigned long long)rsp);
             g_tramp_top = resume;
-            longjmp(resume->jb, 1);
+            _longjmp(resume->jb, 1);
         }
     }
     call_target(cpu, target, "dispatch");
@@ -1135,8 +1135,8 @@ int recomp_run_entry(void *fn, void *cpu) {
     *rsp -= 8;
     *(uint64_t *)(uintptr_t)*rsp = EXIT_SENTINEL;
     g_entry_armed = 1;
-    if (setjmp(g_entry_jmp)) {
-        /* Sentinel return longjmped over every trampoline frame:
+    if (_setjmp(g_entry_jmp)) {
+        /* Sentinel return unwound over every trampoline frame:
          * drop their (now dead) stack-allocated links. */
         g_entry_armed = 0;
         g_tramp_top = 0;
@@ -1185,7 +1185,7 @@ void dispatch_jmp(void *cpu, uint64_t target) {
                 unwinds, unwound, (unsigned long long)target,
                 (unsigned long long)rsp);
     g_tramp_top = resume;
-    longjmp(resume->jb, 1);
+    _longjmp(resume->jb, 1);
 }
 
 #ifdef __cplusplus
