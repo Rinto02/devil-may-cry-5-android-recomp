@@ -1348,6 +1348,7 @@ void steam_dispatch(GuestCtx& c, int slot) {
         case 5: case 6: case 7: return done(0);  // images / CSE IP: none
         case 8: return done(255);  // battery: AC power
         case 9: return done(kSteamAppId);
+        case 10: return done(0);   // SetOverlayNotificationPosition: void
         case 11: {                 // IsAPICallCompleted
           if (A[1]) guest_write(c, A[1], (uint8_t)0);  // no io failure
           return done(1);          // never leave the guest waiting
@@ -1356,28 +1357,52 @@ void steam_dispatch(GuestCtx& c, int slot) {
         case 13:                   // GetAPICallResult
           return done(steam_call_result_fill(c, A[0], A[1],
                                              (uint32_t)A[2], A[4]) ? 1 : 0);
-        case 14: return done(0);   // IPC call count
-        case 16: case 17: case 23: case 25: case 27:
-        case 29: case 33: return done(0);  // overlay/VR/big picture/deck
-        case 18: return fail_call();       // CheckFileSignature
-        case 19: case 34: return done(0);  // gamepad text input: none
-        case 20: return done(0);
-        case 21:
+        // ISteamUtils009 layout (SDK 1.46 header order): slot14 is the
+        // STEAM_PRIVATE_API RunFrame, which the old map omitted, so
+        // every later slot was shifted: GetSteamUILanguage is slot23,
+        // not 22. Device 2026-12-27: guest fn 0x1425849d0 maps the
+        // slot23 return string to a language id (table japanese/
+        // english/french/...), and faulted reading *0x1000 because
+        // the object in the Utils field was Friends (see kStClient:
+        // slot, not version string, now decides the kind) whose
+        // slot23 DownloadClanActivityCounts returned an apicall.
+        case 14: return done(0);   // RunFrame (private): callbacks via API
+        case 15: return done(0);   // GetIPCCallCount
+        case 16: return done(0);   // SetWarningMessageHook: void
+        case 17: case 18: return done(0);  // overlay enabled/needs present
+        case 19: return fail_call();       // CheckFileSignature apicall
+        case 20: return done(0);   // ShowGamepadTextInput: no overlay
+        case 21: return done(0);   // GetEnteredGamepadTextLength: none
+        case 22:                   // GetEnteredGamepadTextInput: none
           if (A[0] && (uint32_t)A[1]) guest_write(c, A[0], (uint8_t)0);
           return done(0);
-        case 22: return str_ret("english");
-        case 30: return done(1);   // InitFilterText
-        case 31: {                 // FilterText: pass through locally
-          std::string in = A[2] ? rn(c, A[2], 4096) : "";
-          if (A[3] && (uint32_t)A[4]) {
-            size_t n = std::min(in.size(), (size_t)(uint32_t)A[4] - 1);
+        case 23: return str_ret("english");  // GetSteamUILanguage
+        case 24: case 26: case 28: case 30:
+          return done(0);  // VR/big picture/china launcher: no
+        case 25: case 27: case 29: return done(0);  // inset/dashboard: void
+        case 31: return done(1);   // InitFilterText (local pass-through)
+        case 32: {                 // FilterText: pass through locally.
+          // Utils009: (out, size, in, legalOnly). Utils010:
+          // (context, sourceSteamID, in, out, size). Detect by which
+          // pointer holds readable text and which is the out buffer.
+          std::string in_new = A[2] ? rn(c, A[2], 4096) : "";
+          uint64_t out = 0; uint32_t cap = 0; std::string in;
+          if (A[3] && (uint32_t)A[4] && guest_range(c, A[3], 1) &&
+              !in_new.empty()) {
+            in = in_new; out = A[3]; cap = (uint32_t)A[4];
+          } else {
+            in = in_new; out = A[0]; cap = (uint32_t)A[1];
+          }
+          if (out && cap && guest_range(c, out, 1)) {
+            size_t n = std::min(in.size(), (size_t)cap - 1);
             for (size_t i = 0; i < n; i++)
-              guest_write(c, A[3] + i, (uint8_t)in[i]);
-            guest_write(c, A[3] + n, (uint8_t)0);
+              guest_write(c, out + i, (uint8_t)in[i]);
+            guest_write(c, out + n, (uint8_t)0);
           }
           return done((uint64_t)in.size());
         }
-        case 32: return done(0);   // IPv6 connectivity: unknown
+        case 33: case 34: case 35: case 36:
+          return done(0);  // floating gamepad text / deck: none
         default: return done(0);
       }
     case kStRemote:
@@ -1703,24 +1728,59 @@ void steam_dispatch(GuestCtx& c, int slot) {
         }
         default: return done(0);
       }
-    case kStClient:
+    case kStClient: {
+      // ISteamClient017: the SLOT decides which interface is
+      // returned; the version string only validates it. Trusting
+      // the string (A[2]) put a Friends object in the guest's
+      // Utils field on device 2026-12-27 (log: SteamFriends015
+      // requested twice, SteamUtils never), so the guest's
+      // GetSteamUILanguage call (Utils slot23) landed on Friends
+      // slot23 DownloadClanActivityCounts and its apicall handle
+      // 0x1000 was dereferenced as a language string at
+      // rip=0x142584a10. Kind now comes from the slot; the string
+      // is logged for proof and only used for the generic slot.
+      static const uint32_t kClientKind[] = {
+          0, 0, 0, 0, 0,                    // 0-4 pipe/user handles
+          kStUser, kStGameServer, 0,        // 5,6,7
+          kStFriends, kStUtils,             // 8,9
+          kStMatchmaking, kStMatchServers,  // 10,11
+          kStGeneric,                       // 12 GetISteamGenericInterface
+          kStStats, kStStats,               // 13,14 (+game server stats)
+          kStApps, kStNetworking,           // 15,16
+          kStRemote, kStScreenshots,        // 17,18
+          kStGeneric, 0, 0, 0,              // 19 game search,20-22
+          kStHTTP, kStUnified,              // 23,24
+          kStController, kStUGC,            // 25,26
+          kStAppList, kStMusic, kStMusic,   // 27,28,29
+          kStHTML, 0,                       // 30,31
+          kStInventory, kStVideo,           // 32,33
+          kStParental, kStInput,            // 34,35
+          kStParties, kStRemotePlay};       // 36,37
       switch (slot) {
         case 0: case 2: case 3: return done(g_steam_next_handle++);
-        case 1: case 4: case 22: return done(1);
-        case 5: case 6: case 8: case 9: case 10: case 11: case 12:
-        case 13: case 14: case 15: case 16: case 17: case 18:
-        case 19: case 23: case 24: case 25: case 26: case 27:
-        case 28: case 29: {
-          std::string v = A[2] ? rn(c, A[2], 128) : "";
-          if (v.empty()) v = steam_kind_name(
-              slot == 5 ? kStUser : slot == 8 ? kStFriends :
-              slot == 9 ? kStUtils : slot == 15 ? kStApps :
-              slot == 17 ? kStRemote : kStGeneric);
-          return done(steam_interface(c, v, "SteamClient"));
-        }
+        case 1: case 22: return done(1);  // release pipe/shutdown check
+        case 4: case 7: case 21: return done(0);  // release/bind/hook void
         case 20: return done(0);             // IPC call count
-        default: return done(0);
+        default: {
+          if (slot < 0 ||
+              slot >= (int)(sizeof(kClientKind) / sizeof(kClientKind[0])) ||
+              !kClientKind[slot])
+            return done(0);
+          uint32_t kind = kClientKind[slot];
+          std::string v = A[2] ? rn(c, A[2], 128) : "";
+          if (kind == kStGeneric)
+            return done(steam_interface(c, v, "SteamClient"));
+          uint64_t obj = steam_make_object(c, kind);
+          std::fprintf(stderr,
+              "checkpoint steam_interface entry=SteamClient slot=%d "
+              "version=%s kind=%s known=1 obj=0x%llx local_offline=1\n",
+              slot, v.c_str(), steam_kind_name(kind),
+              (unsigned long long)obj);
+          std::fflush(stderr);
+          return done(obj);
+        }
       }
+    }
     case kStGameServer:
       switch (slot) {
         case 8: case 13: return done(0);  // CSteamID sret, no server

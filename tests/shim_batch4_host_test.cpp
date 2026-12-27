@@ -316,9 +316,28 @@ int main() {
   CHECK(steam_call(utils,9)==601150);         // GetAppID
   CHECK(steam_call(utils,8)==255);            // battery AC
   CHECK(steam_call(utils,3)>1700000000);      // server real time = clock
-  uint64_t uilang = steam_call(utils,22);
+  // ISteamUtils009: slot14 RunFrame (private) shifts the tail;
+  // GetSteamUILanguage is slot23, not 22 (device 2026-12-27 fault
+  // rip=0x142584a10: guest maps slot23 string to a language id).
+  uint64_t uilang = steam_call(utils,23);
   CHECK(uilang!=0 && std::strcmp((const char*)ctx.mem+uilang,"english")==0);
-  CHECK(steam_call(utils,16)==0);             // overlay honestly absent
+  ctx.mem[B]='x';
+  CHECK(steam_call(utils,22,B,16)==0 && ctx.mem[B]==0);  // entered text: none
+  CHECK(steam_call(utils,21)==0);             // entered text length
+  CHECK(steam_call(utils,19,A)!=0);           // CheckFileSignature apicall
+  CHECK(steam_call(utils,17)==0 && steam_call(utils,18)==0);  // overlay absent
+  // SteamClient slot decides the kind, not the version string:
+  // slot9 with a stale Friends version must still return Utils
+  // (device log had Friends015 twice, Utils never, and the guest
+  // called Utils slot23 on the Friends object).
+  uint64_t steam_client = call(ST,"SteamClient");
+  put8(A,"SteamFriends015");
+  CHECK(steam_call(steam_client,9,1,2,A)==utils);
+  CHECK(steam_call(steam_client,8,1,2,A)==friends);
+  put8(A,"SteamUtils009");
+  CHECK(steam_call(steam_client,8,1,2,A)==friends);
+  CHECK(steam_call(steam_client,5,1,2,A)==user);
+  CHECK(steam_call(steam_client,15,1,2,A)==apps);
   // Completed APICall, empty local result: guest never waits and
   // ioFailure=0, so no connection-error popup offline.
   uint64_t stats = call(ST,"SteamUserStats");
