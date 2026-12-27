@@ -51,6 +51,7 @@ struct VirtualWindow {
   bool visible = false;
   uint32_t owner_tid = 0;
   bool paint_dirty = false;
+  uint64_t paint_gen = 0;  // bumps on every (re)invalidate
   std::unordered_map<std::string, uint64_t> props;
 };
 struct VirtualMessage {
@@ -234,6 +235,24 @@ bool synth_paint_locked(uint32_t tid, uint64_t hwnd, uint32_t min_msg,
     return true;
   }
   return false;
+}
+// Paint-loop root (device 2026-12-27: pump get=1248 dispatch=1248,
+// Wwise Term fault): synth paint regenerated WM_PAINT forever because
+// nothing validated the update region -- DefWindowProc(WM_PAINT) was
+// a no-op and the guest WndProc never called BeginPaint/ValidateRect
+// (a DX game paints via Present, not GDI). Real DefWindowProc
+// validates. One paint per invalidation: validate after dispatch
+// unless the guest re-invalidated during the dispatch (gen changed).
+void mark_paint_dirty_locked(VirtualWindow& w) {
+  w.paint_dirty = true; w.paint_gen++;
+}
+void validate_paint_locked(uint64_t hwnd) {
+  auto it = g_windows.find(hwnd);
+  if (it == g_windows.end()) return;
+  it->second.paint_dirty = false;
+  auto& q = g_queues[it->second.owner_tid];
+  q.erase(std::remove_if(q.begin(), q.end(), [&](const VirtualMessage& m) {
+    return m.message == 0x000f && m.hwnd == hwnd; }), q.end());
 }
 extern "C" __attribute__((weak)) uint64_t recomp_call_guest_proc(
     uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9);
@@ -523,7 +542,7 @@ void s_show_window(GuestCtx& c) {
     // SW_SHOWNOACTIVATE=4 / SW_SHOWNA=8 show without activation;
     // every other show command activates (foreground + focus).
     activate = show && command != 4 && command != 8;
-    if (show) it->second.paint_dirty = true;
+    if (show) mark_paint_dirty_locked(it->second);
     c.gpr[RAX] = was_visible ? 1 : 0;
   }
   std::fprintf(stderr,
@@ -542,10 +561,23 @@ void s_show_window(GuestCtx& c) {
   }
 }
 void s_update_window(GuestCtx& c) {
-  bool known;
+  // Real UpdateWindow sends WM_PAINT directly (not queued) when the
+  // update region is non-empty; queueing it fed the synth-paint loop.
+  uint64_t proc = 0, gen = 0; bool known = false, dirty = false;
   { std::lock_guard<std::mutex> lock(g_mutex);
-    known = g_windows.count(c.gpr[RCX]) != 0; }
-  if (known) enqueue(VirtualMessage{c.gpr[RCX], 0x000f /*WM_PAINT*/, 0, 0});
+    auto it = g_windows.find(c.gpr[RCX]);
+    if (it != g_windows.end()) {
+      known = true; dirty = it->second.paint_dirty;
+      gen = it->second.paint_gen; proc = it->second.wndproc;
+    } }
+  if (known && dirty) {
+    call_window_proc(c, proc, VirtualMessage{c.gpr[RCX], 0x000f, 0, 0});
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_windows.find(c.gpr[RCX]);
+    if (it != g_windows.end() && it->second.paint_dirty &&
+        it->second.paint_gen == gen)
+      validate_paint_locked(c.gpr[RCX]);
+  }
   c.gpr[RAX] = known ? 1 : 0;
 }
 void s_is_window(GuestCtx& c) {
@@ -682,16 +714,44 @@ void s_dispatch_message(GuestCtx& c) {
                  (unsigned long long)message.hwnd, message.message,
                  (unsigned long long)proc);
   g_pump_dispatch.fetch_add(1);
+  uint64_t paint_gen = 0;
+  if (message.message == 0x000f) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_windows.find(message.hwnd);
+    if (it != g_windows.end()) paint_gen = it->second.paint_gen;
+  }
   c.gpr[RAX] = call_window_proc(c, proc, message);
+  if (message.message == 0x000f) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_windows.find(message.hwnd);
+    if (it != g_windows.end() && it->second.paint_dirty &&
+        it->second.paint_gen == paint_gen) {
+      validate_paint_locked(message.hwnd);
+      static std::atomic<int> auto_logs{0};
+      if (auto_logs.fetch_add(1) < 8)
+        std::fprintf(stderr,
+            "checkpoint pump paint auto-validate hwnd=0x%llx gen=%llu\n",
+            (unsigned long long)message.hwnd,
+            (unsigned long long)paint_gen);
+    }
+  }
 }
-void s_def_window_proc(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_def_window_proc(GuestCtx& c) {  // (hwnd,msg,wparam,lparam)
+  // Real DefWindowProc validates the update region on WM_PAINT;
+  // a no-op left paint_dirty set and synth paint looped forever.
+  if (c.gpr[RDX] == 0x000f) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    validate_paint_locked(c.gpr[RCX]);
+  }
+  c.gpr[RAX] = 0;
+}
 void s_invalidate_rect(GuestCtx& c) {  // (hwnd, rect, erase)
   bool known;
   { std::lock_guard<std::mutex> lock(g_mutex);
     known = !c.gpr[RCX] || g_windows.count(c.gpr[RCX]) != 0; }
   if (known && c.gpr[RCX]) {
     { std::lock_guard<std::mutex> lock(g_mutex);
-      auto it=g_windows.find(c.gpr[RCX]); if(it!=g_windows.end()) it->second.paint_dirty=true; }
+      auto it=g_windows.find(c.gpr[RCX]); if(it!=g_windows.end()) mark_paint_dirty_locked(it->second); }
     enqueue(VirtualMessage{c.gpr[RCX], 0x000f /*WM_PAINT*/, 0, 0});
   }
   c.gpr[RAX] = known ? 1 : 0;
@@ -873,7 +933,7 @@ void s_set_window_pos(GuestCtx& c) {
     // window this way instead of ShowWindow; ignoring the flags left
     // it invisible/unactivated with no WM_SHOWWINDOW/ACTIVATE/PAINT.
     if (flags & 0x0040u) { show = !w.visible; w.visible = true;
-                           w.paint_dirty = true; }
+                           mark_paint_dirty_locked(w); }
     if (flags & 0x0080u) { hide = w.visible; w.visible = false; }
     if (flags & 0x0020u) sized = true;  // SWP_FRAMECHANGED -> WM_SIZE
     client_size(w, cw, ch);
