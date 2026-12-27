@@ -19,6 +19,8 @@
 // pointer/key forwarding targets hwnd 0 and honestly reports failure until
 // a virtual window exists).
 #include <android/log.h>
+#include <dlfcn.h>
+#include "dmc5rt/app_entry.h"
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
@@ -88,6 +90,8 @@ int g_dxvk_mode = -1;
 ANativeWindow* g_dxvk_window = nullptr;  // owned here in DXVK mode
 std::string g_private_dir;          // app-private files dir (saves/prepare)
 std::atomic<uint32_t> g_touch_buttons{0};
+// A player-built library (tools/build_app_lib.sh) runs once per process.
+std::atomic<bool> g_app_started{false};
 
 struct Renderer {
   VkInstance instance = VK_NULL_HANDLE;
@@ -604,6 +608,54 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceCreated(JNIEnv* env,
   shell_log(fmt("[shell-v1] surface created window=%dx%d, starting Vulkan clear thread",
                 ANativeWindow_getWidth(window), ANativeWindow_getHeight(window)));
   g_thread = std::thread(render_thread_main, window);
+}
+
+// Loads libPath (and Termux's libc++ first, when imported beside it) and
+// calls dmc5_app_run on its own thread. Returns a status line.
+JNIEXPORT jstring JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeRunApp(
+    JNIEnv* env, jobject, jstring lib_path, jstring cxx_path,
+    jstring game_dir, jstring log_path) {
+  auto read = [&](jstring v) {
+    if (!v) return std::string();
+    const char* t = env->GetStringUTFChars(v, nullptr);
+    std::string out = t ? t : "";
+    if (t) env->ReleaseStringUTFChars(v, t);
+    return out;
+  };
+  auto reply = [&](const std::string& s) {
+    shell_log("[app-lib-v1] " + s);
+    return env->NewStringUTF(s.c_str());
+  };
+  std::string lib = read(lib_path), cxx = read(cxx_path),
+              game = read(game_dir), log = read(log_path);
+  if (!g_dxvk_window)
+    return reply("FAIL no DXVK window (needs the DXVK APK, surface visible)");
+  if (g_app_started) return reply("already started; close the app to run again");
+  if (!cxx.empty() && !dlopen(cxx.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+    const char* e = dlerror();
+    return reply(std::string("FAIL libc++ load: ") + (e ? e : "?"));
+  }
+  void* h = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!h) {
+    const char* e = dlerror();
+    return reply(std::string("FAIL load: ") + (e ? e : "?"));
+  }
+  auto run = reinterpret_cast<Dmc5AppRunFn>(dlsym(h, DMC5_APP_RUN_SYMBOL));
+  if (!run) return reply("FAIL library has no dmc5_app_run");
+  if (g_app_started.exchange(true))
+    return reply("already started; close the app to run again");
+  ANativeWindow* window = g_dxvk_window;
+  ANativeWindow_acquire(window);  // the library keeps it for the process
+  std::string dxvk = g_lib_dir, files = g_files_dir;
+  std::thread([=] {
+    Dmc5AppParams p = {DMC5_APP_ABI, window, dxvk.c_str(), files.c_str(),
+                       game.empty() ? nullptr : game.c_str(), log.c_str()};
+    int rc = run(&p);
+    set_status(fmt("library finished rc=%d (see Log)", rc));
+  }).detach();
+  set_status("library running (see Log)");
+  return reply("started");
 }
 
 JNIEXPORT void JNICALL

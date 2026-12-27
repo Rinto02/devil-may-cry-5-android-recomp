@@ -13,6 +13,10 @@
         android:name="android.hardware.touchscreen"
         android:required="false" />
 
+    <!-- The player's own game folder is read by native code (fopen) from
+         shared storage; asked for only when "Run game" is pressed. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
     <application
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"

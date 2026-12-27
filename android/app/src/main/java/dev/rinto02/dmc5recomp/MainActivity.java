@@ -1,5 +1,15 @@
 package dev.rinto02.dmc5recomp;
 
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.os.Environment;
+import android.provider.OpenableColumns;
+import android.provider.Settings;
+import android.widget.ScrollView;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -69,12 +79,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                                 String exeSha256);
     private native String nativeSaveExport(String path);
     private native String nativeSaveImport(String path);
+    private native String nativeRunApp(String lib, String libcxx, String gameDir,
+                                       String logPath);
     private native void nativeOnDevicePresent(int type, boolean present);
     private native void nativeOnTouchButton(int bit, boolean down);
 
     private static final int REQ_FOLDER = 41;
     private static final int REQ_EXPORT = 42;
     private static final int REQ_IMPORT = 43;
+    private static final int REQ_LIBS = 44;
+    // Libraries built in Termux by tools/build_app_lib.sh.
+    private static final String GAME_LIB = "libdmc5game.so";
+    private static final String TEST_LIB = "libdmc5apptest.so";
+    private static final String CXX_LIB = "libc++_shared.so";
+    private static final String GAME_DIR = "/storage/emulated/0/Download/Maglev/DevilMayCry5";
     private InputManager inputManager;
     private boolean devKeyboard, devMouse, devGamepad;
 
@@ -156,6 +174,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT));
         root.addView(buildActionBar());
+        root.addView(buildLibBar());
         root.addView(buildTouchCluster(true));
         root.addView(buildTouchCluster(false));
         setContentView(root);
@@ -357,6 +376,113 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return bar;
     }
 
+    private LinearLayout buildLibBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.addView(actionButton("Load libs", () -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.setType("*/*");
+            i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(i, REQ_LIBS);
+        }));
+        bar.addView(actionButton("Run test", () -> runLib(TEST_LIB, false)));
+        bar.addView(actionButton("Run game", () -> runLib(GAME_LIB, true)));
+        bar.addView(actionButton("Log", this::showRunLog));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.CENTER;
+        bar.setLayoutParams(lp);
+        return bar;
+    }
+
+    private File libDir() { return new File(getFilesDir(), "applib"); }
+    private File runLog() { return new File(getFilesDir(), "run.log"); }
+
+    private void runLib(String name, boolean needsGame) {
+        if (!nativeLoaded) return;
+        File lib = new File(libDir(), name);
+        if (!lib.isFile()) {
+            showStatus("[app-lib] " + name + " not loaded yet: use Load libs");
+            return;
+        }
+        if (needsGame && Build.VERSION.SDK_INT >= 30
+                && !Environment.isExternalStorageManager()) {
+            showStatus("[app-lib] allow \"All files access\", then press Run game again");
+            startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        File cxx = new File(libDir(), CXX_LIB);
+        showStatus("[app-lib] " + name + ": " + nativeRunApp(lib.getAbsolutePath(),
+                cxx.isFile() ? cxx.getAbsolutePath() : "",
+                needsGame ? GAME_DIR : "", runLog().getAbsolutePath()));
+    }
+
+    private void importLibs(List<Uri> uris) {
+        StringBuilder done = new StringBuilder();
+        File dir = libDir();
+        dir.mkdirs();
+        for (Uri uri : uris) {
+            String name = null;
+            try (Cursor c = getContentResolver().query(uri,
+                    new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst()) name = c.getString(0);
+            }
+            if (!GAME_LIB.equals(name) && !TEST_LIB.equals(name) && !CXX_LIB.equals(name)) {
+                done.append("skipped ").append(name).append("; ");
+                continue;
+            }
+            // Write beside, then rename: a loaded library is never overwritten.
+            File tmp = new File(dir, name + ".tmp");
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 OutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[1 << 16];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            } catch (IOException | RuntimeException e) {
+                tmp.delete();
+                done.append("FAIL ").append(name).append(": ").append(e).append("; ");
+                continue;
+            }
+            tmp.setReadOnly();
+            File dst = new File(dir, name);
+            done.append(tmp.renameTo(dst) ? "loaded " : "FAIL rename ")
+                    .append(name).append(" (").append(dst.length()).append(" bytes); ");
+        }
+        showStatus("[app-lib] " + done);
+    }
+
+    // Last 64 KB of the library's output, selectable and copyable. It
+    // survives a crash: reopen the app and press Log.
+    private void showRunLog() {
+        String text = "(no run log yet)";
+        try (RandomAccessFile f = new RandomAccessFile(runLog(), "r")) {
+            long start = Math.max(0, f.length() - 65536);
+            byte[] data = new byte[(int) (f.length() - start)];
+            f.seek(start);
+            f.readFully(data);
+            text = new String(data, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            Log.i(TAG, "[app-lib] log: " + e);
+        }
+        final String shown = text;
+        TextView view = new TextView(this);
+        view.setText(shown);
+        view.setTextSize(11);
+        view.setTextIsSelectable(true);
+        view.setPadding(24, 16, 24, 16);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(view);
+        new AlertDialog.Builder(this)
+                .setTitle("Run log")
+                .setView(scroll)
+                .setPositiveButton("Copy all", (d, w) ->
+                        ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                                .setPrimaryClip(ClipData.newPlainText("dmc5 log", shown)))
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
     // Diagnostic touch layout (Phase G.5 wiring, not final HUD art):
     // left = LT/LB + d-pad, right = RB/RT + Y/X/B/A diamond.
     private Button touchButton(String label, int bit) {
@@ -424,6 +550,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == REQ_LIBS) {
+            if (result != RESULT_OK || data == null) return;
+            List<Uri> uris = new ArrayList<>();
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) uris.add(clip.getItemAt(i).getUri());
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+            new Thread(() -> importLibs(uris), "lib-import").start();
+            return;
+        }
         if (result != RESULT_OK || data == null || data.getData() == null) {
             if (request >= REQ_FOLDER && request <= REQ_IMPORT)
                 showStatus("[prepare-v1] selection cancelled");
