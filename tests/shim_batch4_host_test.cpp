@@ -288,6 +288,31 @@ int main() {
   CHECK(steam_call(friends,43,A,B)==1);       // SetRichPresence (015)
   uint64_t rp = steam_call(friends,45,steam_id,A);
   CHECK(rp!=0 && std::strcmp((const char*)ctx.mem+rp,"in-game")==0);
+  // Friends015 tail: slot23 DownloadClanActivityCounts is an
+  // apicall (device fault rip=0x142584a10 dereferenced handle
+  // 0x1000); slot53 GetFriendCoplayGame is AppId, not CSteamID sret.
+  uint64_t clan_call = steam_call(friends,23,A,2);
+  CHECK(clan_call!=0);
+  guest_write(ctx,B,(uint8_t)0);
+  CHECK(steam_call(utils,11,clan_call,B)==1 && ctx.mem[B]==0);
+  std::memset(ctx.mem+B,0x5A,16);
+  CHECK(steam_call(friends,53,B)==0 && ctx.mem[B]==0x5A);
+  CHECK(steam_call(friends,54,steam_id)!=0);  // JoinClanChatRoom apicall
+  // SteamMatchMaking009 (capital M) must parse as Matchmaking, not
+  // Generic (device log), with correct sret/string/apicall slots.
+  put8(A,"SteamMatchMaking009");
+  uint64_t mm = call(ST,"SteamInternal_CreateInterface",A);
+  CHECK(mm!=0 && mm!=gen1 && mm!=friends);
+  put8(A,"SteamMatchMakingServers002");
+  uint64_t mms = call(ST,"SteamInternal_CreateInterface",A);
+  CHECK(mms!=0 && mms!=mm && mms!=gen1);
+  std::memset(ctx.mem+B,0x5A,16);
+  CHECK(steam_call(mm,12,B,0)==B);            // GetLobbyByIndex sret
+  uint64_t lobby_id=0; guest_read(ctx,B,lobby_id); CHECK(lobby_id==0);
+  uint64_t lobby_data = steam_call(mm,19,steam_id,A);
+  CHECK(lobby_data!=0 && ctx.mem[lobby_data]==0);  // GetLobbyData ""
+  CHECK(steam_call(mm,4)!=0);                 // RequestLobbyList apicall
+  CHECK(steam_call(mm,17,steam_id)==0);       // GetNumLobbyMembers
   CHECK(steam_call(utils,9)==601150);         // GetAppID
   CHECK(steam_call(utils,8)==255);            // battery AC
   CHECK(steam_call(utils,3)>1700000000);      // server real time = clock

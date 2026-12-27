@@ -857,6 +857,8 @@ uint32_t steam_parse_interface(const std::string& v, bool& known) {
       {"STEAMNETWORKINGUTILS_INTERFACE_VERSION", kStNetUtils},
       {"SteamUnifiedMessages", kStUnified},
       {"SteamGameServerStats", kStStats}, {"SteamGameServer", kStGameServer},
+      {"SteamMatchMakingServers", kStMatchServers},
+      {"SteamMatchMaking", kStMatchmaking},
       {"SteamMatchmakingServers", kStMatchServers},
       {"SteamMatchmaking", kStMatchmaking},
       {"SteamRemoteStorage", kStRemote}, {"SteamUserStats", kStStats},
@@ -1121,10 +1123,14 @@ void steam_dispatch(GuestCtx& c, int slot) {
   if (kind == kStUser) id_return = slot == 2;
   else if (kind == kStApps) id_return = slot == 20;
   else if (kind == kStFriends)
+    // ISteamFriends015 CSteamID returns; slot53 GetFriendCoplayGame
+    // returns AppId_t, NOT CSteamID (no sret).
     id_return = slot == 4 || slot == 19 || slot == 25 || slot == 39 ||
-                slot == 41 || slot == 51 || slot == 53 || slot == 57;
+                slot == 41 || slot == 51 || slot == 57;
   else if (kind == kStMatchmaking)
-    id_return = slot == 11 || slot == 17 || slot == 31;
+    // ISteamMatchmaking009 CSteamID returns: GetLobbyByIndex12,
+    // GetLobbyMemberByIndex18, GetLobbyOwner35.
+    id_return = slot == 12 || slot == 18 || slot == 35;
   else if (kind == kStGameServer) id_return = slot == 8 || slot == 13;
   uint64_t sret = 0;
   if (id_return) {
@@ -1149,9 +1155,11 @@ void steam_dispatch(GuestCtx& c, int slot) {
     uint64_t key = ((uint64_t)kind << 32) | (uint32_t)slot;
     if (g_steam_logged_slots.insert(key).second)
       std::fprintf(stderr,
-          "checkpoint steam_call interface=%s slot=%d ret=0x%llx "
-          "local_offline=1\n",
-          steam_kind_name(kind), slot, (unsigned long long)c.gpr[RAX]);
+          "checkpoint steam_call interface=%s slot=%d a0=0x%llx "
+          "a1=0x%llx a2=0x%llx ret=0x%llx local_offline=1\n",
+          steam_kind_name(kind), slot, (unsigned long long)A[0],
+          (unsigned long long)A[1], (unsigned long long)A[2],
+          (unsigned long long)c.gpr[RAX]);
   };
   if (!kind) {
     std::fprintf(stderr,
@@ -1217,7 +1225,7 @@ void steam_dispatch(GuestCtx& c, int slot) {
         case 3: case 12: case 15: case 18: case 24: case 40:
         case 46: case 50: case 56: return done(0);
         case 4: case 19: case 25: case 39: case 41:
-        case 51: case 53: case 57: return done(0);
+        case 51: case 57: return done(0);  // CSteamID sret, none offline
         case 5: return done(A[0] == kSteamIdLocal ? 3 : 0);
         case 6: return done(A[0] == kSteamIdLocal ? 1 : 0);
         case 7: case 9: case 11:
@@ -1235,7 +1243,7 @@ void steam_dispatch(GuestCtx& c, int slot) {
           if (A[2]) guest_write(c, A[2], (int32_t)0);
           if (A[3]) guest_write(c, A[3], (int32_t)0);
           return done(0);
-        case 23: return fail_call();
+        case 23: return fail_call();  // DownloadClanActivityCounts apicall
         case 28: case 29: case 30: case 31: case 33:
           std::fprintf(stderr,
               "checkpoint steam_call overlay=unavailable local_offline=1\n");
@@ -1253,7 +1261,17 @@ void steam_dispatch(GuestCtx& c, int slot) {
                          : g_steam_rich.end();
           return str_ret(it == g_steam_rich.end() ? "" : it->second);
         }
-        case 47: return str_ret("");
+        case 47: return str_ret("");  // rich-presence key by index
+        case 53: return done(0);      // GetFriendCoplayGame AppId: none
+        case 54: case 67: case 68: case 69:
+          return fail_call();  // JoinClanChatRoom/follower apicalls
+        case 59:  // GetClanChatMessage: no message, zero type/id outs
+          if (A[4]) guest_write(c, A[4], (int32_t)0);
+          if (A[5]) guest_write(c, A[5], (uint64_t)0);
+          return done(0);
+        case 66:  // GetFriendMessage: none, zero type out
+          if (A[4]) guest_write(c, A[4], (int32_t)0);
+          return done(0);
         default: return done(0);
       }
     case kStApps:
@@ -1593,13 +1611,34 @@ void steam_dispatch(GuestCtx& c, int slot) {
         default: return done(0);             // P2P/sockets: offline honest
       }
     case kStMatchmaking:
-      // ISteamMatchmaking009 slot map.
+      // ISteamMatchmaking009 slot map (verified against interface
+      // layout; previous map had sret/string/apicall slots shifted,
+      // and SteamMatchMaking009 parsed as Generic on device).
       switch (slot) {
-        case 0: case 10: case 16: case 20: case 33: return done(0);
-        case 4: case 12: case 13: return fail_call();
-        case 11: case 17: case 31: return done(0);
-        case 18: case 23: return str_ret("");
-        default: return done(0);
+        case 4: case 13: case 14:
+          return fail_call();  // RequestLobbyList/Create/Join apicall
+        case 12: case 18: case 35:
+          return done(0);      // CSteamID sret, no lobby offline
+        case 19: case 24:
+          return str_ret("");  // GetLobbyData/GetLobbyMemberData
+        case 1:  // GetFavoriteGame: no favorite, zero outs
+          if (A[1]) guest_write(c, A[1], (uint32_t)0);
+          if (A[2]) guest_write(c, A[2], (uint32_t)0);
+          if (A[3]) guest_write(c, A[3], (uint16_t)0);
+          if (A[4]) guest_write(c, A[4], (uint16_t)0);
+          if (A[5]) guest_write(c, A[5], (uint32_t)0);
+          if (sarg(c, 3)) guest_write(c, sarg(c, 3), (uint32_t)0);
+          return done(0);
+        case 27:  // GetLobbyChatEntry: none, zero id/type outs
+          if (A[2]) guest_write(c, A[2], (uint64_t)0);
+          if (A[5]) guest_write(c, A[5], (int32_t)0);
+          return done(0);
+        case 30:  // GetLobbyGameServer: none, zero outs
+          if (A[1]) guest_write(c, A[1], (uint32_t)0);
+          if (A[2]) guest_write(c, A[2], (uint16_t)0);
+          if (A[3]) guest_write(c, A[3], (uint64_t)0);
+          return done(0);
+        default: return done(0);  // counts/bools/filters: none offline
       }
     case kStUGC:
       switch (slot) {
