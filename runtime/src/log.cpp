@@ -11,6 +11,9 @@
 #include <cstring>
 #include <cctype>
 #include "dmc5rt/guest.h"
+#include "dmc5rt/dx11_vulkan.h"
+#include <csignal>
+#include <unistd.h>
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
@@ -28,11 +31,14 @@ namespace {
 std::atomic<uint64_t> g_read_ops{0}, g_read_bytes{0}, g_write_ops{0},
     g_write_bytes{0}, g_msgq{0};
 std::atomic<int> g_threads{0};
-struct Waiter { std::string what; uint64_t handle; uint32_t timeout_ms;
-                uint64_t dispatch; uint64_t tid;
+struct Waiter { const char* what; uint64_t handle; uint32_t timeout_ms;
+                uint64_t dispatch; uint64_t tid; uint64_t tok; bool used;
                 std::chrono::steady_clock::time_point since; };
 std::mutex g_wait_m;
-std::unordered_map<uint64_t, Waiter> g_waiters;
+// Fixed slots, no per-wait unordered_map node/string alloc: SRW
+// acquire/release pairs call diag_wait_begin/end every time and
+// the guest does them in spin loops (device 2026-12-27 slow run).
+Waiter g_waiters[128]{};
 std::atomic<uint64_t> g_wait_seq{0};
 struct WaitTrace { uint64_t seq, dispatch, handle, tid, waited_ms;
                    uint32_t timeout_ms; char what[40]; char result[24]; };
@@ -61,9 +67,10 @@ uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t ms) {
   uint64_t tok = ++g_wait_seq;
   wait_trace(what, handle, ms, "begin", 0);
   std::lock_guard<std::mutex> g(g_wait_m);
-  g_waiters[tok] = {what, handle, ms,
-                    recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0,
-                    host_tid(), std::chrono::steady_clock::now()};
+  Waiter& w = g_waiters[tok % 128];
+  w = {what, handle, ms,
+       recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0,
+       host_tid(), tok, true, std::chrono::steady_clock::now()};
   return tok;
 }
 void diag_wait_event(const char* what, uint64_t handle, const char* result) {
@@ -72,17 +79,17 @@ void diag_wait_event(const char* what, uint64_t handle, const char* result) {
 void diag_wait_end(uint64_t tok, const char* result) {
   Waiter w; bool found = false;
   { std::lock_guard<std::mutex> g(g_wait_m);
-    auto it = g_waiters.find(tok);
-    if (it != g_waiters.end()) { w = it->second; g_waiters.erase(it); found = true; } }
+    Waiter& slot = g_waiters[tok % 128];
+    if (slot.used && slot.tok == tok) { w = slot; slot.used = false; found = true; } }
   if (!found) return;
   auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - w.since).count();
-  wait_trace(w.what.c_str(), w.handle, w.timeout_ms, result, (uint64_t)ms);
+  wait_trace(w.what, w.handle, w.timeout_ms, result, (uint64_t)ms);
   // Only long waits are news; short polls would flood the log.
   if (ms >= 1000)
     std::fprintf(stderr,
         "checkpoint wait_end what=%s handle=0x%llx timeout=%u waited_ms=%lld result=%s\n",
-        w.what.c_str(), (unsigned long long)w.handle, w.timeout_ms,
+        w.what, (unsigned long long)w.handle, w.timeout_ms,
         (long long)ms, result);
 }
 void diag_fail(const char* kind, const char* name) {
@@ -225,15 +232,15 @@ extern "C" void recomp_dump_waits() {
   using namespace dmc5rt;
   auto now = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> g(g_wait_m);
-  for (auto& kv : g_waiters) {
+  for (auto& w : g_waiters) { if (!w.used) continue;
     auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
-        now - kv.second.since).count();
+        now - w.since).count();
     std::fprintf(stderr,
         "checkpoint wait_current what=%s handle=0x%llx timeout=%u "
         "dispatch=%llu tid=%llu age_ms=%lld\n",
-        kv.second.what.c_str(), (unsigned long long)kv.second.handle,
-        kv.second.timeout_ms, (unsigned long long)kv.second.dispatch,
-        (unsigned long long)kv.second.tid, (long long)age);
+        w.what, (unsigned long long)w.handle,
+        w.timeout_ms, (unsigned long long)w.dispatch,
+        (unsigned long long)w.tid, (long long)age);
   }
   uint64_t n = g_wait_ring_n;
   uint64_t from = n > 64 ? n - 64 : 0;  // tail-readable
@@ -281,6 +288,16 @@ void diag_start_heartbeat() {
     if (sec <= 0) return;
     std::thread([sec] {
       auto t0 = std::chrono::steady_clock::now();
+      // Stall watchdog: device 2026-12-27 burned the full 300s
+      // entry timeout (450s total) with dispatch frozen at
+      // 11.35M. Frozen dispatch + no Present yet for
+      // DMC5RT_STALL_SEC (default 40, 0=off) = spin/deadlock:
+      // SIGTERM into the harness stall dump, exit 124 in ~40s
+      // instead of 300s. Presents>0 disarms (title idle is legit).
+      const char* se = std::getenv("DMC5RT_STALL_SEC");
+      const long stall_sec = se ? std::atol(se) : 40;
+      unsigned long last_disp = 0;
+      auto last_progress = t0;
       for (;;) {
         for (int i = 0; i < sec * 4; i++) {
           wwise_watch();
@@ -300,21 +317,40 @@ void diag_start_heartbeat() {
             (unsigned long long)g_write_bytes.load(),
             g_threads.load(), (unsigned long long)g_msgq.load(),
             [] { std::unique_lock<std::mutex> g(g_wait_m, std::try_to_lock);
-                 return g.owns_lock() ? g_waiters.size() : (size_t)0; }());
+                 if (!g.owns_lock()) return (size_t)0;
+                 size_t n=0; for (auto& w : g_waiters) if (w.used) n++;
+                 return n; }());
         std::unique_lock<std::mutex> g(g_wait_m, std::try_to_lock);
         if (!g.owns_lock()) { std::fflush(stderr); continue; }
         int shown = 0;
-        for (auto& kv : g_waiters) {
+        for (auto& w : g_waiters) {
+          if (!w.used) continue;
           if (shown++ >= 8) break;
           auto age = std::chrono::duration_cast<std::chrono::seconds>(
-              std::chrono::steady_clock::now() - kv.second.since).count();
+              std::chrono::steady_clock::now() - w.since).count();
           std::fprintf(stderr,
               "checkpoint heartbeat waiter what=%s handle=0x%llx timeout=%u age=%llds\n",
-              kv.second.what.c_str(),
-              (unsigned long long)kv.second.handle, kv.second.timeout_ms,
+              w.what,
+              (unsigned long long)w.handle, w.timeout_ms,
               (long long)age);
         }
         std::fflush(stderr);
+        unsigned long disp = recomp_last_dispatch_no
+            ? recomp_last_dispatch_no() : 0;
+        auto now = std::chrono::steady_clock::now();
+        if (disp != last_disp) { last_disp = disp; last_progress = now; }
+        else if (stall_sec > 0 && disp > 0 &&
+                 dx11_present_count() == 0 &&
+                 std::chrono::duration_cast<std::chrono::seconds>(
+                     now - last_progress).count() >= stall_sec) {
+          std::fprintf(stderr,
+              "checkpoint stall_summary watchdog=1 frozen_secs=%ld "
+              "dispatch=%lu presents=0 (DMC5RT_STALL_SEC=0 disables)\n",
+              stall_sec, disp);
+          std::fflush(stderr);
+          std::raise(SIGTERM);
+          _exit(124);
+        }
       }
     }).detach();
   });

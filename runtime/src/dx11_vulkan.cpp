@@ -39,7 +39,8 @@ static std::atomic<uint64_t> g_input_layout{0},g_om_rt{0},g_viewport{0},g_ia_lay
 // records every COM call with result; first 64 print live, full
 // ring dumps at fault via recomp_dump_post_rtv (harness dlsym).
 struct PostRtv { uint64_t seq; uint32_t kind; int slot; uint64_t rdx,r8,r9,rax; char name[40]; };
-static std::mutex g_post_hist_m; static std::map<std::string,uint64_t> g_post_hist;
+static std::mutex g_post_hist_m;
+static std::map<uint64_t,std::pair<std::string,uint64_t>> g_post_hist;
 static PostRtv g_post_rtv[128]; static std::atomic<uint64_t> g_post_rtv_n{0};
 static std::atomic<bool> g_post_rtv_armed{false};
 void post_rtv_note(const char* name, uint32_t kind, int slot,
@@ -49,7 +50,9 @@ void post_rtv_note(const char* name, uint32_t kind, int slot,
   PostRtv& e = g_post_rtv[n % 128];
   e.seq=n; e.kind=kind; e.slot=slot; e.rdx=rdx; e.r8=r8; e.r9=r9; e.rax=rax;
   std::snprintf(e.name,sizeof e.name,"%s",name?name:"?");
-  { std::lock_guard<std::mutex> lk(g_post_hist_m); g_post_hist[e.name]++; }
+  { std::lock_guard<std::mutex> lk(g_post_hist_m);
+    auto& h = g_post_hist[((uint64_t)kind<<32)|(uint32_t)slot];
+    if (h.second==0) h.first=e.name; h.second++; }
   if (n < 64)
     std::fprintf(stderr,"checkpoint post_rtv seq=%llu kind=%u slot=%d name=%s rdx=0x%llx r8=0x%llx r9=0x%llx rax=0x%llx\n",
       (unsigned long long)n,kind,slot,e.name,(unsigned long long)rdx,
@@ -101,7 +104,7 @@ void gate_dump(const char* why) {
     (unsigned long long)g_com_fail_n.load());
   { std::lock_guard<std::mutex> lk(g_post_hist_m);
     std::vector<std::pair<uint64_t,std::string>> v;
-    for (auto& kv : g_post_hist) v.emplace_back(kv.second, kv.first);
+    for (auto& kv : g_post_hist) v.emplace_back(kv.second.second, kv.second.first);
     std::sort(v.begin(), v.end(), std::greater<>());
     for (size_t i=0;i<v.size() && i<16;i++)
       std::fprintf(stderr,"checkpoint post_rtv_hist name=%s count=%llu\n",
@@ -1438,11 +1441,17 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         uint32_t want = 0; guest_read(c, pnum, want);
         guest_write(c, pnum, total);
         if (pdesc && want) {
+          // Stride bug (device 2026-12-27 timeout 450s dispatch
+          // frozen 11.35M after gate batch): DXGI_MODE_DESC is
+          // 28 bytes, MODE_DESC1 is 32 (Stereo). Writing 28 modes
+          // at 32-byte stride into a 28*want guest buffer overran
+          // it by 4*fill bytes -- heap corruption, guest spin.
+          const uint32_t stride = slot == 19 ? 32 : 28;
           uint32_t fill = want < total ? want : total;
           for (uint32_t i = 0; i < fill; i++) {
-            uint64_t d = pdesc + (uint64_t)i * 32;
-            if (!guest_range(c, d, 32)) break;
-            std::memset(guest_ptr(c, d), 0, 32);
+            uint64_t d = pdesc + (uint64_t)i * stride;
+            if (!guest_range(c, d, stride)) break;
+            std::memset(guest_ptr(c, d), 0, stride);
             guest_write(c, d, kRes[i/2][0]);
             guest_write(c, d + 4, kRes[i/2][1]);
             guest_write(c, d + 8, kRef[i%2]);  // refresh num
@@ -1458,9 +1467,10 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
       }
       if (slot == 9 || slot == 20) {  // closest mode = requested, logged
         uint64_t dst = slot == 9 ? c.gpr[8] : c.gpr[9];
-        if (dst && c.gpr[RDX] && guest_range(c, dst, 32) &&
-            guest_range(c, c.gpr[RDX], 32))
-          std::memcpy(guest_ptr(c, dst), guest_ptr(c, c.gpr[RDX]), 32);
+        const uint32_t msz = slot == 20 ? 32 : 28;  // DESC1 vs DESC
+        if (dst && c.gpr[RDX] && guest_range(c, dst, msz) &&
+            guest_range(c, c.gpr[RDX], msz))
+          std::memcpy(guest_ptr(c, dst), guest_ptr(c, c.gpr[RDX]), msz);
         c.gpr[RAX] = dst ? kSOk : kEInvalidArg; return;
       }
       if (slot == 10 || slot == 11 || slot == 12 || slot == 14) {

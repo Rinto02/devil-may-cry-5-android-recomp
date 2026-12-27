@@ -833,9 +833,15 @@ int main() {
     uint32_t mw = 0; guest_read(ctx, G, mw); CHECK(mw == 640);
     uint32_t nmodes = 0; guest_read(ctx, E, nmodes); CHECK(nmodes == 28);
     // Full fill contains 1920x1080 (mode index 16).
+    // DXGI_MODE_DESC stride is 28, not 32 (DESC1): 32-stride fill
+    // overran the guest's 28*want buffer (device timeout/spin
+    // 2026-12-27). Canary past 28*28 must survive.
     guest_write(ctx, E, (uint32_t)28);
+    guest_write(ctx, G + 28 * 28, (uint32_t)0xC0FFEE11);
     CHECK(com_call(poutput, 8, 28, 0, E, G) == 0);
-    guest_read(ctx, G + 16 * 32, mw); CHECK(mw == 1920);
+    guest_read(ctx, G + 16 * 28, mw); CHECK(mw == 1920);
+    uint32_t canary = 0; guest_read(ctx, G + 28 * 28, canary);
+    CHECK(canary == 0xC0FFEE11);
     // Unlisted parent IID: honest E_NOINTERFACE, pp zeroed, logged.
     put_guid(A, 0xdeadbeef, 0x1234, 0x5678,
              (const uint8_t[]){1,2,3,4,5,6,7,8});
