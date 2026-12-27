@@ -778,7 +778,7 @@ int main() {
     uint64_t ad3 = 0; guest_read(ctx, F, ad3); CHECK(ad3 != 0);
     std::memset(ctx.mem + E, 0xff, 4);
     CHECK(com_call(factory, 28, 0, E, 4) == 0);  // tearing FALSE
-    uint32_t tear = 1; guest_read(ctx, E, tear); CHECK(tear == 0);
+    uint32_t tear = 1; guest_read(ctx, E, tear); CHECK(tear == 1);  // ALLOW_TEARING
     // IDXGIAdapter1-4 + QueryVideoMemoryInfo/GetDesc3
     CHECK(qi_ok(adapter, {0x29038f61,0x3839,0x4626,{0x91,0xfd,0x08,0x68,0x79,0x01,0x1a,0x05}}));
     CHECK(qi_ok(adapter, {0x0aa1ae0a,0xfa0e,0x4b84,{0x86,0x44,0xe0,0x5f,0xf8,0xe5,0xac,0xb5}}));
@@ -830,7 +830,12 @@ int main() {
     guest_write(ctx, E, (uint32_t)1);
     // GetDisplayModeList(format=28, flags=0, pNumModes, pDesc)
     CHECK(com_call(poutput, 8, 28, 0, E, G) == 0);
-    uint32_t mw = 0; guest_read(ctx, G, mw); CHECK(mw == 1920);
+    uint32_t mw = 0; guest_read(ctx, G, mw); CHECK(mw == 640);
+    uint32_t nmodes = 0; guest_read(ctx, E, nmodes); CHECK(nmodes == 28);
+    // Full fill contains 1920x1080 (mode index 16).
+    guest_write(ctx, E, (uint32_t)28);
+    CHECK(com_call(poutput, 8, 28, 0, E, G) == 0);
+    guest_read(ctx, G + 16 * 32, mw); CHECK(mw == 1920);
     // Unlisted parent IID: honest E_NOINTERFACE, pp zeroed, logged.
     put_guid(A, 0xdeadbeef, 0x1234, 0x5678,
              (const uint8_t[]){1,2,3,4,5,6,7,8});

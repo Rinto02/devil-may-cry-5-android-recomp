@@ -221,6 +221,21 @@ void enqueue(const VirtualMessage& m) {
   }
   enqueue_to(tid, m);
 }
+// Foreground/activation: GetForegroundWindow returned 0 forever
+// (only SetForegroundWindow set it) and no WM_ACTIVATEAPP /
+// WM_ACTIVATE / WM_SETFOCUS was ever sent -- an engine checking
+// foreground/focus before shader load sees a background window.
+void activate_window(uint64_t hwnd) {
+  { std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_windows.count(hwnd)) return;
+    g_active = g_foreground = hwnd; }
+  enqueue(VirtualMessage{hwnd, 0x0018 /*WM_SHOWWINDOW*/, 1, 0});
+  enqueue(VirtualMessage{hwnd, 0x001c /*WM_ACTIVATEAPP*/, 1, 0});
+  enqueue(VirtualMessage{hwnd, 0x0006 /*WM_ACTIVATE*/, 1 /*WA_ACTIVE*/, 0});
+  enqueue(VirtualMessage{hwnd, 0x0007 /*WM_SETFOCUS*/, 0, 0});
+  std::fprintf(stderr, "checkpoint window activate hwnd=0x%llx\n",
+               (unsigned long long)hwnd);
+}
 void pump_summary_log(const char* why) {
   // try_lock: this also runs from the harness fault dump; if the
   // faulting thread died holding g_mutex, blocking here would eat
@@ -328,6 +343,13 @@ void s_create_window(GuestCtx& c) {
   std::fprintf(stderr,
                "checkpoint window create hwnd=0x%llx class=%s %dx%d\n",
                (unsigned long long)handle, class_name.c_str(), win_w, win_h);
+  if (w.style & 0x10000000u) {  // WS_VISIBLE
+    std::unique_lock<std::mutex> lock(g_mutex);
+    auto it = g_windows.find(handle);
+    if (it != g_windows.end()) it->second.visible = true;
+    lock.unlock();
+    activate_window(handle);
+  }
   c.gpr[RAX] = handle;
 }
 void s_destroy_window(GuestCtx& c) {
@@ -352,8 +374,24 @@ void s_destroy_window(GuestCtx& c) {
       "title=%s owner_tid=%u windows_remaining=%zu\n",
       (unsigned long long)handle, known ? 1 : 0, cls.c_str(),
       title.c_str(), owner, remaining);
+  // Caller chain: guest return addresses on the stack name who
+  // ordered shutdown (objdump range for next batch, no guessing).
+  {
+    int shown = 0;
+    for (uint64_t off = 0; off < 0x400 && shown < 12; off += 8) {
+      uint64_t v = 0;
+      if (!guest_read(c, c.gpr[RSP] + off, v)) break;
+      if (v >= 0x140001000ull && v < 0x145200000ull) {
+        std::fprintf(stderr,
+          "checkpoint destroy_caller off=0x%llx ret=0x%llx\n",
+          (unsigned long long)off, (unsigned long long)v);
+        shown++;
+      }
+    }
+    std::fflush(stderr);
+  }
   milestone_note("destroy_window");
-  gate_dump("destroy_window");  // shader=0 gate: name failing COM + last COM seq
+  gate_dump("destroy_window");  // shader=0 gate: histogram+opens+last COM
   { char d[96]; std::snprintf(d, sizeof d, "hwnd=0x%llx class=%s remaining=%zu",
       (unsigned long long)handle, cls.c_str(), remaining);
     shutdown_trace("DestroyWindow", d, 0); }
@@ -391,7 +429,10 @@ void s_show_window(GuestCtx& c) {
     show = it->second.visible;
     c.gpr[RAX] = was_visible ? 1 : 0;
   }
-  if (show) enqueue(VirtualMessage{c.gpr[RCX], 0x000f /*WM_PAINT*/, 0, 0});
+  if (show) {
+    activate_window(c.gpr[RCX]);
+    enqueue(VirtualMessage{c.gpr[RCX], 0x000f /*WM_PAINT*/, 0, 0});
+  }
 }
 void s_update_window(GuestCtx& c) {
   bool known;

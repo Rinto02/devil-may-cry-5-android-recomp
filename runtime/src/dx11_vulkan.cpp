@@ -1,6 +1,7 @@
 #include "dmc5rt/dx11_vulkan.h"
 #include "dmc5rt/guest.h"
 #include "dmc5rt/log.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstdio>
@@ -38,6 +39,7 @@ static std::atomic<uint64_t> g_input_layout{0},g_om_rt{0},g_viewport{0},g_ia_lay
 // records every COM call with result; first 64 print live, full
 // ring dumps at fault via recomp_dump_post_rtv (harness dlsym).
 struct PostRtv { uint64_t seq; uint32_t kind; int slot; uint64_t rdx,r8,r9,rax; char name[40]; };
+static std::mutex g_post_hist_m; static std::map<std::string,uint64_t> g_post_hist;
 static PostRtv g_post_rtv[128]; static std::atomic<uint64_t> g_post_rtv_n{0};
 static std::atomic<bool> g_post_rtv_armed{false};
 void post_rtv_note(const char* name, uint32_t kind, int slot,
@@ -47,6 +49,7 @@ void post_rtv_note(const char* name, uint32_t kind, int slot,
   PostRtv& e = g_post_rtv[n % 128];
   e.seq=n; e.kind=kind; e.slot=slot; e.rdx=rdx; e.r8=r8; e.r9=r9; e.rax=rax;
   std::snprintf(e.name,sizeof e.name,"%s",name?name:"?");
+  { std::lock_guard<std::mutex> lk(g_post_hist_m); g_post_hist[e.name]++; }
   if (n < 64)
     std::fprintf(stderr,"checkpoint post_rtv seq=%llu kind=%u slot=%d name=%s rdx=0x%llx r8=0x%llx r9=0x%llx rax=0x%llx\n",
       (unsigned long long)n,kind,slot,e.name,(unsigned long long)rdx,
@@ -78,18 +81,37 @@ extern "C" void recomp_dump_com_fails() {
 }
 extern "C" void recomp_dump_post_rtv() {
   uint64_t n=g_post_rtv_n.load(); if(!n) return;
-  uint64_t from = n>128?n-128:0;
+  uint64_t from = n>48?n-48:0;  // tail-readable: last 48, histogram has totals
   for(uint64_t i=from;i<n;i++){ const PostRtv& e=g_post_rtv[i%128];
     std::fprintf(stderr,"checkpoint post_rtv_dump seq=%llu kind=%u slot=%d name=%s rdx=0x%llx r8=0x%llx r9=0x%llx rax=0x%llx\n",
       (unsigned long long)e.seq,e.kind,e.slot,e.name,(unsigned long long)e.rdx,
       (unsigned long long)e.r8,(unsigned long long)e.r9,(unsigned long long)e.rax); }
 }
+extern "C" __attribute__((weak)) void recomp_dump_opens();
+extern "C" __attribute__((weak)) void recomp_dump_shutdown();
+extern "C" __attribute__((weak)) void recomp_dump_audio_attempts();
 void gate_dump(const char* why) {
+  // com_fails=0 + destroy + shader=0 (device 2026-12-27): guest
+  // shutdown is NOT a negative-HRESULT COM call. One dump must now
+  // name: what the 132k post-RTV COM calls actually were
+  // (histogram), the last 48, failed/relevant file opens (shader
+  // pak load), shutdown events and audio attempts.
   std::fprintf(stderr,"checkpoint gate_dump why=%s post_rtv=%llu com_fails=%llu\n",
     why?why:"?",(unsigned long long)g_post_rtv_n.load(),
     (unsigned long long)g_com_fail_n.load());
+  { std::lock_guard<std::mutex> lk(g_post_hist_m);
+    std::vector<std::pair<uint64_t,std::string>> v;
+    for (auto& kv : g_post_hist) v.emplace_back(kv.second, kv.first);
+    std::sort(v.begin(), v.end(), std::greater<>());
+    for (size_t i=0;i<v.size() && i<16;i++)
+      std::fprintf(stderr,"checkpoint post_rtv_hist name=%s count=%llu\n",
+        v[i].second.c_str(),(unsigned long long)v[i].first); }
   recomp_dump_com_fails();
   recomp_dump_post_rtv();
+  if (recomp_dump_opens) recomp_dump_opens();
+  if (recomp_dump_shutdown) recomp_dump_shutdown();
+  if (recomp_dump_audio_attempts) recomp_dump_audio_attempts();
+  std::fflush(stderr);
 }
 void milestone_note(const char* why){
   std::string w=why?why:"";
@@ -592,9 +614,14 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         guest_write(c, pp, ad);
         c.gpr[RAX] = ad ? kSOk : kEFail; return;
       }
-      if (slot == 28) {  // CheckFeatureSupport: tearing honestly FALSE
-        if (c.gpr[8] && guest_range(c, c.gpr[8], (uint32_t)c.gpr[9]))
+      if (slot == 28) {  // CheckFeatureSupport(feature,pData,size)
+        if (c.gpr[8] && guest_range(c, c.gpr[8], (uint32_t)c.gpr[9])) {
           std::memset(c.mem + c.gpr[8], 0, (size_t)(uint32_t)c.gpr[9]);
+          // DXGI_FEATURE_PRESENT_ALLOW_TEARING=0: Vulkan present on
+          // Adreno supports immediate/tearing present.
+          if (c.gpr[RDX] == 0 && (uint32_t)c.gpr[9] >= 4)
+            guest_write(c, c.gpr[8], (uint32_t)1);
+        }
         c.gpr[RAX] = c.gpr[8] ? kSOk : kEInvalidArg; return;
       }
       if (slot == 30) {
@@ -622,7 +649,17 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
                          ? kSOk : kEInvalidArg;
         return;
       }
-      if (slot == 9) { c.gpr[RAX] = kDxgiUnsupported; return; }
+      if (slot == 9) {  // CheckInterfaceSupport(riid, pUMDVersion)
+        Guid g{};
+        if (!c.gpr[RDX] || !guest_read(c, c.gpr[RDX], g)) {
+          c.gpr[RAX] = kEInvalidArg; return; }
+        if (is_d3d11_device_iid(g) || is_dxgi_device_iid(g)) {
+          if (c.gpr[8]) guest_write(c, c.gpr[8], (uint64_t)0x00010000ull);
+          c.gpr[RAX] = kSOk; return;
+        }
+        log_iid("CheckInterfaceSupport unsupported", kind, g);
+        c.gpr[RAX] = kDxgiUnsupported; return;
+      }
       if (slot == 11) {  // GetDesc2 = Desc1 + Flags
         if (!fill_adapter_desc(c, c.gpr[RDX], true)) {
           c.gpr[RAX] = kEInvalidArg; return;
@@ -732,8 +769,9 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         c.gpr[RAX] = kSOk; return;
       }
       if (slot == 36) { c.gpr[RAX] = 0; return; }  // back buffer index
-      if (slot == 37) {
-        if (c.gpr[8]) guest_write(c, c.gpr[8], (uint32_t)0);
+      if (slot == 37) {  // CheckColorSpaceSupport: PRESENT for sRGB
+        if (c.gpr[8]) guest_write(c, c.gpr[8],
+            (uint32_t)(c.gpr[RDX] <= 3 ? 0x1 : 0));
         c.gpr[RAX] = c.gpr[8] ? kSOk : kEInvalidArg; return;
       }
       if (slot == 39) {  // ResizeBuffers1(count,w,h,format,flags,...)
@@ -760,7 +798,15 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         c.gpr[RAX] = kSOk; return;
       }
       if (slot == 14) { c.gpr[RAX] = kSOk; return; }  // ResizeTarget
-      if (slot == 15) { c.gpr[RAX] = kDxgiNotFound; return; }
+      if (slot == 15) {  // GetContainingOutput: the one display
+        if (!c.gpr[RDX]) { c.gpr[RAX] = kEInvalidArg; return; }
+        uint64_t out = make_object(c, kOutput);
+        if (!write_out(c, c.gpr[RDX], out, "GetContainingOutput pp")) {
+          c.gpr[RAX] = kEInvalidArg; return; }
+        std::fprintf(stderr, "checkpoint dxgi GetContainingOutput output=0x%llx\n",
+                     (unsigned long long)out);
+        c.gpr[RAX] = out ? kSOk : kEFail; return;
+      }
       if (slot == 16) {  // GetFrameStatistics: zeroed, honest no data
         if (c.gpr[RDX] && guest_range(c, c.gpr[RDX], 32))
           std::memset(c.mem + c.gpr[RDX], 0, 32);
@@ -995,9 +1041,55 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
           case 2: case 3: put32(4, 0x3FFFF); break;  // FORMAT_SUPPORT[2]
           case 7: case 9: case 11: case 13: put32(0, 1); break;  // D3D9 opts
           case 16: put32(0, 40); put32(4, 40); break;  // GPU VA bits
-          case 1: case 4: case 5: case 6: case 8: case 10: case 12:
-          case 14: case 15: case 17: case 18: case 19:
-            break;  // zeroed = honestly not supported
+          // FL11_0 on Adreno/Vulkan: zeroed OPTIONS structs read as
+          // "capability absent" and are a silent init-abort candidate
+          // (com_fails=0). Fill the fields Vulkan actually backs.
+          case 5:  // D3D11_OPTIONS
+            put32(0,1);   // OutputMergerLogicOp
+            put32(4,1);   // UAVOnlyRenderingForcedSampleCount
+            put32(8,1);   // DiscardAPIsSeenByDriver
+            put32(12,1);  // FlagsForUpdateAndCopySeenByDriver
+            put32(16,1);  // ClearView
+            put32(20,1);  // CopyWithOverlap
+            put32(24,1);  // ConstantBufferPartialUpdate
+            put32(28,1);  // ConstantBufferOffsetting
+            put32(32,1);  // MapNoOverwriteOnDynamicConstantBuffer
+            put32(36,1);  // MapNoOverwriteOnDynamicBufferSRV
+            put32(40,1);  // MultisampleRTVWithForcedSampleCountOne
+            put32(44,1);  // SAD4ShaderInstructions
+            put32(48,1);  // ExtendedDoublesShaderInstructions
+            put32(52,1);  // ExtendedResourceSharing
+            break;
+          case 8:  // SHADER_MIN_PRECISION_SUPPORT: 16-bit both stages
+            put32(0,1); put32(4,1); break;
+          case 10:  // D3D11_OPTIONS1
+            put32(0,0);   // TiledResourcesTier 0 (not claimed)
+            put32(4,1);   // MinMaxFiltering
+            put32(8,1);   // ClearViewAlsoSupportsDepthOnlyFormats
+            put32(12,1);  // MapOnDefaultBuffers
+            break;
+          case 12: put32(0,1); break;  // MARKER: Profile
+          case 14:  // D3D11_OPTIONS2
+            put32(0,1);   // PSSpecifiedStencilRefSupported
+            put32(4,1);   // TypedUAVLoadAdditionalFormats
+            put32(8,0);   // ROVsSupported (not claimed)
+            put32(12,0);  // ConservativeRasterizationTier
+            put32(16,0);  // TiledResourcesTier
+            put32(20,1);  // MapOnDefaultTextures
+            put32(24,1);  // StandardSwizzle
+            put32(28,1);  // UnifiedMemoryArchitecture
+            break;
+          case 15:  // D3D11_OPTIONS3
+            put32(0,1);   // VPAndRTArrayIndexFromAnyShaderFeedingRasterizer
+            break;
+          case 17:  // D3D11_OPTIONS4: NV12 shared texture
+            put32(0,1); break;
+          case 18:  // SHADER_CACHE: MaximumCacheSizeMB
+            put32(0,256); break;
+          case 19:  // COMMAND_QUEUE_PRIORITY: both supported
+            put32(0,1); put32(4,1); break;
+          case 1: case 4: case 6:
+            break;  // DOUBLES/D3D10_X/ARCH: zeroed = not supported
           default:
             std::fprintf(stderr, "checkpoint d3d11 CheckFeatureSupport feature=%u E_INVALIDARG\n",
                          feature);
@@ -1324,23 +1416,44 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         std::fprintf(stderr, "checkpoint dxgi Output GetDesc 1920x1080 attached=1\n");
         c.gpr[RAX] = kSOk; return;
       }
-      if (slot == 8 || slot == 19) {  // mode list: count=1, fill if asked
+      if (slot == 8 || slot == 19) {  // GetDisplayModeList[1]
+        // Full mode list, not one 1920x1080: an engine enumerating
+        // modes to match its config resolution (window was
+        // 1922x1114) and finding no match is a silent-shutdown
+        // candidate with com_fails=0. Respect caller capacity:
+        // *pNumModes in = capacity, out = total available.
         uint64_t pnum = slot == 8 ? c.gpr[9] : 0;
         uint64_t pdesc = 0;
         if (slot == 19) { guest_read(c, c.gpr[RSP] + 0x28, pnum);
                           guest_read(c, c.gpr[RSP] + 0x30, pdesc); }
         else guest_read(c, c.gpr[RSP] + 0x28, pdesc);
         if (!pnum) { c.gpr[RAX] = kEInvalidArg; return; }
+        uint32_t fmt = (uint32_t)c.gpr[RDX];
+        static const uint32_t kRes[][2] = {
+          {640,480},{800,600},{1024,768},{1280,720},{1280,800},
+          {1366,768},{1600,900},{1680,1050},{1920,1080},{1920,1200},
+          {2560,1080},{2560,1440},{3440,1440},{3840,2160}};
+        static const uint32_t kRef[] = {60, 120};
+        const uint32_t total = (uint32_t)(sizeof kRes/sizeof kRes[0]) * 2;
         uint32_t want = 0; guest_read(c, pnum, want);
-        guest_write(c, pnum, (uint32_t)1);
-        if (pdesc && want >= 1 && guest_range(c, pdesc, 32)) {
-          std::memset(guest_ptr(c, pdesc), 0, 32);
-          guest_write(c, pdesc, (uint32_t)1920);
-          guest_write(c, pdesc + 4, (uint32_t)1080);
-          guest_write(c, pdesc + 8, (uint32_t)60);   // refresh num
-          guest_write(c, pdesc + 12, (uint32_t)1);   // refresh den
-          guest_write(c, pdesc + 16, (uint32_t)28);  // R8G8B8A8_UNORM
+        guest_write(c, pnum, total);
+        if (pdesc && want) {
+          uint32_t fill = want < total ? want : total;
+          for (uint32_t i = 0; i < fill; i++) {
+            uint64_t d = pdesc + (uint64_t)i * 32;
+            if (!guest_range(c, d, 32)) break;
+            std::memset(guest_ptr(c, d), 0, 32);
+            guest_write(c, d, kRes[i/2][0]);
+            guest_write(c, d + 4, kRes[i/2][1]);
+            guest_write(c, d + 8, kRef[i%2]);  // refresh num
+            guest_write(c, d + 12, (uint32_t)1);
+            guest_write(c, d + 16, fmt ? fmt : (uint32_t)28);
+            // ScanlineOrdering=0, Scaling=0 (unspecified)
+          }
         }
+        std::fprintf(stderr,
+          "checkpoint dxgi GetDisplayModeList fmt=%u total=%u want=%u\n",
+          fmt, total, want);
         c.gpr[RAX] = kSOk; return;
       }
       if (slot == 9 || slot == 20) {  // closest mode = requested, logged
