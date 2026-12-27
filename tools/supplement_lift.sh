@@ -12,7 +12,11 @@ EXE="${1:?usage: supplement_lift.sh <DevilMayCry5.exe>}"
 OUT="${LIFT_OUT:-$HOME/dmc5-lift-local}"
 GEN="$OUT/generated"; OBJ="$OUT/obj"; LOG="$OUT/logs"
 mkdir -p "$GEN" "$OBJ" "$LOG"
-WORKERS="${WORKERS:-8}"; CHUNK="${CHUNK:-1000}"
+# Device 2026-12-28: 8 parallel lifters (each loads the 136MB exe +
+# 364k-line catalog) OOM/heat-crashed Termux mid batch-lift, phone
+# hot, battery 14%. Default 2 workers; CHUNK stays 1000 so chunks
+# already lifted on device resume-skip instead of relifting shifted.
+WORKERS="${WORKERS:-2}"; CHUNK="${CHUNK:-1000}"
 CC="${CC:-clang}"; command -v "$CC" >/dev/null || CC=cc
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PC="${PCRECOMP_DIR:-$OUT/pcrecomp}"
@@ -203,8 +207,24 @@ if os.environ.get('SUPP_BATCH_TARGETS', '1') != '0':
              for va, vs, rp, rs, ch in secs if ch & 0x20000000]
     def _in_exec(v):
         return any(lo <= v < hi for lo, hi in _exec)
+    # Root of the 2026-12-28 crash: most exec-pointing consts/qwords
+    # are mid-function basic-block labels (lea/jump-table entries),
+    # not function starts -- batch added >214k of them (supp-r1-0214
+    # chunks of 1000 in the device screenshot), an impossible lift.
+    # A real leaf/vtable target starts outside every .pdata range
+    # (.pdata starts are already targets above). Mid-function
+    # candidates are skipped here; if guest code actually dispatches
+    # to one, runtime harvest + mid-alias handles that single target.
+    import bisect as _bb
+    _pd = sorted(sizes)
+    def _inside_pdata(v):
+        i = _bb.bisect_right(_pd, v) - 1
+        return i >= 0 and _pd[i] < v < _pd[i] + sizes[_pd[i]]
+    _skipped_mid = 0
     for v in consts:
         if _in_exec(v) and v not in targets:
+            if _inside_pdata(v):
+                _skipped_mid += 1; continue
             targets.add(v); _batch += 1
     for va, vs, rp, rs, ch in secs:
         if ch & 0x20000000 or not rs:
@@ -213,7 +233,10 @@ if os.environ.get('SUPP_BATCH_TARGETS', '1') != '0':
         for off in range(0, len(blob) - 7, 8):
             v = struct.unpack_from('<Q', blob, off)[0]
             if _in_exec(v) and v not in targets:
+                if _inside_pdata(v):
+                    _skipped_mid += 1; continue
                 targets.add(v); _batch += 1
+    print('supp batch_skipped_mid=%d (mid-function labels, not starts)' % _skipped_mid)
 print('supp batch_targets=%d (vtable/const candidates added)' % _batch)
 missing = sorted(t for t in targets
                  if t not in defined and 0x140001000 <= t < 0x145200000)
@@ -271,8 +294,9 @@ print('supp scan: targets=%d defined=%d missing=%d mid_function=%d exact_144494c
        'defined' if 0x144494c50 in defined else 'MISSING'))
 PY
 }
-export OUT EXE LIFT INCLUDES FLAGS_SIG CC
-compile_supp() {
+export OUT EXE LIFT INCLUDES FLAGS_SIG CC SUPP_EXISTING_ONLY
+compile_supp() {  # $1=glob under generated (default all supp)
+SUPP_GLOB="${1:-supp-*.c}"; export SUPP_GLOB
 # Same RECOMP_TODO postprocess as compile_generated.sh (bnd jcc,
 # div/idiv128+narrow, pmulld reg+mem); only changed supp chunks
 # lose their stamp.
@@ -281,8 +305,10 @@ python3 "$ROOT/tools/postprocess_generated.py" "$GEN" "$OBJ" 'supp-*.c' || exit 
 # same flags/includes/stamp as compile_generated.sh. Skip only
 # stamp-matching objects; compile via .tmp so a failed compile
 # never leaves a partial .o that a rerun would skip.
-if ! ls "$GEN"/supp-*.c | xargs -P "$WORKERS" -I{} bash -c '
+echo "supp compile: chunks_total=$(ls "$GEN"/$SUPP_GLOB 2>/dev/null | wc -l) workers=$WORKERS (stamp-matching resume-skip)"
+if ! ls "$GEN"/$SUPP_GLOB | xargs -P "$WORKERS" -I{} bash -c '
   cf="$1"; base=$(basename "$cf" .c)
+  if [ "${SUPP_EXISTING_ONLY:-0}" = 1 ] && [ ! -s "$OUT/obj/$base.o" ]; then exit 0; fi
   if [ -s "$OUT/obj/$base.o" ] && \
      [ "$(cat "$OUT/obj/$base.o.flags" 2>/dev/null)" = "$FLAGS_SIG" ]; then
     exit 0
@@ -312,7 +338,7 @@ fi
 # Existing supp chunks may carry postprocessable TODOs even when
 # missing=0 already (closure done): postprocess+compile them too,
 # only stamp-invalidated (changed) ones actually rebuild.
-if ls "$GEN"/supp-*.c >/dev/null 2>&1; then compile_supp; fi
+if ls "$GEN"/supp-*.c >/dev/null 2>&1; then SUPP_EXISTING_ONLY=1 compile_supp; fi
 PREV_MISSING=-1; PREV_DEFINED=-1; ROUNDS_RUN=0; NO_PROGRESS=0
 for round in $(seq 1 "$MAX_ROUNDS"); do
   run_scan
@@ -334,10 +360,20 @@ for round in $(seq 1 "$MAX_ROUNDS"); do
   # list (owner run: 1827 missing, supp-0000/0001 already existed
   # with the old 1175, so 652 targets were never lifted that round).
   SUPP_PREFIX="supp-r$round"
-  export OUT EXE LIFT INCLUDES FLAGS_SIG CC SUPP_PREFIX
+  TOTAL_CHUNKS=$(ls "$OUT"/suppchunk-* | wc -l)
+  echo "supp progress: missing_total=$MISSING chunks_total=$TOTAL_CHUNKS chunk_size=$CHUNK workers=$WORKERS (finished chunks resume-skip)"
+  rm -f "$GEN"/supp-*.c.tmp.* "$OUT/.supp-done-count"
+  echo 0 > "$OUT/.supp-done-count"
+  export OUT EXE LIFT INCLUDES FLAGS_SIG CC SUPP_PREFIX TOTAL_CHUNKS
   if ! ls "$OUT"/suppchunk-* | xargs -P "$WORKERS" -I{} bash -c '
     cf="$1"; base="$SUPP_PREFIX-$(basename "$cf" | sed "s/suppchunk-//")"
     out_c="$OUT/generated/$base.c"
+    progress() {  # atomic counter via mkdir lock; prints done/total
+      while ! mkdir "$OUT/.supp-count.lock" 2>/dev/null; do sleep 0.05; done
+      n=$(( $(cat "$OUT/.supp-done-count" 2>/dev/null || echo 0) + 1 ))
+      echo "$n" > "$OUT/.supp-done-count"; rmdir "$OUT/.supp-count.lock"
+      echo "supp progress: chunks $n/$TOTAL_CHUNKS $1 $base"
+    }
     # Skip lift only if existing C defines EVERY requested symbol;
     # an existing file for a shifted chunk list is stale, not done.
     if [ -s "$out_c" ]; then
@@ -346,7 +382,7 @@ for round in $(seq 1 "$MAX_ROUNDS"); do
         name=$(printf "L_%012x" "$a")
         grep -qi "$name" "$out_c" || { complete=0; break; }
       done
-      [ "$complete" -eq 1 ] && exit 0
+      [ "$complete" -eq 1 ] && { progress resume-skip; exit 0; }
       hash=$(cksum "$cf" | awk "{printf \"%08x\", \$1}")
       base="$base-$hash"; out_c="$OUT/generated/$base.c"
       if [ -s "$out_c" ]; then
@@ -355,14 +391,19 @@ for round in $(seq 1 "$MAX_ROUNDS"); do
           name=$(printf "L_%012x" "$a")
           grep -qi "$name" "$out_c" || { complete=0; break; }
         done
-        [ "$complete" -eq 1 ] && exit 0
+        [ "$complete" -eq 1 ] && { progress resume-skip; exit 0; }
       fi
       echo "stale supp C for $cf; lifting to $base.c"
     fi
     addrs=$(awk "{print \$1}" "$cf" | tr "\n" " ")
-    timeout 600 python3 "$LIFT" "$EXE" "$OUT/funcs-supp.txt" "$out_c" $addrs \
-      > "$OUT/logs/$base.log" 2>&1 || { echo "FAIL lift $base"; exit 1; }
-    echo "lifted $base"
+    # Atomic: lift to .tmp, rename on success. Termux crash/OOM mid
+    # lift leaves only a .tmp (ignored by compile glob), never a
+    # partial .c that a rerun would compile or skip as done.
+    tmp_c="$out_c.tmp.$$"
+    timeout 600 python3 "$LIFT" "$EXE" "$OUT/funcs-supp.txt" "$tmp_c" $addrs \
+      > "$OUT/logs/$base.log" 2>&1 || { rm -f "$tmp_c"; echo "FAIL lift $base"; exit 1; }
+    mv "$tmp_c" "$out_c"
+    progress lifted
   ' _ {}; then
     echo "FAIL: supplement lift round $round"
     for lf in "$LOG"/supp-*.log; do
@@ -372,7 +413,7 @@ for round in $(seq 1 "$MAX_ROUNDS"); do
     write_fail_summary lift_fail 'supp-*.log'
     exit 1
   fi
-  compile_supp
+  SUPP_EXISTING_ONLY=0 compile_supp "supp-r$round*.c"
 done
 # Final rescan: summary must reflect post-lift state, not the
 # pre-lift scan of the last round.
