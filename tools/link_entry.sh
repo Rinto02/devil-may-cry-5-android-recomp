@@ -160,15 +160,36 @@ if [ -n "$_rt_pending" ]; then
     "$cc" -c -fPIC -O2 -g0 -w $std -I"$3/runtime/include" "$2" -o "$o" && touch "$o.o2"
   ' _ "$RT_OBJ" {} "$ROOT" || echo "checkpoint rt_compile FAIL"
 fi
+# Device 2026-12-27 regression: an absent/empty extra.stamp made the
+# FIRST candidate "" (no libs). A shared link succeeds with undefined
+# symbols, so "" "won", stamped itself, and dlopen then failed with
+# 'cannot locate symbol __android_log_print'. Empty stamp = no cache;
+# "none" sentinel = empty EXTRA genuinely won (host, no liblog).
 _cached_extra=$(cat "$LOG/extra.stamp" 2>/dev/null || true)
-for EXTRA in "$_cached_extra" "-llog -latomic" "-llog -latomic -lgcc" "-llog" \
-             "-latomic" "-latomic -lgcc" "-lgcc" ""; do
+[ "$_cached_extra" = "none" ] && _cached_extra=""
+# Cached winner first, but only when a real stamp exists.
+if [ -n "$_cached_extra" ]; then
+  set -- "$_cached_extra" "-llog -latomic" "-llog -latomic -lgcc" "-llog" \
+         "-latomic" "-latomic -lgcc" "-lgcc" ""
+else
+  set -- "-llog -latomic" "-llog -latomic -lgcc" "-llog" \
+         "-latomic" "-latomic -lgcc" "-lgcc" ""
+fi
+for _try in "$@"; do
   # shellcheck disable=SC2086
   if "$CXX" -shared -fPIC -O2 -g0 -w -std=c++17 \
        $OBJS $_rt_objs \
-       -o "$OUT/libdmc5gen.so" -lm -ldl $EXTRA > "$LOG/link.log" 2>&1; then
-    LINK_RC=0; USED_EXTRA="$EXTRA"; echo "$EXTRA" > "$LOG/extra.stamp"
-    echo "link extra libs: ${EXTRA:-none}"; break
+       -o "$OUT/libdmc5gen.so" -lm -ldl $_try > "$LOG/link.log" 2>&1; then
+    # Link success is not enough: reject a lib that still needs
+    # __android_log_print without -llog (dlopen would fail).
+    if nm -D -u "$OUT/libdmc5gen.so" 2>/dev/null | grep -q __android_log_print \
+       && ! readelf -d "$OUT/libdmc5gen.so" 2>/dev/null | grep -q 'liblog\.so'; then
+      echo "checkpoint link_reject extra='${_try:-none}' reason=android_log_unbound"
+      continue
+    fi
+    LINK_RC=0; USED_EXTRA="$_try"
+    echo "${_try:-none}" > "$LOG/extra.stamp"
+    echo "link extra libs: ${_try:-none}"; break
   fi
 done
 echo "link rc=$LINK_RC $([ $LINK_RC -eq 0 ] && echo OK || echo FAIL) lib=$OUT/libdmc5gen.so"
