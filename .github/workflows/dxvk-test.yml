@@ -12,6 +12,21 @@ on:
     branches: [dxvk-test, dxvk-step-integration]
   workflow_dispatch:
 jobs:
+  # Triangle + COM bridge against real DXVK on lavapipe (no phone needed).
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build glslang-tools pkg-config libvulkan-dev mesa-vulkan-drivers
+          pipx install --force meson==1.6.1
+      - name: D3D11 triangle
+        run: dxvk-test/test_host.sh "$RUNNER_TEMP/dxvk-host"
+      - name: COM bridge end-to-end
+        run: dxvk-test/test_bridge_host.sh "$RUNNER_TEMP/dxvk-host"
   apk:
     runs-on: ubuntu-24.04
     timeout-minutes: 50

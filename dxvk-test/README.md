@@ -13,3 +13,9 @@ Separate from the game: does DXVK's D3D11 draw on an Android phone?
   bundling + bridge-ready/fail status only. See `android/README.md`.
 
 Pass: orange triangle on blue and `RESULT: PASS` on screen. Tap the text to copy it.
+
+## COM bridge end-to-end (build machine)
+
+`dxvk-test/test_bridge_host.sh` drives the step 4 COM bridge with guest-style
+Win64 calls against real DXVK (headless): device + swapchain, shaders, input
+layout, vertex buffer, color/depth clear, draw, Map readback, Present.
