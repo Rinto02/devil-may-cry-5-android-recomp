@@ -353,6 +353,7 @@ void s_destroy_window(GuestCtx& c) {
       (unsigned long long)handle, known ? 1 : 0, cls.c_str(),
       title.c_str(), owner, remaining);
   milestone_note("destroy_window");
+  gate_dump("destroy_window");  // shader=0 gate: name failing COM + last COM seq
   { char d[96]; std::snprintf(d, sizeof d, "hwnd=0x%llx class=%s remaining=%zu",
       (unsigned long long)handle, cls.c_str(), remaining);
     shutdown_trace("DestroyWindow", d, 0); }

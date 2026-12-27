@@ -29,6 +29,16 @@ if [ "${AUTO_CLOSURE:-1}" != "0" ] && [ -z "${_AUTO_CLOSURE_INNER:-}" ] \
    && [ -n "${ENTRY_CALL:-}" ] && [ -n "${EXE:-}" ]; then
   _OUT="${LIFT_OUT:-$HOME/dmc5-lift-local}"
   mkdir -p "$_OUT/link-logs"
+  # Pre-closure: lift every undefined .pdata start ONCE before the
+  # first entry run (supplement SUPP_ALL_PDATA), so computed targets
+  # resolve without restart-per-target auto-closure rounds (round 37
+  # device 2026-12-27, ~80s per round). Stamp/cached scan makes
+  # later runs cheap; PRE_CLOSURE=0 skips.
+  if [ "${PRE_CLOSURE:-1}" != "0" ]; then
+    echo "checkpoint pre_closure supplement all-pdata pass"
+    LIFT_OUT="$_OUT" bash "$(dirname "$0")/supplement_lift.sh" "$EXE" || \
+      echo "checkpoint pre_closure supplement failed; continuing to entry"
+  fi
   _seen=""
   for _round in $(seq 1 "${AUTO_CLOSURE_ROUNDS:-24}"); do
     _AUTO_CLOSURE_INNER=1 bash "$0" "$@"
@@ -164,7 +174,7 @@ static void *g_lib;
 static uint64_t (*p_last_disp)(void);
 static unsigned long (*p_last_no)(void);
 static const char *(*p_last_imp)(void);
-static void (*p_dump[10])(void);
+static void (*p_dump[12])(void);
 static void (*p_dump_forensics)(long, uint64_t);
 static volatile sig_atomic_t g_in_fault;
 /* Async-signal-safe line writer (write(2) only, own hex fmt): the
@@ -265,7 +275,7 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
         /* Ring FIRST, forensics LAST: the user sends only the
          * terminal tail (~40 lines); ring-after-forensics pushed
          * the FAULTING line out of the tail (2026-12-26). */
-        for (int i = 0; i < 10; i++) if (p_dump[i]) p_dump[i]();
+        for (int i = 0; i < 12; i++) if (p_dump[i]) p_dump[i]();
         if (p_dump_forensics)
             p_dump_forensics(fault_tid,
                              (uint64_t)(uintptr_t)(si ? si->si_addr : 0));
@@ -313,8 +323,9 @@ int main(int argc, char **argv) {
     p_last_disp = (uint64_t (*)(void))dlsym(h, "recomp_last_dispatch");
     p_last_no = (unsigned long (*)(void))dlsym(h, "recomp_last_dispatch_no");
     p_last_imp = (const char *(*)(void))dlsym(h, "recomp_last_import");
-    { static const char *names[10] = {
+    { static const char *names[12] = {
         "recomp_dump_dispatch_ring", "recomp_dump_post_rtv",
+        "recomp_dump_com_fails",
         "recomp_dump_audio_attempts", "recomp_dump_opens",
         "recomp_dump_wwise_dispatch", "recomp_dump_main_trace",
         "recomp_dump_pump_summary", "recomp_dump_shutdown",

@@ -14,5 +14,8 @@ uint64_t dx11_present_count();
 void milestone_note(const char* why);  // swapchain/present/fatal/quit summary
 void post_rtv_note(const char* name, uint32_t kind, int slot,
                    uint64_t rdx, uint64_t r8, uint64_t r9, uint64_t rax);
+void com_fail_note(const char* name, uint32_t kind, int slot,
+                   uint64_t rdx, uint64_t r8, uint64_t r9, uint64_t rax);
+void gate_dump(const char* why);  // post_rtv ring + COM-fail ring at destroy/abort gate
 void register_dx_shims();  // dxgi.dll CreateDXGIFactory1, d3d11.dll D3D11CreateDevice
 }  // namespace dmc5rt

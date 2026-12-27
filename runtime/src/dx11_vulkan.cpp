@@ -52,6 +52,30 @@ void post_rtv_note(const char* name, uint32_t kind, int slot,
       (unsigned long long)n,kind,slot,e.name,(unsigned long long)rdx,
       (unsigned long long)r8,(unsigned long long)r9,(unsigned long long)rax);
 }
+// COM failure ring: shader=0 gate (device 2026-12-27 destroy_window
+// post_rtv=132236 shader=0 presents=0) -- a failed COM call before
+// shader creation is invisible in milestone counters. Record every
+// negative-HRESULT COM result (name/kind/slot/args/hr), dump at
+// destroy/fault so one run names the failing call, not 132k successes.
+struct ComFail { uint64_t seq; uint32_t kind; int slot; uint64_t rdx,r8,r9,rax; char name[40]; };
+static ComFail g_com_fail[64]; static std::atomic<uint64_t> g_com_fail_n{0};
+void com_fail_note(const char* name, uint32_t kind, int slot,
+                          uint64_t rdx, uint64_t r8, uint64_t r9, uint64_t rax) {
+  if (!((uint32_t)rax & 0x80000000u)) return;  // HRESULT failure only
+  uint64_t n = g_com_fail_n++;
+  ComFail& e = g_com_fail[n % 64];
+  e.seq=n; e.kind=kind; e.slot=slot; e.rdx=rdx; e.r8=r8; e.r9=r9; e.rax=rax;
+  std::snprintf(e.name,sizeof e.name,"%s",name?name:"?");
+}
+extern "C" void recomp_dump_com_fails() {
+  uint64_t n=g_com_fail_n.load();
+  std::fprintf(stderr,"checkpoint com_fail_summary total=%llu\n",(unsigned long long)n);
+  uint64_t from = n>64?n-64:0;
+  for(uint64_t i=from;i<n;i++){ const ComFail& e=g_com_fail[i%64];
+    std::fprintf(stderr,"checkpoint com_fail seq=%llu kind=%u slot=%d name=%s rdx=0x%llx r8=0x%llx r9=0x%llx hr=0x%llx\n",
+      (unsigned long long)e.seq,e.kind,e.slot,e.name,(unsigned long long)e.rdx,
+      (unsigned long long)e.r8,(unsigned long long)e.r9,(unsigned long long)e.rax); }
+}
 extern "C" void recomp_dump_post_rtv() {
   uint64_t n=g_post_rtv_n.load(); if(!n) return;
   uint64_t from = n>128?n-128:0;
@@ -59,6 +83,13 @@ extern "C" void recomp_dump_post_rtv() {
     std::fprintf(stderr,"checkpoint post_rtv_dump seq=%llu kind=%u slot=%d name=%s rdx=0x%llx r8=0x%llx r9=0x%llx rax=0x%llx\n",
       (unsigned long long)e.seq,e.kind,e.slot,e.name,(unsigned long long)e.rdx,
       (unsigned long long)e.r8,(unsigned long long)e.r9,(unsigned long long)e.rax); }
+}
+void gate_dump(const char* why) {
+  std::fprintf(stderr,"checkpoint gate_dump why=%s post_rtv=%llu com_fails=%llu\n",
+    why?why:"?",(unsigned long long)g_post_rtv_n.load(),
+    (unsigned long long)g_com_fail_n.load());
+  recomp_dump_com_fails();
+  recomp_dump_post_rtv();
 }
 void milestone_note(const char* why){
   std::string w=why?why:"";
@@ -1417,8 +1448,11 @@ void com_dispatch(GuestCtx& c, int slot) {
       : slot==9?"GetEvictionPriority" : slot==10?"GetDesc" : com_slot_name(kind,slot);
     std::snprintf(buf,sizeof buf,"%s.%s",cs>=3&&cs<=68?com_slot_name(kDevice,(int)cs)+6:"Child",what);
     post_rtv_note(buf, kind, slot, rdx, r8, r9, c.gpr[RAX]);
-  } else
+    com_fail_note(buf, kind, slot, rdx, r8, r9, c.gpr[RAX]);
+  } else {
     post_rtv_note(com_slot_name(kind,slot), kind, slot, rdx, r8, r9, c.gpr[RAX]);
+    com_fail_note(com_slot_name(kind,slot), kind, slot, rdx, r8, r9, c.gpr[RAX]);
+  }
 }
 template <int N> void com_thunk(GuestCtx& c) { com_dispatch(c, N); }
 template <int... Is> void register_thunks(std::integer_sequence<int, Is...>) {

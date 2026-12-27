@@ -1438,6 +1438,7 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
   uint64_t rdx=c.gpr[RDX],r8=c.gpr[8],r9=c.gpr[9];
   audio_com_dispatch_inner(c, slot);
   post_rtv_note("AudioCOM", 2000, slot, rdx, r8, r9, c.gpr[RAX]);
+  com_fail_note("AudioCOM", 2000, slot, rdx, r8, r9, c.gpr[RAX]);
 }
 void audio_com_dispatch_inner(GuestCtx& c, int slot) {
   uint64_t self = c.gpr[RCX];

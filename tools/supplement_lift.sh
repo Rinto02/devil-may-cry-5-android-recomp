@@ -151,8 +151,7 @@ try:
     json.dump(_cache, open(_cache_path, 'w'))
 except OSError:
     pass
-missing = sorted(t for t in targets
-                 if t not in defined and 0x140001000 <= t < 0x145200000)
+missing = []  # computed after .pdata parse below (all-pdata targets)
 # Sizes from .pdata begin/end when present, else gap to next known start.
 data = open(exe, 'rb').read()
 nt = struct.unpack_from('<I', data, 0x3c)[0]
@@ -175,6 +174,16 @@ if o is not None:
     for i in range(exc_sz // 12):
         b, e, _u = struct.unpack_from('<III', data, o + 12 * i)
         if b and e > b: sizes[base + b] = e - b
+# Pre-closure (device 2026-12-27: auto-closure round 37, each round
+# restarts the game ~80s to reach one new computed target): every
+# .pdata function/chunk start is a possible computed dispatch target
+# (vtable/jump-table/thunk), so lift ALL undefined .pdata starts in
+# this one pass instead of discovering them one restart at a time.
+# SUPP_ALL_PDATA=0 restores literal+harvested-only scan.
+if os.environ.get('SUPP_ALL_PDATA', '1') != '0':
+    targets.update(sizes)
+missing = sorted(t for t in targets
+                 if t not in defined and 0x140001000 <= t < 0x145200000)
 # Mid-function targets (jump-table / bnd-jcc labels inside a defined
 # .pdata function, e.g. 0x144491d82 inside 0x144491d40, reached at
 # runtime dispatch #19) MUST get entry aliases: dispatch resolves
