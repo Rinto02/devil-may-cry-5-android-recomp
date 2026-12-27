@@ -849,13 +849,23 @@ bool sig_for(Kind kind, int slot, uint32_t cslot, MethodSig& s) {
         if (slot == 8) return set("s");
         if (slot == 9) return set("");
       }
-      if (cslot >= 7 && cslot <= 10) {  // view
+      if (cslot >= 7 && cslot <= 10) {  // view (+1 GetDesc1 slot 9)
         if (slot == 7) return set("o", kChild, 5);
-        if (slot == 8) return set("p");
+        if (slot == 8 || slot == 9) return set("p");
+      }
+      if (cslot >= 3 && cslot <= 6 && slot == 11)
+        return set("p");  // Texture1D/2D/3D1 GetDesc1
+      if (cslot >= 24 && cslot <= 26 && slot == 7)
+        return set("p");  // Query/Predicate/Counter GetDesc
+      if (cslot == 100) {  // ClassInstance
+        if (slot == 7) return set("o", kChild, 19);  // GetClassLinkage
+        if (slot == 8) return set("p");              // GetDesc
+        if (slot == 9) return set("pp");             // GetInstanceName
       }
       if ((cslot >= 20 && cslot <= 26) || cslot == 45 || cslot == 46 ||
           cslot == 56 || cslot == 60) {
-        if (slot == 7) return set("p");
+        if (slot == 7) return set("p");  // state GetDesc
+        if (slot == 8 || slot == 9) return set("p");  // GetDesc1/2
       }
       if (cslot == 19) {  // ClassLinkage
         if (slot == 7) return set("pso", kChild, 100);
