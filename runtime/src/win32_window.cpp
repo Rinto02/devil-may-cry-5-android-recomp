@@ -330,23 +330,43 @@ void s_create_window(GuestCtx& c) {
                (unsigned long long)handle, class_name.c_str(), win_w, win_h);
   c.gpr[RAX] = handle;
 }
-void s_destroy_window(GuestCtx& c) { milestone_note("destroy_window"); { char d[40]; std::snprintf(d,sizeof d,"hwnd=0x%llx",(unsigned long long)c.gpr[RCX]); shutdown_trace("DestroyWindow",d,0); }
+void s_destroy_window(GuestCtx& c) {
   const uint64_t handle = c.gpr[RCX];
-  uint64_t proc = 0;
+  uint64_t proc = 0; std::string cls, title; uint32_t owner = 0;
+  size_t remaining = 0; bool known = false;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_windows.find(handle);
-    if (it == g_windows.end()) { c.gpr[RAX] = 0; return; }
-    proc = it->second.wndproc;
+    if (it != g_windows.end()) {
+      known = true; proc = it->second.wndproc;
+      cls = it->second.class_name; title = it->second.title;
+      owner = it->second.owner_tid;
+    }
+    remaining = g_windows.size() - (known ? 1 : 0);
   }
-  call_window_proc(c, proc, VirtualMessage{handle, WM_DESTROY});
-  call_window_proc(c, proc, VirtualMessage{handle, WM_NCDESTROY});
+  // Named destroy (device 2026-12-27: destroy_window milestone then
+  // bare sig6): class/title/owner/remaining settle main-window
+  // shutdown vs temp-window teardown in one tail.
+  std::fprintf(stderr,
+      "checkpoint destroy_window hwnd=0x%llx known=%d class=%s "
+      "title=%s owner_tid=%u windows_remaining=%zu\n",
+      (unsigned long long)handle, known ? 1 : 0, cls.c_str(),
+      title.c_str(), owner, remaining);
+  milestone_note("destroy_window");
+  { char d[96]; std::snprintf(d, sizeof d, "hwnd=0x%llx class=%s remaining=%zu",
+      (unsigned long long)handle, cls.c_str(), remaining);
+    shutdown_trace("DestroyWindow", d, 0); }
+  if (!known) { c.gpr[RAX] = 0; set_last_error(1400); return; }
+  uint64_t r_destroy = call_window_proc(c, proc, VirtualMessage{handle, WM_DESTROY});
+  uint64_t r_nc = call_window_proc(c, proc, VirtualMessage{handle, WM_NCDESTROY});
+  std::fprintf(stderr,
+      "checkpoint destroy_window done hwnd=0x%llx wm_destroy_ret=0x%llx "
+      "wm_ncdestroy_ret=0x%llx\n",
+      (unsigned long long)handle, (unsigned long long)r_destroy,
+      (unsigned long long)r_nc);
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_windows.erase(handle);
-    // Teardown hygiene: timers for a dead hwnd kept posting WM_TIMER
-    // into the owner queue and queued messages for it dispatched to
-    // proc=0; purge both so shutdown cannot resurrect the window.
     for (auto it = g_timers.begin(); it != g_timers.end();)
       it = it->second.hwnd == handle ? g_timers.erase(it) : std::next(it);
     for (auto& kv : g_queues) {

@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <exception>
+#include <typeinfo>
 
 namespace {
 struct Binding { std::string dll, name; dmc5rt::ShimFn fn = nullptr; };
@@ -36,7 +38,22 @@ struct GenCpu {
 
 extern "C" int recomp_bind_import(int index, const char *dll,
                                   const char *name) {
-  if (!g_registered) { dmc5rt::register_win32_shims(); g_registered = true; }
+  if (!g_registered) {
+    std::set_terminate([] {
+      const char *what = "-"; const char *type = "-";
+      if (auto ep = std::current_exception()) {
+        try { std::rethrow_exception(ep); }
+        catch (const std::exception &e) { type = typeid(e).name(); what = e.what(); }
+        catch (...) { type = "unknown"; }
+      }
+      std::fprintf(stderr,
+          "checkpoint abort_summary source=std_terminate type=%s "
+          "what=%s last_import=%s\n", type, what, g_last_import);
+      std::fflush(stderr);
+      std::_Exit(134);
+    });
+    dmc5rt::register_win32_shims(); g_registered = true;
+  }
   if (index >= (int)g_bindings.size()) g_bindings.resize(index + 1);
   Binding &b = g_bindings[index];
   b.dll = dll ? dll : "?";
@@ -94,6 +111,20 @@ void call_shim(GenCpu *cpu, dmc5rt::ShimFn fn, const char *dll,
                  e.code, dll, name);
     std::fflush(stderr);
     std::_Exit(10 + (e.code & 0x3f));
+  } catch (const std::exception &e) {
+    // Uncaught shim exception used to std::terminate -> bare sig6
+    // with no source in the tail (destroy_window run 2026-12-27).
+    std::fprintf(stderr,
+        "checkpoint abort_summary source=shim_exception via %s!%s "
+        "type=%s what=%s\n", dll, name, typeid(e).name(), e.what());
+    std::fflush(stderr);
+    std::_Exit(134);
+  } catch (...) {
+    std::fprintf(stderr,
+        "checkpoint abort_summary source=shim_exception via %s!%s "
+        "type=unknown\n", dll, name);
+    std::fflush(stderr);
+    std::_Exit(134);
   }
   std::memcpy(cpu->gpr, ctx.gpr, sizeof cpu->gpr);
   for (int i = 0; i < 16; i++) std::memcpy(cpu->xmm[i], ctx.ymm[i], 16);
@@ -137,8 +168,10 @@ extern "C" void recomp_call_import(void *cpu_ptr, int index) {
                      ? g_bindings[index].dll.c_str() : "?",
                  index >= 0 && index < (int)g_bindings.size()
                      ? g_bindings[index].name.c_str() : "?");
+    std::fprintf(stderr,
+        "checkpoint abort_summary source=unbound_import index=%d\n", index);
     std::fflush(stderr);
-    std::abort();
+    std::_Exit(134);
   }
   Binding &b = g_bindings[index];
   call_shim(cpu, b.fn, b.dll.c_str(), b.name.c_str());

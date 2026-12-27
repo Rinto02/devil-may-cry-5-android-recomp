@@ -43,9 +43,17 @@ affected chunks, not all 179.
 Usage: postprocess_generated.py <generated-dir> <obj-dir> [glob]
 """
 import glob
+import hashlib
 import os
 import re
 import sys
+
+# Stamp version: bump when transform semantics change. Per-file stamp
+# (obj/<name>.ppstamp = version:size:mtime_ns) lets auto-closure
+# rounds skip the 179 huge chunk files entirely instead of running
+# every regex over all of them each round (device 2026-12-27:
+# Ctrl+C inside fix_tail TAIL_RE on a round that changed nothing).
+PP_VERSION = 'pp2-stamp-gates-linetail'
 
 CONDS = {
     'je': 'c->zf', 'jz': 'c->zf', 'jne': '!c->zf', 'jnz': '!c->zf',
@@ -181,7 +189,16 @@ PMULLD_MEM_RE = re.compile(
     r'xmmword ptr \[([^\]]+)\]"\s*\);')
 
 
-def fix_jcc(text, counts):
+LABEL_RE = re.compile(r'\b(L_[0-9A-Fa-f]+)\s*:')
+
+
+def _labels(text):
+    return {m.group(1).upper() for m in LABEL_RE.finditer(text)}
+
+
+def fix_jcc(text, counts, labels=None):
+    if labels is None:
+        labels = _labels(text)
     def repl(m):
         va, mnem, target = m.group(1), m.group(2), int(m.group(3), 16)
         cond = CONDS.get(mnem)
@@ -191,7 +208,7 @@ def fix_jcc(text, counts):
         label = 'L_%012X' % target
         # Goto only if this TU defines the label; else the lifter's own
         # cross-function form (dispatch + return) is the exact shape.
-        if re.search(r'\b%s\s*:' % label, text, re.I):
+        if label in labels:
             return ('/* postprocess: bnd %s == plain %s */ '
                     'if (%s) goto %s;' % (mnem, mnem, cond, label))
         return ('/* postprocess: bnd %s == plain %s */ '
@@ -226,7 +243,9 @@ def _next_va(text, m, va):
     return va + 6
 
 
-def fix_bnd(text, counts):
+def fix_bnd(text, counts, labels=None):
+    if labels is None:
+        labels = _labels(text)
     def ret_repl(m):
         counts['bnd_ret'] += 1
         n = int(m.group(2), 0) if m.group(2) else 0
@@ -243,7 +262,7 @@ def fix_bnd(text, counts):
             if mnem == 'jmp':
                 counts['bnd_jmp'] += 1
                 label = 'L_%012X' % target
-                if re.search(r'\b%s\s*:' % label, text, re.I):
+                if label in labels:
                     return ('/* postprocess: bnd jmp == plain jmp */ '
                             'goto %s;' % label)
                 return ('/* postprocess: bnd jmp == plain jmp */ '
@@ -406,21 +425,110 @@ def fix_pmulld(text, counts):
 
 # `dispatch(c, X); return;` is a guest jump, not a call: the call
 # shape is push64 + dispatch + rip=next, never an immediate return.
-# Allow the lifter's per-line /* VA: ... */ comments and an
-# ES3_EH_LEAVE between dispatch and return, literal or simple
-# register/variable/indirect targets, c or cpu parameter name.
-TAIL_RE = re.compile(
+# Line-window matcher (was one whole-file regex whose separator
+# group backtracked over huge chunks every auto-closure round):
+# a dispatch line, then only comment / ES3_EH_LEAVE / rip-assign
+# lines, then return; -- all within a 5-line window. Same-line
+# forms (dispatch; return; / dispatch; rip=..; return;) included.
+TAIL_HEAD_RE = re.compile(
     r'\bdispatch\((c|cpu),\s*'
     r'(0x[0-9A-Fa-f]+[uU][lL][lL]|c->[a-z][a-z0-9]*|cpu->[a-z][a-z0-9]*'
-    r'|_[a-z][a-z0-9_]*|rd64\((?:[^()]|\([^()]*\))*\))\);'
-    r'((?:\s|/\*[^*]*\*/|ES3_EH_LEAVE\(\);'
-    r'|(?:c|cpu)->rip\s*=\s*[^;]+;)*return\s*;)')
+    r'|_[a-z][a-z0-9_]*|rd64\((?:[^()]|\([^()]*\))*\))\);')
+TAIL_SEP_RE = re.compile(
+    r'^(?:\s|/\*[^*]*\*/|ES3_EH_LEAVE\(\);'
+    r'|(?:c|cpu)->rip\s*=\s*[^;\n]{1,80};)*$')
+TAIL_RET_RE = re.compile(
+    r'^(?:\s|/\*[^*]*\*/|ES3_EH_LEAVE\(\);'
+    r'|(?:c|cpu)->rip\s*=\s*[^;\n]{1,80};)*return\s*;')
 
 
 def fix_tail(text, counts):
-    text, n = TAIL_RE.subn(r'dispatch_jmp(\1, \2);\3', text)
-    counts['tail_jmp'] += n
-    return text
+    if 'dispatch(' not in text:
+        return text
+    lines = text.split('\n')
+    out = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = TAIL_HEAD_RE.search(line)
+        if not m:
+            out.append(line); i += 1; continue
+        rest = line[m.end():]
+        # Same line: separators then return;
+        if TAIL_RET_RE.match(rest):
+            out.append(line[:m.start()] + 'dispatch_jmp(%s, %s);%s'
+                       % (m.group(1), m.group(2), rest))
+            counts['tail_jmp'] += 1; i += 1; continue
+        # Dispatch ends the line (only separators after it): look
+        # ahead up to 4 separator-only lines for the return line.
+        if TAIL_SEP_RE.match(rest):
+            j = i + 1
+            while j < len(lines) and j <= i + 4 and \
+                    TAIL_SEP_RE.match(lines[j]) and \
+                    not TAIL_RET_RE.match(lines[j]):
+                j += 1
+            if j < len(lines) and j <= i + 4 and \
+                    TAIL_RET_RE.match(lines[j]):
+                out.append(line[:m.start()] + 'dispatch_jmp(%s, %s);%s'
+                           % (m.group(1), m.group(2), rest))
+                counts['tail_jmp'] += 1; i += 1; continue
+        out.append(line); i += 1
+    return '\n'.join(out)
+
+
+def _process_file(args):
+    cf, obj = args
+    counts = {'bnd_jcc': 0, 'bnd_ret': 0, 'bnd_jmp': 0,
+              'bnd_call': 0, 'div128': 0, 'idiv128': 0,
+              'div_narrow': 0, 'idiv_narrow': 0,
+              'pmulld': 0, 'pmulld_mem': 0, 'tail_jmp': 0}
+    base = os.path.basename(cf)
+    stamp_path = os.path.join(obj, base[:-2] + '.ppstamp')
+    st = os.stat(cf)
+    stamp = '%s:%d:%d' % (PP_VERSION, st.st_size, st.st_mtime_ns)
+    try:
+        with open(stamp_path) as f:
+            if f.read().strip() == stamp:
+                return base, counts, False, True  # skipped, unchanged
+    except OSError:
+        pass
+    with open(cf, errors='ignore') as f:
+        text = f.read()
+    new = text
+    # Substring gates: most chunks need only one family; never run
+    # a regex family whose trigger text is absent.
+    if 'RECOMP_TODO' in new:
+        labels = _labels(new)
+        new = fix_jcc(new, counts, labels)
+        new = fix_bnd(new, counts, labels)
+        if '128-bit numerator' in new:
+            new = fix_idiv(new, counts)
+            new = fix_div(new, counts)
+        if 'pmulld' in new:
+            new = fix_pmulld(new, counts)
+    if '/_d' in new:
+        new = fix_narrow(new, counts)
+    new = fix_tail(new, counts)
+    changed = new != text
+    if changed:
+        with open(cf, 'w') as f:
+            f.write(new)
+        # Invalidate only this chunk's compile stamp.
+        try:
+            os.remove(os.path.join(obj, base[:-2] + '.o.flags'))
+        except OSError:
+            pass
+        st = os.stat(cf)
+        stamp = '%s:%d:%d' % (PP_VERSION, st.st_size, st.st_mtime_ns)
+    # Stamp AFTER processing (even unchanged): an interrupted run
+    # reprocesses only the file it died in, never all 179.
+    try:
+        os.makedirs(obj, exist_ok=True)
+        with open(stamp_path, 'w') as f:
+            f.write(stamp + '\n')
+    except OSError:
+        pass
+    return base, counts, changed, False
 
 
 def main():
@@ -430,33 +538,37 @@ def main():
               'bnd_call': 0, 'div128': 0, 'idiv128': 0,
               'div_narrow': 0, 'idiv_narrow': 0,
               'pmulld': 0, 'pmulld_mem': 0, 'tail_jmp': 0}
-    changed = []
-    for cf in sorted(glob.glob(os.path.join(gen, pattern))):
-        text = open(cf, errors='ignore').read()
-        new = fix_pmulld(fix_narrow(
-            fix_div(fix_idiv(fix_bnd(fix_jcc(text, counts), counts), counts),
-                    counts), counts), counts)
-        new = fix_tail(new, counts)
-        if new == text:
-            continue
-        with open(cf, 'w') as f:
-            f.write(new)
-        changed.append(os.path.basename(cf))
-        # Invalidate only this chunk's stamp: next compile rebuilds
-        # exactly the affected chunks.
-        stamp = os.path.join(obj, os.path.basename(cf)[:-2] + '.o.flags')
+    files = sorted(glob.glob(os.path.join(gen, pattern)))
+    jobs = [(cf, obj) for cf in files]
+    results = None
+    if len(jobs) > 4 and os.environ.get('PP_SERIAL') != '1':
         try:
-            os.remove(stamp)
-        except OSError:
-            pass
+            from concurrent.futures import ProcessPoolExecutor
+            workers = min(len(jobs), os.cpu_count() or 4)
+            with ProcessPoolExecutor(max_workers=workers) as ex:
+                results = list(ex.map(_process_file, jobs))
+        except Exception:
+            results = None  # fall back serial, never fail the round
+    if results is None:
+        results = [_process_file(j) for j in jobs]
+    changed = []
+    skipped = 0
+    for base, c, ch, sk in results:
+        for k in counts:
+            counts[k] += c[k]
+        if ch:
+            changed.append(base)
+        if sk:
+            skipped += 1
     print('postprocess: bnd_jcc=%d bnd_ret=%d bnd_jmp=%d bnd_call=%d '
           'div128=%d idiv128=%d div_narrow=%d idiv_narrow=%d '
-          'pmulld=%d pmulld_mem=%d tail_jmp=%d changed_files=%d%s' % (
+          'pmulld=%d pmulld_mem=%d tail_jmp=%d changed_files=%d '
+          'skipped_files=%d%s' % (
               counts['bnd_jcc'], counts['bnd_ret'], counts['bnd_jmp'],
               counts['bnd_call'], counts['div128'], counts['idiv128'],
               counts['div_narrow'], counts['idiv_narrow'],
               counts['pmulld'], counts['pmulld_mem'], counts['tail_jmp'],
-              len(changed),
+              len(changed), skipped,
               (' (' + ' '.join(changed[:20]) + ')') if changed else ''))
     return 0
 

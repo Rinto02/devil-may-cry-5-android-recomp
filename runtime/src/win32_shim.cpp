@@ -1,4 +1,6 @@
 #include "dmc5rt/win32_shim.h"
+#include <exception>
+#include <typeinfo>
 #include "dmc5rt/dx11_vulkan.h"
 #include "dmc5rt/window.h"
 #include "dmc5rt/raw_input.h"
@@ -1585,6 +1587,16 @@ static void launch_thread(uint64_t h) {
       }
     } catch (const GuestExit& e) { code = (uint32_t)e.code; }
       catch (const GuestException& e) { code = e.code; }
+      catch (const std::exception& e) {
+        std::fprintf(stderr, "checkpoint abort_summary "
+            "source=guest_thread_exception type=%s what=%s\n",
+            typeid(e).name(), e.what());
+        std::fflush(stderr); code = 134;
+      } catch (...) {
+        std::fprintf(stderr, "checkpoint abort_summary "
+            "source=guest_thread_exception type=unknown\n");
+        std::fflush(stderr); code = 134;
+      }
     { GuestCtx tc = info.ctx; run_thread_local_atexit(tc); }
     // Purge this thread's windows/queue/timers before signaling exit:
     // teardown posters (timers, PostThreadMessage to a dead tid) must

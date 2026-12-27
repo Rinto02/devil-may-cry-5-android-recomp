@@ -1040,8 +1040,11 @@ template <int E> void s_ctype_is(GuestCtx& c) {  // is(mask, ch)
   c.gpr[RAX] = (got & mask) ? 1 : 0;
 }
 void s_xthrow(GuestCtx& c) {
-  DMC5RT_LOG("dmc5rt", "[msvcp] std exception throw shim reached; terminating guest");
-  std::abort();
+  std::fprintf(stderr,
+      "checkpoint abort_summary source=msvcp_xthrow guest std "
+      "exception throw shim reached\n");
+  std::fflush(stderr);
+  throw GuestExit{3};
 }
 }  // namespace
 

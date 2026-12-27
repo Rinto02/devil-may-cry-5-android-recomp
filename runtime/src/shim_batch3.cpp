@@ -72,19 +72,46 @@ bool guest_buf_ok(GuestCtx& c, uint64_t at, uint64_t n) {
 }
 std::string read_narrow(GuestCtx& c, uint64_t at, size_t max = 4096) {
   std::string s;
-  for (size_t i = 0; i < max; i++) {
-    uint8_t b = 0;
-    if (!guest_read(c, at + i, b) || !b) break;
-    s.push_back((char)b);
+  if (!guest_range(c, at, 1)) return s;
+  // Chunked page-probed scan (was per-byte guest_read: vsprintf hot
+  // loop paid a probe + memcpy per char, device 2026-12-27).
+  while (s.size() < max) {
+    uint64_t cur = at + s.size();
+    if (c.identity_mem && !guest_page_mapped(cur)) break;
+    size_t chunk = max - s.size();
+    if (c.identity_mem) {
+      size_t to_page = 0x1000 - (size_t)(cur & 0xFFF);
+      if (chunk > to_page) chunk = to_page;
+    }
+    const char* p = (const char*)guest_ptr(c, cur);
+    size_t n = 0;
+    while (n < chunk && p[n]) n++;
+    s.append(p, n);
+    if (n < chunk) break;  // NUL
   }
   return s;
 }
 std::u16string read_wide(GuestCtx& c, uint64_t at, size_t max = 4096) {
   std::u16string s;
-  for (size_t i = 0; i < max; i++) {
-    uint16_t v = 0;
-    if (!guest_read(c, at + i * 2, v) || !v) break;
-    s.push_back((char16_t)v);
+  if (!guest_range(c, at, 2)) return s;
+  while (s.size() < max) {
+    uint64_t cur = at + s.size() * 2;
+    if (c.identity_mem && !guest_page_mapped(cur)) break;
+    size_t chunk = max - s.size();
+    if (c.identity_mem) {
+      size_t to_page = (0x1000 - (size_t)(cur & 0xFFF)) / 2;
+      if (!to_page) {  // unit straddles page: single checked read
+        uint16_t v = 0;
+        if (!guest_read(c, cur, v) || !v) break;
+        s.push_back((char16_t)v); continue;
+      }
+      if (chunk > to_page) chunk = to_page;
+    }
+    const uint16_t* p = (const uint16_t*)guest_ptr(c, cur);
+    size_t n = 0;
+    while (n < chunk && p[n]) n++;
+    s.append((const char16_t*)p, n);
+    if (n < chunk) break;
   }
   return s;
 }
@@ -144,18 +171,30 @@ std::u16string utf8_to_wide(const std::string& s) {
   return out;
 }
 bool write_wide(GuestCtx& c, uint64_t at, const std::u16string& w, bool nul = true) {
-  if (!guest_range(c, at, (w.size() + (nul ? 1 : 0)) * 2)) return false;
-  for (size_t i = 0; i < w.size(); i++) guest_write(c, at + i * 2, (uint16_t)w[i]);
-  if (nul) guest_write(c, at + w.size() * 2, (uint16_t)0);
+  size_t bytes = (w.size() + (nul ? 1 : 0)) * 2;
+  if (!guest_range(c, at, bytes)) return false;
+  // One span probe + memcpy (was per-unit guest_write).
+  if (!guest_span_ok(c, at, bytes, true)) {
+    for (size_t i = 0; i < w.size(); i++)
+      if (!guest_write(c, at + i * 2, (uint16_t)w[i])) return false;
+    if (nul) guest_write(c, at + w.size() * 2, (uint16_t)0);
+    return true;
+  }
+  std::memcpy(guest_ptr(c, at), w.data(), w.size() * 2);
+  if (nul) { uint16_t z = 0; std::memcpy(guest_ptr(c, at + w.size() * 2), &z, 2); }
   return true;
 }
 bool write_narrow(GuestCtx& c, uint64_t at, const std::string& s, bool nul = true) {
-  // Per-byte guest_write: direct memcpy(c.mem+at) bypassed the page
-  // probe and host-faulted at a guard page (printf family audit).
-  if (!guest_range(c, at, s.size() + (nul ? 1 : 0))) return false;
-  for (size_t i = 0; i < s.size(); i++)
-    if (!guest_write(c, at + i, (uint8_t)s[i])) return false;
-  if (nul) guest_write(c, at + s.size(), (uint8_t)0);
+  size_t bytes = s.size() + (nul ? 1 : 0);
+  if (!guest_range(c, at, bytes)) return false;
+  if (!guest_span_ok(c, at, bytes, true)) {
+    for (size_t i = 0; i < s.size(); i++)
+      if (!guest_write(c, at + i, (uint8_t)s[i])) return false;
+    if (nul) guest_write(c, at + s.size(), (uint8_t)0);
+    return true;
+  }
+  std::memcpy(guest_ptr(c, at), s.data(), s.size());
+  if (nul) guest_ptr(c, at)[s.size()] = 0;
   return true;
 }
 // String-returning Win32 API helper: (buffer, sizeChars) in rcx/rdx style

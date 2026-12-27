@@ -49,6 +49,16 @@ static uint64_t g_last_dispatch; static unsigned long g_last_dispatch_no;
 uint64_t recomp_last_dispatch(void) { return g_last_dispatch; }
 unsigned long recomp_last_dispatch_no(void) { return g_last_dispatch_no; }
 static void *g_self_handle;
+/* Named fatal (device 2026-12-27 destroy_window then host_fault
+ * sig=6 si_code=-1, no source in tail): every honest stop prints
+ * checkpoint abort_summary source=... and _exit(134), never a bare
+ * abort() whose origin the tail cannot name. */
+static void recomp_fatal(const char *source) {
+    fprintf(stderr, "checkpoint abort_summary source=%s dispatch=%lu\n",
+            source, g_dispatch_count);
+    fflush(stderr);
+    _exit(134);
+}
 /* Guest TLS slot 0: generated chunks define weak thread-local
  * recomp_guest_tls[1088] (TEB +0x58 array); the loader copies the
  * PE TLS template into slot 0 of every thread. Nobody did, so a
@@ -242,7 +252,7 @@ static gen_fn resolve(uint64_t target, const char *kind) {
                 own_handle() ? "set" : "UNSET", fname,
                 err ? err : "-");
         fflush(stderr);
-        abort();
+        recomp_fatal("unresolved_dispatch");
     }
     g_cache_key[slot] = target;
     g_cache_fn[slot] = fn;
@@ -282,7 +292,7 @@ static int route_special(void *cpu, uint64_t target) {
                     "checkpoint FATAL unregistered guest_fn target=0x%llx\n",
                     (unsigned long long)target);
             fflush(stderr);
-            abort();
+            recomp_fatal("unregistered_guest_fn");
         }
         return 1;
     }
@@ -555,7 +565,7 @@ static void guard_target(void *cpu, uint64_t target, const char *kind) {
                 target_plausible(v) ? " plausible" : "");
     }
     fflush(stderr);
-    abort();
+    recomp_fatal("dispatch_guard");
 }
 /* Win64 ABI enforcement at every dispatch boundary (device #68):
  * caller 0x1424a4c80 kept the dest wstring `this` in a callee-saved
@@ -666,7 +676,7 @@ static void push_cont(void *cpu, uint64_t ret, uint64_t call_rsp,
         struct cont_frame *p =
             (struct cont_frame *)realloc(g_cont, cap * sizeof *p);
         if (!p) { fprintf(stderr, "checkpoint FATAL cont stack OOM\n");
-                  fflush(stderr); abort(); }
+                  fflush(stderr); recomp_fatal("cont_stack_oom"); }
         g_cont = p; g_cont_cap = cap;
     }
     struct cont_frame *c = &g_cont[g_cont_n++];
@@ -1079,7 +1089,7 @@ void dispatch(void *cpu, uint64_t target) {
                 n++;
             struct tramp_frame **frames =
                 (struct tramp_frame **)malloc((n ? n : 1) * sizeof *frames);
-            if (!frames) abort();
+            if (!frames) recomp_fatal("collapse_oom");
             unsigned i = 0;
             for (struct tramp_frame *f = top; f != resume; f = f->prev)
                 frames[i++] = f; /* innermost .. outermost */

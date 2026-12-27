@@ -298,6 +298,8 @@ def main():
         out2 = subprocess.run([sys.executable, TOOL, gen, obj],
                               capture_output=True, text=True, check=True).stdout
         assert 'changed_files=0' in out2, out2
+        # Stamp skip: unchanged files are not rescanned at all.
+        assert 'skipped_files=3' in out2, out2
         # Compile + run semantics.
         exe = os.path.join(t, 'prog')
         subprocess.run(['cc', '-O0', '-w', os.path.join(gen, 'chunk-0000.c'),

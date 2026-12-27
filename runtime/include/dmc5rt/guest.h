@@ -70,27 +70,43 @@ inline uint8_t* guest_ptr(const GuestCtx& c, uint64_t a) {
 inline bool guest_page_access(uint64_t a, bool writable) {
 #if defined(__unix__) || defined(__ANDROID__)
   uint64_t addr = a & 0x00FFFFFFFFFFFFFFull;
-  thread_local uint64_t lo = 0, hi = 0;
-  thread_local int perms = 0;  // 1=r 2=w
-  if (addr < lo || addr >= hi) {
-    lo = hi = 0; perms = 0;
+  // 64-entry direct-mapped VMA cache (device 2026-12-27 slow dispatch
+  // ~3k/s, vsprintf seq 65k in 60s): the old single-range TLS cache
+  // thrashed whenever a shim alternated buffers (fmt on stack, out on
+  // heap, va args on stack), re-opening and sscanf-parsing all of
+  // /proc/self/maps per switch. Negative gaps are cached too, so a
+  // repeated probe of an unmapped page does not re-parse either.
+  struct VmaSlot { uint64_t lo = 0, hi = 0; int perms = 0; bool valid = false; };
+  thread_local VmaSlot cache[64];
+  VmaSlot& slot = cache[(addr >> 12) & 63];
+  if (!slot.valid || addr < slot.lo || addr >= slot.hi) {
+    uint64_t lo = 0, hi = ~0ull; int perms = 0; bool found = false;
     std::FILE* f = std::fopen("/proc/self/maps", "r");
     if (!f) return false;
     char line[512];
+    uint64_t prev_end = 0;
     while (std::fgets(line, sizeof line, f)) {
-      unsigned long long s = 0, e = 0; char pr[5] = {};
-      if (std::sscanf(line, "%llx-%llx %4s", &s, &e, pr) != 3) continue;
+      // Manual hex parse: sscanf per line dominated the miss cost.
+      char* p = line; uint64_t s = 0, e = 0;
+      auto hex = [&]() { uint64_t v = 0;
+        while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')) {
+          v = (v << 4) | (uint64_t)(*p <= '9' ? *p - '0' : *p - 'a' + 10); p++; }
+        return v; };
+      s = hex(); if (*p != '-') continue; p++; e = hex();
+      if (*p != ' ') continue; p++;
       if (addr >= s && addr < e) {
-        lo = s; hi = e;
-        perms = (pr[0] == 'r' ? 1 : 0) | (pr[1] == 'w' ? 2 : 0);
+        lo = s; hi = e; found = true;
+        perms = (p[0] == 'r' ? 1 : 0) | (p[1] == 'w' ? 2 : 0);
         break;
       }
-      if (s > addr) break;  // maps is sorted: no VMA contains addr
+      if (s > addr) { lo = prev_end; hi = s; break; }  // gap (negative)
+      prev_end = e;
     }
     std::fclose(f);
-    if (!hi) return false;
+    slot.lo = lo; slot.hi = hi; slot.perms = found ? perms : 0;
+    slot.valid = true;
   }
-  return writable ? (perms & 2) != 0 : (perms & 1) != 0;
+  return writable ? (slot.perms & 2) != 0 : (slot.perms & 1) != 0;
 #else
   (void)a; (void)writable; return true;
 #endif

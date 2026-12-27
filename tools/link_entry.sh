@@ -203,6 +203,10 @@ static void host_fault_line(int sig, siginfo_t *si, uint64_t pc,
     o = put_hex(o, (uint64_t)(uintptr_t)(si ? si->si_addr : 0));
     o = put_str(o, " host_pc="); o = put_hex(o, pc);
     o = put_str(o, " tid="); o = put_dec(o, tid);
+    if (sig == 6) {
+        o = put_str(o, "\ncheckpoint abort_summary source=host_sigabrt sig=6 tid=");
+        o = put_dec(o, tid);
+    }
     *o++ = '\n';
     ssize_t w = write(2, buf, (size_t)(o - buf)); (void)w;
 }
@@ -439,10 +443,13 @@ entry_cands = sorted({s for s in defined if entry_rva.lower() in s.lower()})[:5]
 # TODO triage: kinds in generated + lifter macro definition (pcrecomp
 # MIT header line only, not game code) so helper patch can be written.
 todo = collections.Counter()
-for cf in glob.glob(os.path.join(out,'generated','chunk-*.c')):
-    t = read(cf)
-    for k in ('div','idiv','pmulld','x87','vex','gs'):
-        todo[k] += len(re.findall(r'RECOMP_TODO[^\n]*\b'+k+r'\b', t))
+# Opt-in only: scanning all 179 chunks here taxed every auto-closure
+# round (2026-12-27). TODO_SCAN=1 restores the census.
+if os.environ.get('TODO_SCAN') == '1':
+    for cf in glob.glob(os.path.join(out,'generated','chunk-*.c')):
+        t = read(cf)
+        for k in ('div','idiv','pmulld','x87','vex','gs'):
+            todo[k] += len(re.findall(r'RECOMP_TODO[^\n]*\b'+k+r'\b', t))
 macro_def = ''
 for hdr in glob.glob(os.path.join(out,'pcrecomp','**','*.h'), recursive=True):
     for line in read(hdr).splitlines():

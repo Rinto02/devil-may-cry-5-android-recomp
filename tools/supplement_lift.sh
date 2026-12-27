@@ -91,10 +91,28 @@ import glob, json, os, re, struct, subprocess, sys
 out, exe = sys.argv[1], sys.argv[2]
 targets = set()
 pat = re.compile(r'dispatch(?:_jmp)?\s*\([^)]*?(0x[0-9a-fA-F]+)')
+# Per-file scan cache (device 2026-12-27 auto-closure rounds):
+# rescanning every generated chunk + nm over every object + the
+# 136MB exe on every round made each round minutes before the game
+# even restarted. Stamp = size:mtime_ns; only changed files rescan.
+_cache_path = os.path.join(out, 'supp-scan-cache.json')
+try:
+    _cache = json.load(open(_cache_path))
+except (OSError, ValueError):
+    _cache = {}
+_files = _cache.setdefault('files', {})
+_objs = _cache.setdefault('objs', {})
 for cf in glob.glob(os.path.join(out, 'generated', '*.c')):
+    st = os.stat(cf)
+    key = os.path.basename(cf)
+    ent = _files.get(key)
+    if ent and ent[0] == st.st_size and ent[1] == st.st_mtime_ns:
+        targets.update(ent[2])
+        continue
     t = open(cf, errors='ignore').read()
-    for m in pat.finditer(t):
-        targets.add(int(m.group(1), 16))
+    found = sorted({int(m.group(1), 16) for m in pat.finditer(t)})
+    _files[key] = [st.st_size, st.st_mtime_ns, found]
+    targets.update(found)
 # Explicit known first miss + owner extras.
 targets.add(0x144494c50)
 for x in os.environ.get('EXTRA_TARGETS', '').split():
@@ -116,12 +134,23 @@ if os.path.exists(_elog):
                          open(_elog, errors='ignore').read()):
         targets.add(int(m.group(1), 16))
 defined = set()
-nm = subprocess.run(['nm', '-g', '--defined-only'] +
-                    sorted(glob.glob(os.path.join(out, 'obj', '*.o'))),
-                    capture_output=True, text=True)
-for line in nm.stdout.splitlines():
-    m = re.search(r'\bL_([0-9a-fA-F]{12})\b', line)
-    if m: defined.add(int(m.group(1), 16))
+for of in sorted(glob.glob(os.path.join(out, 'obj', '*.o'))):
+    st = os.stat(of)
+    key = os.path.basename(of)
+    ent = _objs.get(key)
+    if ent and ent[0] == st.st_size and ent[1] == st.st_mtime_ns:
+        defined.update(ent[2])
+        continue
+    nm = subprocess.run(['nm', '-g', '--defined-only', of],
+                        capture_output=True, text=True)
+    found = sorted({int(m.group(1), 16) for m in
+                    re.finditer(r'\bL_([0-9a-fA-F]{12})\b', nm.stdout)})
+    _objs[key] = [st.st_size, st.st_mtime_ns, found]
+    defined.update(found)
+try:
+    json.dump(_cache, open(_cache_path, 'w'))
+except OSError:
+    pass
 missing = sorted(t for t in targets
                  if t not in defined and 0x140001000 <= t < 0x145200000)
 # Sizes from .pdata begin/end when present, else gap to next known start.
