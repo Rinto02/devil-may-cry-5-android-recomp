@@ -105,6 +105,8 @@ void gate_dump(const char* why) {
   std::fprintf(stderr,"checkpoint gate_dump why=%s post_rtv=%llu com_fails=%llu\n",
     why?why:"?",(unsigned long long)g_post_rtv_n.load(),
     (unsigned long long)g_com_fail_n.load());
+  wwise_gate("shutdown", (std::string("gate_dump ") + (why?why:"?")).c_str(),
+             g_com_fail_n.load());
   { std::lock_guard<std::mutex> lk(g_post_hist_m);
     std::vector<std::pair<uint64_t,std::string>> v;
     for (auto& kv : g_post_hist) v.emplace_back(kv.second.second, kv.second.first);

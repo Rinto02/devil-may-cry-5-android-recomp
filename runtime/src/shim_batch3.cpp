@@ -3,6 +3,7 @@
 #include "dmc5rt/log.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <unordered_set>
 #include <cctype>
@@ -418,7 +419,14 @@ const char* const kKnownModules[] = {
       "iphlpapi.dll", "amd_ags_x64.dll", "ntdll.dll", "xaudio2_9.dll",
       "xaudio2_8.dll", "xaudio2_7.dll", "xaudio2_9redist.dll",
       "xaudio2redist.dll", "x3daudio1_7.dll", "xapofx1_5.dll",
-      "mmdevapi.dll", "dsound.dll", "avrt.dll"};
+      "mmdevapi.dll", "dsound.dll", "avrt.dll", "bcrypt.dll",
+      "kernelbase.dll", "combase.dll", "rpcrt4.dll", "shcore.dll",
+      "propsys.dll", "audioses.dll", "ksuser.dll", "mf.dll",
+      "powrprof.dll", "cfgmgr32.dll", "sechost.dll",
+      "x3daudio1_0.dll", "x3daudio1_1.dll", "x3daudio1_2.dll",
+      "x3daudio1_3.dll", "x3daudio1_4.dll", "x3daudio1_5.dll",
+      "x3daudio1_6.dll", "xapofx1_0.dll", "xapofx1_1.dll",
+      "xapofx1_2.dll", "xapofx1_3.dll", "xapofx1_4.dll"};
 bool known_module(const std::string& lower_name) {
   if (lower_name.rfind("api-ms-win-", 0) == 0 ||
       lower_name.rfind("ext-ms-win-", 0) == 0) return true;
@@ -456,20 +464,24 @@ void load_library_impl(GuestCtx& c, const std::string& raw) {
   if (!known_module(leaf)) {
     std::fprintf(stderr, "checkpoint module LoadLibrary %s NOT_FOUND\n",
                  leaf.c_str());
+    // Gate line on FAILURE too: the old log only fired on xaudio2*
+    // success, so a failed/never-attempted load was invisible.
+    wwise_gate("load_library", (leaf + " ok=0").c_str(), 0);
     audio_attempt("LoadLibrary", leaf.c_str(), 0);
     diag_fail("loadlibrary", leaf.c_str());
     set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return;
   }
   c.gpr[RAX] = module_base(leaf);
   module_registry()[c.gpr[RAX]] = leaf;
-  if (leaf.rfind("xaudio2", 0) == 0)
-    // Wwise gate check (2026-12-27): Wwise picks XAudio2_9 when
-    // Windows 10 is reported (ours: 10.0.19045) and LoadLibrary
-    // succeeds; log it by name so the device tail settles whether
-    // Wwise ever attempted the sink before Term.
-    std::fprintf(stderr,
-        "checkpoint wwise_gate xaudio_load=%s ok=1 win=10.0.19045\n",
-        leaf.c_str());
+  gate_module_mark_loaded(leaf.c_str());
+  // Every load, not just xaudio2*: the ordered gate sequence
+  // (verify_version -> load_library -> get_proc_address ->
+  // co_create/xaudio2_create) is what settles where sink init
+  // stopped. Win10 reported (10.0.19045) so XAudio2_9 is the
+  // expected pick; absence of any load_library xaudio2 line after
+  // verify_version means the branch never reached the sink.
+  wwise_gate("load_library", (leaf + " ok=1 win=10.0.19045").c_str(),
+             c.gpr[RAX]);
   audio_attempt("LoadLibrary", leaf.c_str(), c.gpr[RAX]);
   static unsigned long logs = 0;
   bool audio_mod = leaf.find("xaudio") != std::string::npos ||
@@ -510,23 +522,54 @@ void s_free_library(GuestCtx& c) {
   if (!ok) set_last_error(kErrModNotFound);
   c.gpr[RAX] = ok ? 1 : 0;
 }
-void s_get_module_handle_ex_a(GuestCtx& c) {  // (flags, name, outModule)
+void get_module_handle_ex_impl(GuestCtx& c, const std::string& raw,
+                               bool has_name) {
+  // (flags, nameOrAddress, outModule). Real semantics: a known but
+  // never-loaded dynamic module (xaudio2_9 before LoadLibrary) is
+  // ERROR_MOD_NOT_FOUND -- handing back a base made probe-then-load
+  // callers skip LoadLibrary entirely (absent wwise_gate load line
+  // on device, xaudio2=0). FROM_ADDRESS resolves a code address.
+  uint32_t flags = (uint32_t)c.gpr[RCX];
   if (!c.gpr[8]) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
-  uint64_t base;
-  if (!c.gpr[RDX]) base = c.image_base ? c.image_base : 0x140000000ull;
-  else {
-    std::string leaf = module_leaf(read_narrow(c, c.gpr[RDX]));
-    if (!known_module(leaf)) {
-      set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return;
+  guest_write(c, c.gpr[8], (uint64_t)0);
+  uint64_t base = 0;
+  std::string detail;
+  if (flags & 4) {  // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+    uint64_t at = c.gpr[RDX];
+    auto mit = module_registry().find(at & ~0xFFFFFull);
+    if (c.image_base && at >= c.image_base && at < c.image_base + 0x10000000ull)
+      base = c.image_base;
+    else if (mit != module_registry().end() &&
+             gate_module_loaded(mit->second.c_str()))
+      base = mit->first;
+    detail = "from_address";
+  } else if (!has_name) {
+    base = c.image_base ? c.image_base : 0x140000000ull;
+    detail = "(main)";
+  } else {
+    std::string leaf = module_leaf(raw);
+    detail = leaf;
+    if (known_module(leaf) && gate_module_loaded(leaf.c_str())) {
+      base = module_base(leaf);
+      module_registry()[base] = leaf;
     }
-    base = module_base(leaf);
-    module_registry()[base] = leaf;
   }
+  wwise_gate("get_module_handle", ("ex " + detail).c_str(), base);
+  audio_attempt("GetModuleHandleEx", detail.c_str(), base);
+  if (!base) { set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return; }
   guest_write(c, c.gpr[8], base);
-  audio_attempt("GetModuleHandleExA",
-                c.gpr[RDX] ? read_narrow(c, c.gpr[RDX]).c_str() : "(main)",
-                base);
   c.gpr[RAX] = 1;
+}
+void s_get_module_handle_ex_a(GuestCtx& c) {
+  get_module_handle_ex_impl(
+      c, c.gpr[RDX] && !(c.gpr[RCX] & 4) ? read_narrow(c, c.gpr[RDX]) : "",
+      c.gpr[RDX] != 0);
+}
+void s_get_module_handle_ex_w(GuestCtx& c) {
+  get_module_handle_ex_impl(
+      c, c.gpr[RDX] && !(c.gpr[RCX] & 4)
+             ? wide_to_utf8(read_wide(c, c.gpr[RDX])) : "",
+      c.gpr[RDX] != 0);
 }
 void s_get_proc_address(GuestCtx& c) {  // (module, nameOrOrdinal)
   uint8_t first = 0;
@@ -563,6 +606,10 @@ void s_get_proc_address(GuestCtx& c) {  // (module, nameOrOrdinal)
                  fn ? "found" : "NOT_FOUND");
   audio_attempt("GetProcAddress", (module + "!" + name).c_str(),
                 fn ? 1 : 0);
+  if (audio_mod || !fn)
+    wwise_gate("get_proc_address",
+               (module + "!" + name + (fn ? " ok=1" : " ok=0")).c_str(),
+               fn ? 1 : 0);
   if (!fn) { diag_fail("getproc", (module + "!" + name).c_str());
              set_last_error(kErrProcNotFound); c.gpr[RAX] = 0; return; }
   static std::mutex m;
@@ -710,6 +757,8 @@ void s_get_system_info(GuestCtx& c) {
   guest_write(c, c.gpr[RCX] + 44, (uint16_t)6);
   std::fprintf(stderr,"checkpoint sched GetSystemInfo processors=%u mask=0x%llx\n",
       n, (unsigned long long)(n >= 64 ? ~0ull : ((1ull << n) - 1)));
+  { char d[80]; std::snprintf(d, sizeof d, "GetSystemInfo processors=%u", n);
+    wwise_gate("scheduler", d, n); }
   c.gpr[RAX] = 0;
 }
 void s_global_memory_status_ex(GuestCtx& c) {
@@ -829,8 +878,9 @@ bool ver_compare(uint32_t have, uint32_t want, uint32_t cond) {
 // Reported OS matches VerifyVersionInfoW: Windows 10.0 build 19045.
 bool fill_os_version(GuestCtx& c, bool wide) {
   uint32_t size = 0;
+  uint32_t full = wide ? 284 : 156;  // OSVERSIONINFOEX W/A sizes
   if (!guest_read(c, c.gpr[RCX], size) || size < 20 ||
-      !guest_range(c, c.gpr[RCX], size < 284 ? size : 284)) return false;
+      !guest_range(c, c.gpr[RCX], size < full ? size : full)) return false;
   uint64_t at = c.gpr[RCX];
   guest_write(c, at + 4, (uint32_t)10);     // major
   guest_write(c, at + 8, (uint32_t)0);      // minor
@@ -839,29 +889,38 @@ bool fill_os_version(GuestCtx& c, bool wide) {
   uint64_t csd = at + 20, csd_bytes = wide ? 256 : 128;
   if (size >= 20 + csd_bytes)
     for (uint64_t i = 0; i < csd_bytes; i++) guest_write(c, csd + i, (uint8_t)0);
-  if (size >= 284) {  // OSVERSIONINFOEX tail
-    guest_write(c, at + 276, (uint16_t)0);  // service pack major/minor
-    guest_write(c, at + 278, (uint16_t)0);
-    guest_write(c, at + 280, (uint16_t)0);  // suite mask
-    guest_write(c, at + 282, (uint8_t)1);   // workstation
-    guest_write(c, at + 283, (uint8_t)0);
+  if (size >= full) {  // OSVERSIONINFOEX tail (A tail is at 148, not
+    // 276: the old wide-only offsets left the A struct's service-pack/
+    // suite/product bytes as caller garbage)
+    uint64_t tail = at + (wide ? 276 : 148);
+    guest_write(c, tail, (uint16_t)0);      // service pack major
+    guest_write(c, tail + 2, (uint16_t)0);  // service pack minor
+    guest_write(c, tail + 4, (uint16_t)0);  // suite mask
+    guest_write(c, tail + 6, (uint8_t)1);   // workstation
+    guest_write(c, tail + 7, (uint8_t)0);
   }
   return true;
 }
 void s_rtl_get_version(GuestCtx& c) {  // NTSTATUS, wide struct
   c.gpr[RAX] = fill_os_version(c, true) ? 0 : 0xC000000Dull;  // STATUS_INVALID_PARAMETER
+  wwise_gate("get_version", "RtlGetVersion win=10.0.19045", c.gpr[RAX]);
 }
 void s_get_version_ex_w(GuestCtx& c) {
   bool ok = fill_os_version(c, true);
   if (!ok) set_last_error(kErrInvalidParameter);
   c.gpr[RAX] = ok ? 1 : 0;
+  wwise_gate("get_version", "GetVersionExW win=10.0.19045", c.gpr[RAX]);
 }
 void s_get_version_ex_a(GuestCtx& c) {
   bool ok = fill_os_version(c, false);
   if (!ok) set_last_error(kErrInvalidParameter);
   c.gpr[RAX] = ok ? 1 : 0;
+  wwise_gate("get_version", "GetVersionExA win=10.0.19045", c.gpr[RAX]);
 }
-void s_get_version(GuestCtx& c) { c.gpr[RAX] = (19045ull << 16) | 10; }
+void s_get_version(GuestCtx& c) {
+  c.gpr[RAX] = (19045ull << 16) | 10;  // major10 minor0 build19045
+  wwise_gate("get_version", "GetVersion win=10.0.19045", c.gpr[RAX]);
+}
 void s_d3dkmt_not_supported(GuestCtx& c) {
   c.gpr[RAX] = 0xC00000BBull;  // STATUS_NOT_SUPPORTED
 }
@@ -925,38 +984,61 @@ void s_d3dkmt_create_device(GuestCtx& c) {
   kmt_log("CreateDevice", c.gpr[RCX]);
   c.gpr[RAX] = 0;
 }
-void s_verify_version_info_w(GuestCtx& c) {  // (info, typeMask, condMask)
+void verify_version_impl(GuestCtx& c, bool wide) {
+  // (info, typeMask, condMask). This is the VersionHelpers gate
+  // (IsWindows10OrGreater etc.) that decides XAudio2_9 vs 2_8 vs
+  // CoCreate 2.7 -- it had NO log at all, so the device tail could
+  // not tell whether the version branch even ran before Term.
   uint32_t type_mask = (uint32_t)c.gpr[RDX];
   uint64_t cond_mask = c.gpr[8];
-  if (!guest_range(c, c.gpr[RCX], 284)) {
+  uint32_t full = wide ? 284 : 156;
+  uint32_t want_major = 0, want_minor = 0, want_build = 0;
+  if (guest_range(c, c.gpr[RCX], 20)) {
+    guest_read(c, c.gpr[RCX] + 4, want_major);
+    guest_read(c, c.gpr[RCX] + 8, want_minor);
+    guest_read(c, c.gpr[RCX] + 12, want_build);
+  }
+  char detail[128];
+  std::snprintf(detail, sizeof detail,
+      "VerifyVersionInfo%s want=%u.%u.%u type_mask=0x%x cond=0x%llx "
+      "have=10.0.19045", wide ? "W" : "A", want_major, want_minor,
+      want_build, type_mask, (unsigned long long)cond_mask);
+  if (!guest_range(c, c.gpr[RCX], full)) {
+    wwise_gate("verify_version", detail, 0);
     set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
   }
   // Reported OS: Windows 10.0 build 19045, platform NT, workstation.
+  uint64_t tail = wide ? 276 : 148;
   struct { uint32_t type; uint32_t have; uint64_t off; bool word; } fields[] = {
       {0x01, 0, 8, false},       // minor
       {0x02, 10, 4, false},      // major
       {0x04, 19045, 12, false},  // build
       {0x08, 2, 16, false},      // platform
-      {0x10, 0, 278, true},      // sp minor
-      {0x20, 0, 276, true},      // sp major
-      {0x40, 0, 280, true},      // suite mask
-      {0x80, 1, 282, true},      // product type (workstation)
+      {0x10, 0, tail + 2, true}, // sp minor
+      {0x20, 0, tail, true},     // sp major
+      {0x40, 0, tail + 4, true}, // suite mask
+      {0x80, 1, tail + 6, false},// product type (BYTE, workstation)
   };
   for (auto& f : fields) {
     if (!(type_mask & f.type)) continue;
     uint32_t want = 0;
     if (f.word) { uint16_t v = 0; guest_read(c, c.gpr[RCX] + f.off, v); want = v; }
+    else if (f.type == 0x80) { uint8_t v = 0; guest_read(c, c.gpr[RCX] + f.off, v); want = v; }
     else guest_read(c, c.gpr[RCX] + f.off, want);
     int shift = 0;
     for (int i = 0; i < 8; i++) if (f.type == (1u << i)) shift = i * 3;
     uint32_t cond = (uint32_t)((cond_mask >> shift) & 7);
     if (cond && !ver_compare(f.have, want, cond)) {
+      wwise_gate("verify_version", detail, 0);
       set_last_error(1150);  // ERROR_OLD_WIN_VERSION
       c.gpr[RAX] = 0; return;
     }
   }
+  wwise_gate("verify_version", detail, 1);
   c.gpr[RAX] = 1;
 }
+void s_verify_version_info_w(GuestCtx& c) { verify_version_impl(c, true); }
+void s_verify_version_info_a(GuestCtx& c) { verify_version_impl(c, false); }
 // VirtualQuery/VirtualProtect live in win32_shim.cpp with the
 // VirtualAlloc region registry (identity mmap on device).
 void s_multi_byte_to_wide_char(GuestCtx& c) {
@@ -1919,6 +2001,11 @@ void s_get_private_profile_string_w(GuestCtx& c) {
     if (!truncated && written + 1 <= size)
       guest_write(c, buf + written * 2, (uint16_t)0);
     c.gpr[RAX] = truncated ? (size >= 2 ? size - 2 : 0) : written;
+    wwise_gate("config",
+        (file + " [" + (has_section ? section : std::string("(null)")) +
+         "] " + (has_key ? key : std::string("(null)")) + " list=" +
+         std::to_string(names.size()) + " found=" +
+         std::to_string((int)ini.found)).c_str(), c.gpr[RAX]);
     if (file_log_on())
       std::fprintf(stderr,
                    "checkpoint file op=GetPrivateProfileStringW file=%s "
@@ -1940,12 +2027,19 @@ void s_get_private_profile_string_w(GuestCtx& c) {
     static std::mutex cm; static std::unordered_set<std::string> seen;
     std::string id = file + "|" + section + "|" + key + "|" + value;
     std::lock_guard<std::mutex> g(cm);
-    if (seen.insert(id).second)
+    if (seen.insert(id).second) {
       std::fprintf(stderr,
                    "checkpoint config file=%s section=%s key=%s value=%s "
                    "default=%s found=%d\n",
                    file.c_str(), section.c_str(), key.c_str(),
                    value.c_str(), def.c_str(), (int)ini.found);
+      // Config in gate order: an audio-off / wrong-device config
+      // value read before Term is a sink-never-attempted cause.
+      wwise_gate("config",
+          (file + " [" + section + "] " + key + "=" + value +
+           " default=" + def + " found=" + std::to_string((int)ini.found))
+              .c_str(), n);
+    }
   }
 }
 void s_write_private_profile_string_w(GuestCtx& c) {
@@ -2613,19 +2707,48 @@ void s_conc_throw(GuestCtx& c) { throw GuestExit{3}; }
 // count handed S_FALSE to every thread after the first (Wwise audio
 // thread included) -- still a success HRESULT, but not Win32.
 thread_local int g_co_init_count = 0;
-void s_co_initialize_ex(GuestCtx& c) {
-  uint32_t n = (uint32_t)g_co_init_count++;
-  char detail[64];
-  std::snprintf(detail, sizeof detail, "coinit=0x%llx count=%u",
-                (unsigned long long)c.gpr[RDX], n);
-  audio_attempt("CoInitializeEx", detail, n == 0 ? 0 : 1);
-  std::fprintf(stderr, "checkpoint CoInitializeEx coinit=0x%llx count=%u hr=%u\n",
-               (unsigned long long)c.gpr[RDX], n, n == 0 ? 0u : 1u);
-  c.gpr[RAX] = n == 0 ? 0 : 1;  // S_OK / S_FALSE
+thread_local uint32_t g_co_model = 0;  // 0=none 2=apartment 1=multi
+void co_initialize_impl(GuestCtx& c, uint32_t coinit, const char* api) {
+  // COINIT_APARTMENTTHREADED=2, MULTITHREADED=0, DISABLE_OLE1DDE=4,
+  // SPEED_OVER_MEMORY=8. Real failures: bad flags E_INVALIDARG,
+  // re-init with the other model RPC_E_CHANGED_MODE (count NOT
+  // bumped). The old shim succeeded everything, so a Wwise audio
+  // thread that changed model looked fine here and would abort
+  // sink init on the HRESULT it actually checks.
+  uint32_t model = (coinit & 2) ? 2 : 1;
+  uint64_t hr;
+  if (coinit & ~0xEu) hr = 0x80070057ull;             // E_INVALIDARG
+  else if (g_co_init_count > 0 && g_co_model != model)
+    hr = 0x80010106ull;                               // RPC_E_CHANGED_MODE
+  else {
+    hr = g_co_init_count == 0 ? 0 : 1;                // S_OK / S_FALSE
+    g_co_model = model;
+    g_co_init_count++;
+  }
+  char detail[96];
+  std::snprintf(detail, sizeof detail, "%s coinit=0x%x model=%s count=%d",
+                api, coinit, model == 2 ? "apartment" : "multi",
+                g_co_init_count);
+  audio_attempt(api, detail, hr);
+  wwise_gate("co_initialize", detail, hr);
+  std::fprintf(stderr, "checkpoint %s coinit=0x%x hr=0x%llx\n", api,
+               coinit, (unsigned long long)hr);
+  c.gpr[RAX] = hr;
+}
+void s_co_initialize_ex(GuestCtx& c) {  // (reserved, coinit)
+  co_initialize_impl(c, (uint32_t)c.gpr[RDX], "CoInitializeEx");
+}
+void s_co_initialize(GuestCtx& c) {  // (reserved=NULL) apartment model
+  if (c.gpr[RCX]) {  // pvReserved must be NULL
+    wwise_gate("co_initialize", "CoInitialize reserved!=NULL", 0x80070057ull);
+    c.gpr[RAX] = 0x80070057ull; return;
+  }
+  co_initialize_impl(c, 2, "CoInitialize");
 }
 void s_co_uninitialize(GuestCtx& c) {
-  if (g_co_init_count > 0) g_co_init_count--;
+  if (g_co_init_count > 0 && --g_co_init_count == 0) g_co_model = 0;
   audio_attempt("CoUninitialize", "", (uint64_t)g_co_init_count);
+  wwise_gate("co_initialize", "CoUninitialize", (uint64_t)g_co_init_count);
   c.gpr[RAX] = 0;
 }
 void s_co_create_guid(GuestCtx& c) {
@@ -2731,7 +2854,66 @@ void s_command_line_to_argv_w(GuestCtx& c) {  // (cmdline, argcOut)
   c.gpr[RAX] = table;
 }
 void s_drag_accept_files(GuestCtx& c) { c.gpr[RAX] = 0; }
-void s_time_period(GuestCtx& c) { c.gpr[RAX] = 0; }  // TIMERR_NOERROR
+void s_time_begin_period(GuestCtx& c) {  // (periodMs) TIMERR_*
+  uint32_t ms = (uint32_t)c.gpr[RCX];
+  c.gpr[RAX] = (ms >= 1 && ms <= 1000000) ? 0 : 97;  // TIMERR_NOCANDO
+  char d[64]; std::snprintf(d, sizeof d, "timeBeginPeriod ms=%u", ms);
+  wwise_gate("time_period", d, c.gpr[RAX]);
+}
+void s_time_end_period(GuestCtx& c) {
+  uint32_t ms = (uint32_t)c.gpr[RCX];
+  c.gpr[RAX] = (ms >= 1 && ms <= 1000000) ? 0 : 97;
+  char d[64]; std::snprintf(d, sizeof d, "timeEndPeriod ms=%u", ms);
+  wwise_gate("time_period", d, c.gpr[RAX]);
+}
+void s_time_get_dev_caps(GuestCtx& c) {  // (TIMECAPS*, size)
+  if (!guest_range(c, c.gpr[RCX], 8) || c.gpr[RDX] < 8) {
+    c.gpr[RAX] = 97; return;
+  }
+  guest_write(c, c.gpr[RCX], (uint32_t)1);       // wPeriodMin
+  guest_write(c, c.gpr[RCX] + 4, (uint32_t)1000000);  // wPeriodMax
+  wwise_gate("time_period", "timeGetDevCaps min=1", 0);
+  c.gpr[RAX] = 0;
+}
+void s_time_get_time(GuestCtx& c) {
+  using namespace std::chrono;
+  c.gpr[RAX] = (uint32_t)duration_cast<milliseconds>(
+      steady_clock::now().time_since_epoch()).count();
+}
+void s_wave_out_get_num_devs(GuestCtx& c) {
+  // One render device, consistent with the WASAPI endpoint: a
+  // waveOut fallback probe must not conclude "no audio device".
+  wwise_gate("wasapi", "waveOutGetNumDevs=1", 1);
+  c.gpr[RAX] = 1;
+}
+template <bool W> void s_wave_out_get_dev_caps(GuestCtx& c) {
+  // (deviceId, WAVEOUTCAPS*, size): wMid/wPid/vDriverVersion/
+  // szPname[32]/dwFormats/wChannels/wReserved1/dwSupport
+  uint64_t at = c.gpr[RDX];
+  uint32_t size = (uint32_t)c.gpr[8];
+  uint32_t name_bytes = W ? 64 : 32;
+  if ((uint32_t)c.gpr[RCX] != 0 && (uint32_t)c.gpr[RCX] != 0xFFFFFFFFu) {
+    c.gpr[RAX] = 2; return;  // MMSYSERR_BADDEVICEID
+  }
+  if (!guest_range(c, at, size) || size < 8 + name_bytes + 12) {
+    c.gpr[RAX] = 11; return;  // MMSYSERR_INVALPARAM
+  }
+  std::memset(guest_ptr(c, at), 0, size);
+  guest_write(c, at, (uint16_t)0xFFFF);      // wMid (unknown mfr)
+  guest_write(c, at + 2, (uint16_t)0xFFFF);  // wPid
+  guest_write(c, at + 4, (uint32_t)0x0100);  // vDriverVersion 1.0
+  const char* name = "Speakers (dmc5rt)";
+  for (size_t i = 0; name[i]; i++) {
+    if (W) guest_write(c, at + 8 + i * 2, (uint16_t)name[i]);
+    else guest_write(c, at + 8 + i, (uint8_t)name[i]);
+  }
+  uint64_t tail = at + 8 + name_bytes;
+  guest_write(c, tail, (uint32_t)0xFFF);       // dwFormats: std rates
+  guest_write(c, tail + 4, (uint16_t)2);       // wChannels
+  guest_write(c, tail + 8, (uint32_t)0x2C);    // dwSupport vol|LR|pitch|rate
+  wwise_gate("wasapi", W ? "waveOutGetDevCapsW" : "waveOutGetDevCapsA", 0);
+  c.gpr[RAX] = 0;  // MMSYSERR_NOERROR
+}
 void s_get_stock_object(GuestCtx& c) {
   c.gpr[RAX] = 0x4000 + (c.gpr[RCX] & 0xFF);  // pseudo GDI handle
 }
@@ -2797,7 +2979,8 @@ void s_reg_open_key_ex_w(GuestCtx& c) {
   { std::string sk = wide_to_utf8(read_wide(c, c.gpr[RDX], 256));
     std::fprintf(stderr, "checkpoint path RegOpenKeyExW subkey=\"%s\"\n",
                  sk.c_str());
-    audio_attempt("RegOpenKeyExW", sk.c_str(), 0); }
+    audio_attempt("RegOpenKeyExW", sk.c_str(), 0);
+    wwise_gate("registry", ("RegOpenKeyExW " + sk).c_str(), 0); }
   c.gpr[RAX] = 0;
 }
 void s_reg_open_key_ex_a(GuestCtx& c) {
@@ -3032,6 +3215,7 @@ void register_batch3_shims() {
   register_shim("kernel32.dll", "LoadLibraryExW", s_load_library_w);
   register_shim("kernel32.dll", "FreeLibrary", s_free_library);
   register_shim("kernel32.dll", "GetModuleHandleExA", s_get_module_handle_ex_a);
+  register_shim("kernel32.dll", "GetModuleHandleExW", s_get_module_handle_ex_w);
   register_shim("kernel32.dll", "GetModuleFileNameW", s_get_module_file_name_w);
   register_shim("kernel32.dll", "GetModuleFileNameA", s_get_module_file_name_a);
   register_shim("kernel32.dll", "GetCurrentDirectoryA", s_get_current_directory_a);
@@ -3059,6 +3243,7 @@ void register_batch3_shims() {
   register_shim("kernel32.dll", "InitializeSListHead", s_initialize_slist_head);
   register_shim("kernel32.dll", "VerSetConditionMask", s_ver_set_condition_mask);
   register_shim("kernel32.dll", "VerifyVersionInfoW", s_verify_version_info_w);
+  register_shim("kernel32.dll", "VerifyVersionInfoA", s_verify_version_info_a);
   register_shim("kernel32.dll", "GetVersionExW", s_get_version_ex_w);
   register_shim("kernel32.dll", "GetVersionExA", s_get_version_ex_a);
   register_shim("kernel32.dll", "GetVersion", s_get_version);
@@ -3208,6 +3393,7 @@ void register_batch3_shims() {
   register_shim("ole32.dll", "CoTaskMemAlloc", s_co_task_mem_alloc);
   register_shim("ole32.dll", "CoTaskMemFree", s_co_task_mem_free);
   register_shim("ole32.dll", "CoInitializeEx", s_co_initialize_ex);
+  register_shim("ole32.dll", "CoInitialize", s_co_initialize);
   register_shim("ole32.dll", "CoUninitialize", s_co_uninitialize);
   register_shim("ole32.dll", "CoCreateGuid", s_co_create_guid);
   register_shim("shell32.dll", "SHGetFolderPathW", s_sh_get_folder_path_w);
@@ -3232,8 +3418,13 @@ void register_batch3_shims() {
   register_shim("advapi32.dll", "RegGetValueW", s_reg_get_value_w);
   register_shim("advapi32.dll", "RegGetValueA", s_reg_get_value_a);
   register_shim("advapi32.dll", "RegCloseKey", s_reg_close_key);
-  register_shim("winmm.dll", "timeBeginPeriod", s_time_period);
-  register_shim("winmm.dll", "timeEndPeriod", s_time_period);
+  register_shim("winmm.dll", "timeBeginPeriod", s_time_begin_period);
+  register_shim("winmm.dll", "timeEndPeriod", s_time_end_period);
+  register_shim("winmm.dll", "timeGetDevCaps", s_time_get_dev_caps);
+  register_shim("winmm.dll", "timeGetTime", s_time_get_time);
+  register_shim("winmm.dll", "waveOutGetNumDevs", s_wave_out_get_num_devs);
+  register_shim("winmm.dll", "waveOutGetDevCapsW", s_wave_out_get_dev_caps<true>);
+  register_shim("winmm.dll", "waveOutGetDevCapsA", s_wave_out_get_dev_caps<false>);
   register_shim("gdi32.dll", "GetStockObject", s_get_stock_object);
   register_shim("gdi32.dll", "D3DKMTOpenAdapterFromDeviceName",
                 s_d3dkmt_open_adapter);

@@ -1366,6 +1366,7 @@ static void module_handle(GuestCtx& c) {
   }
   size_t slash = name.find_last_of("\\/");
   if (slash != std::string::npos) name = name.substr(slash + 1);
+  if (name.find('.') == std::string::npos && !name.empty()) name += ".dll";
   static const char* known[] = {
       "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "ole32.dll",
       "oleaut32.dll", "shell32.dll", "winmm.dll", "ws2_32.dll", "winhttp.dll",
@@ -1376,15 +1377,36 @@ static void module_handle(GuestCtx& c) {
       "iphlpapi.dll", "amd_ags_x64.dll", "ntdll.dll", "xaudio2_9.dll",
       "xaudio2_8.dll", "xaudio2_7.dll", "xaudio2_9redist.dll",
       "xaudio2redist.dll", "x3daudio1_7.dll", "xapofx1_5.dll",
-      "mmdevapi.dll", "dsound.dll", "avrt.dll"};  // ntdll at 5341
-  bool ok = name.rfind("api-ms-win-", 0) == 0 || name.rfind("ext-ms-win-", 0) == 0;
-  for (const char* k : known) ok = ok || name == k;
-  if (!ok) { audio_attempt("GetModuleHandle", name.c_str(), 0);
-             set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return; }
+      "mmdevapi.dll", "dsound.dll", "avrt.dll", "bcrypt.dll",
+      "kernelbase.dll", "combase.dll", "rpcrt4.dll", "shcore.dll",
+      "propsys.dll", "audioses.dll", "ksuser.dll", "mf.dll",
+      "powrprof.dll", "cfgmgr32.dll", "sechost.dll",
+      "x3daudio1_0.dll", "x3daudio1_1.dll", "x3daudio1_2.dll",
+      "x3daudio1_3.dll", "x3daudio1_4.dll", "x3daudio1_5.dll",
+      "x3daudio1_6.dll", "xapofx1_0.dll", "xapofx1_1.dll",
+      "xapofx1_2.dll", "xapofx1_3.dll", "xapofx1_4.dll"};  // ntdll at 5341
+  bool known_mod = name.rfind("api-ms-win-", 0) == 0 ||
+                   name.rfind("ext-ms-win-", 0) == 0;
+  for (const char* k : known) known_mod = known_mod || name == k;
+  // Real GetModuleHandle: NULL for a module that is not loaded yet,
+  // however well-known. The old known-list success for xaudio2_9.dll
+  // before any LoadLibrary is a probe-then-load / probe-or-disable
+  // trap: caller skips the load (no wwise_gate load line on device,
+  // xaudio2=0, Term on the never-created sink). Loaded = statically
+  // imported/system, or marked by LoadLibrary.
+  bool ok = known_mod && gate_module_loaded(name.c_str());
+  if (!ok) {
+    audio_attempt("GetModuleHandle", name.c_str(), 0);
+    wwise_gate("get_module_handle",
+               (name + (known_mod ? " known_not_loaded=1" : " unknown=1"))
+                   .c_str(), 0);
+    set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return;
+  }
   uint64_t hash = 1469598103934665603ull;  // stable pseudo-base per module
   for (char ch : name) { hash ^= (uint8_t)ch; hash *= 1099511628211ull; }
   c.gpr[RAX] = 0x7FF000000000ull | (hash & 0xFFFFF000ull);
   audio_attempt("GetModuleHandle", name.c_str(), c.gpr[RAX]);
+  wwise_gate("get_module_handle", name.c_str(), c.gpr[RAX]);
 }
 static void s_module_handle_w(GuestCtx& c) { module_handle<uint16_t>(c); }
 static void s_module_handle_a(GuestCtx& c) { module_handle<uint8_t>(c); }
@@ -1668,6 +1690,11 @@ static void s_create_thread(GuestCtx& c) {
                "handle=0x%llx tid=%u suspended=%d\n",
                (unsigned long long)start, (unsigned long long)param,
                (unsigned long long)h, info.tid, (int)info.suspended);
+  { char d[96];
+    std::snprintf(d, sizeof d, "CreateThread start=0x%llx tid=%u suspended=%d",
+                  (unsigned long long)start, info.tid,
+                  (int)info.suspended);
+    wwise_gate("scheduler", d, h); }
   if (!info.suspended) launch_thread(h);
   c.gpr[RAX] = h;
 }
@@ -1896,6 +1923,10 @@ static void s_set_thread_priority(GuestCtx& c) {
     "host_tid=%d nice=%d applied_rc=%d errno=%d\n",
     (unsigned long long)c.gpr[RCX], prio, t.host_tid,
     win_priority_to_nice(prio), rc, rc ? errno : 0);
+  { char d[96];
+    std::snprintf(d, sizeof d, "SetThreadPriority handle=0x%llx priority=%d",
+                  (unsigned long long)c.gpr[RCX], prio);
+    wwise_gate("scheduler", d, 1); }
   c.gpr[RAX] = 1;  // stored; applied live or at launch, logged above
 }
 static void s_get_thread_priority(GuestCtx& c) {
