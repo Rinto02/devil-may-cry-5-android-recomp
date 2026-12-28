@@ -228,7 +228,10 @@ bool synth_paint_locked(uint32_t tid, uint64_t hwnd, uint32_t min_msg,
     if (!matches(paint, hwnd, min_msg, max_msg)) return false;
   }
   for (auto& kv : g_windows) {
-    if (kv.second.owner_tid != tid || !kv.second.paint_dirty) continue;
+    // Windows generates no WM_PAINT for a hidden window; the dirty
+    // region carries over and the next show re-enqueues paint.
+    if (kv.second.owner_tid != tid || !kv.second.visible ||
+        !kv.second.paint_dirty) continue;
     if (hwnd && kv.first != hwnd) continue;
     paint.hwnd = kv.first;
     if (!matches(paint, hwnd, min_msg, max_msg)) continue;
@@ -455,11 +458,23 @@ void s_create_window(GuestCtx& c) {
                (unsigned long long)handle, class_name.c_str(), win_w, win_h,
                client_w, client_h, win_style, guest_current_tid());
   if (win_style & 0x10000000u) {  // WS_VISIBLE
-    std::unique_lock<std::mutex> lock(g_mutex);
-    auto it = g_windows.find(handle);
-    if (it != g_windows.end()) it->second.visible = true;
-    lock.unlock();
+    // A newly created visible window has its whole client area in
+    // the update region: WM_PAINT must be generated (synth paint
+    // and UpdateWindow both gate on paint_dirty). This was the
+    // only show path that never marked dirty or enqueued paint
+    // (ShowWindow/SetWindowPos-show/InvalidateRect all do), so a
+    // WS_VISIBLE create + UpdateWindow produced no paint at all
+    // and GetMessage parked with paint_dirty=0 (waiter26 stall
+    // audit 2026-12-28). Dispatch auto-validates, and an
+    // UpdateWindow first purges the queued copy: one paint total.
+    { std::lock_guard<std::mutex> lock(g_mutex);
+      auto it = g_windows.find(handle);
+      if (it != g_windows.end()) {
+        it->second.visible = true;
+        mark_paint_dirty_locked(it->second);
+      } }
     activate_window(handle);
+    enqueue(VirtualMessage{handle, 0x000f /*WM_PAINT*/, 0, 0});
   }
   c.gpr[RAX] = handle;
 }
@@ -948,7 +963,7 @@ void s_set_window_pos(GuestCtx& c) {
   const int32_t x = static_cast<int32_t>(c.gpr[8]);
   const int32_t y = static_cast<int32_t>(c.gpr[9]);
   int32_t cw = 0, ch = 0, ox = 0, oy = 0;
-  bool moved = false, sized = false, show = false, hide = false;
+  bool moved = false, sized = false, show = false, hide = false, redraw = false;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_windows.find(c.gpr[RCX]);
@@ -967,6 +982,12 @@ void s_set_window_pos(GuestCtx& c) {
                            mark_paint_dirty_locked(w); }
     if (flags & 0x0080u) { hide = w.visible; w.visible = false; }
     if (flags & 0x0020u) sized = true;  // SWP_FRAMECHANGED -> WM_SIZE
+    // Resize/move invalidates the exposed area unless SWP_NOREDRAW
+    // (0x0008); only the show transition marked dirty before, so a
+    // visible resize produced WM_SIZE but no WM_PAINT.
+    if ((sized || moved) && w.visible && !(flags & 0x0008u)) {
+      mark_paint_dirty_locked(w); redraw = true;
+    }
     client_size(w, cw, ch);
     NonClient n = nonclient_for(w.style, w.menu != 0);
     ox = w.x + n.frame;
@@ -983,6 +1004,8 @@ void s_set_window_pos(GuestCtx& c) {
   if (sized)
     enqueue(VirtualMessage{c.gpr[RCX], 0x0005 /*WM_SIZE*/, 0,
         (uint64_t)(uint16_t)cw | ((uint64_t)(uint16_t)ch << 16)});
+  if (redraw && !show)
+    enqueue(VirtualMessage{c.gpr[RCX], 0x000f /*WM_PAINT*/, 0, 0});
   if (hide)
     enqueue(VirtualMessage{c.gpr[RCX], 0x0018 /*WM_SHOWWINDOW*/, 0, 0});
   if (show) {

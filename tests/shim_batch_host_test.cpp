@@ -477,22 +477,19 @@ int main() {
   CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 1);
   CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 0);
   call(K32, "LeaveCriticalSection", CS3);
-  // N wakes before any waiter = N pending job wakes, not 1
-  // (waiter26 stall: token cap collapsed job-enqueue wakes, one
-  // worker woke and the rest parked with jobs queued).
+  // Pending tokens cap at max(waiters,1): unbounded accumulation
+  // left a token after a double Wake with one waiter, so the next
+  // sleep returned at once instead of timing out (this file:395),
+  // and the device stall was unchanged by accumulation.
   for (int i = 0; i < 5; i++) call(K32, "WakeConditionVariable", CV4);
   call(K32, "EnterCriticalSection", CS3);
-  for (int i = 0; i < 5; i++)
-    CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 1);
+  CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 1);
   CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 0);
   call(K32, "LeaveCriticalSection", CS3);
-  // WakeAll must not discard pending tokens either.
   call(K32, "WakeConditionVariable", CV4);
-  call(K32, "WakeConditionVariable", CV4);
-  call(K32, "WakeAllConditionVariable", CV4);  // +1, total 3
+  call(K32, "WakeAllConditionVariable", CV4);
   call(K32, "EnterCriticalSection", CS3);
-  for (int i = 0; i < 3; i++)
-    CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 1);
+  CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 1);
   CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 0);
   call(K32, "LeaveCriticalSection", CS3);
   // PulseEvent tokens accumulate the same way.

@@ -127,12 +127,27 @@ static void s_sleep(GuestCtx& c) {
     // guest tid) rate-limited so the next log identifies the loop
     // instead of just "Sleep". Park 1ms every 64 spins (was 256) so
     // the worker that sets the flag gets CPU on 8 cores.
-    if (spins == 1 || spins % 1000000 == 0) {
+    if (spins == 1 || spins == 10000 || spins == 100000 ||
+        spins % 1000000 == 0) {
+      // Parked pollers only reach ~250 Sleep(0)/s, so the old
+      // 1M-only repeat never fired on device (count=1 forever).
+      // Log the guest return-address chain from the stack so the
+      // next stall log names who polls which flag, not just ret.
       uint64_t ret = 0; guest_read(c, c.gpr[RSP], ret);
+      char chain[256] = {0}; size_t at = 0; int found = 0;
+      for (uint64_t off = 0; off < 0x400 && found < 8; off += 8) {
+        uint64_t v = 0;
+        if (!guest_read(c, c.gpr[RSP] + off, v)) break;
+        if (v < 0x140001000ull || v >= 0x144600000ull) continue;
+        at += (size_t)std::snprintf(chain + at, sizeof(chain) - at,
+                                    "%s0x%llx", found ? "," : "",
+                                    (unsigned long long)v);
+        found++;
+      }
       std::fprintf(stderr,
-          "checkpoint sleep_spin count=%llu tid=%u ret=0x%llx\n",
+          "checkpoint sleep_spin count=%llu tid=%u ret=0x%llx chain=%s\n",
           (unsigned long long)spins, guest_current_tid(),
-          (unsigned long long)ret);
+          (unsigned long long)ret, chain);
     }
     // Dead-stall log 2026-12-28 15:42: two guest workers spun
     // Sleep(0) 43M times each (~1M/s, priority above-normal) while
@@ -1551,7 +1566,16 @@ static void s_condvar_wake(GuestCtx& c) {
     // waiter26: 10 SleepConditionVariableCS workers parked, every
     // producer parked, presents=3). Each wake is one job, so each
     // wake is one token, capped only against a wake storm.
-    if (o->cv_tokens < 1024) o->cv_tokens++;
+    // Cap pending tokens at the waiter count (min 1 for
+    // wake-before-sleep): unbounded accumulation left a token
+    // after a double Wake with one waiter, so the NEXT sleep
+    // returned immediately instead of timing out (host test
+    // shim_batch:395, reproduced locally 2026-12-28; device stall
+    // was unchanged by accumulation, so it was not the root).
+    // A guest checking its queue under the CS before sleeping
+    // needs only the one pending token to recheck.
+    if (o->cv_tokens < (o->cv_waiters ? o->cv_waiters : 1))
+      o->cv_tokens++;
     tokens = o->cv_tokens; waiters = o->cv_waiters;
   }
   o->cv.notify_one();
@@ -1571,8 +1595,7 @@ static void s_condvar_wake_all(GuestCtx& c) {
     std::lock_guard<std::mutex> g(o->m);
     // Accumulate, never overwrite: WakeAll used to reset tokens to
     // the current waiter count, discarding pending job wakes.
-    o->cv_tokens += o->cv_waiters ? o->cv_waiters : 1;
-    if (o->cv_tokens > 1024) o->cv_tokens = 1024;
+    o->cv_tokens = o->cv_waiters ? o->cv_waiters : 1;
     tokens = o->cv_tokens; waiters = o->cv_waiters;
   }
   o->cv.notify_all();

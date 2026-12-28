@@ -1219,11 +1219,15 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
       std::fprintf(stderr, "checkpoint dxvk_bridge Present count=%llu\n",
                    (unsigned long long)dx11_present_count());
   } else if (kind == kSwapChain &&
-             (slot == 10 || slot == 13 || slot == 14)) {
-    // SetFullscreenState / ResizeBuffers / ResizeTarget (bridge).
+             (slot == 10 || slot == 13 || slot == 14 || slot == 39)) {
+    // SetFullscreenState / ResizeBuffers / ResizeTarget /
+    // ResizeBuffers1 (bridge). Slot 39 was missing: a guest
+    // resizing via IDXGISwapChain3::ResizeBuffers1 got no WM_SIZE
+    // producer message (fake path already posted it).
     post_swapchain_window_message(c, self,
         slot == 10 ? "SetFullscreenState" :
-        slot == 13 ? "ResizeBuffers" : "ResizeTarget");
+        slot == 13 ? "ResizeBuffers" :
+        slot == 39 ? "ResizeBuffers1" : "ResizeTarget");
   } else if (kind == kSwapChain && slot == 9) {
     milestone_note("getbuffer");
   } else if (kind == kFactory &&
