@@ -556,8 +556,8 @@ int main() {
   CHECK(call(K,"WaitForMultipleObjectsEx",2,G,0,0)==1);
   CHECK(call(K,"WaitForMultipleObjectsEx",2,G,1,0)==0x102);
   // DuplicateHandle shares event state
-  stack(0,F); stack(1,0); stack(2,0); stack(3,2);
-  CHECK(call(K,"DuplicateHandle",~0ull,ev1,~0ull,0)==1);
+  stack(0,0); stack(1,0); stack(2,2);  // access, inherit, options
+  CHECK(call(K,"DuplicateHandle",~0ull,ev1,~0ull,F)==1);  // out in R9
   uint64_t dup=0; guest_read(ctx,F,dup); CHECK(dup!=0 && dup!=ev1);
   CHECK(call(K,"SetEvent",dup)==1);
   CHECK(call(K,"WaitForSingleObject",ev1,0)==0);
@@ -889,18 +889,18 @@ int main() {
       // MsgWait wakes on a signaled handle, not only messages
       uint64_t mev = call(K, "CreateEventW", 0, 0, 1, 0);
       guest_write(ctx, H, mev);
-      stack(0, 1000); stack(1, 0x4ff);      // timeout, mask
+      stack(0, 0x4ff);                      // mask; timeout in R9
       CHECK(call("user32.dll", "MsgWaitForMultipleObjects",
-                 1, H, 0) == 0);
+                 1, H, 0, 1000) == 0);
       uint64_t mev2 = call(K, "CreateEventW", 0, 0, 0, 0);
       guest_write(ctx, H, mev2);
-      stack(0, 30); stack(1, 0x4ff);
+      stack(0, 0x4ff);
       CHECK(call("user32.dll", "MsgWaitForMultipleObjects",
-                 1, H, 0) == 258);           // WAIT_TIMEOUT
+                 1, H, 0, 30) == 258);       // WAIT_TIMEOUT
       guest_write(ctx, H, (uint64_t)0xdead);
-      stack(0, 30); stack(1, 0x4ff);
+      stack(0, 0x4ff);
       CHECK(call("user32.dll", "MsgWaitForMultipleObjects",
-                 1, H, 0) == 0xffffffffull); // WAIT_FAILED
+                 1, H, 0, 30) == 0xffffffffull); // WAIT_FAILED
     }
     // IDXGIFactory1-7 + EnumAdapterByGpuPreference / CheckFeatureSupport
     CHECK(qi_ok(factory, {0x25483823,0xcd46,0x4c7d,{0x86,0xca,0x47,0xaa,0x95,0xb8,0x37,0xbd}}));

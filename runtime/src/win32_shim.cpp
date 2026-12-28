@@ -1781,9 +1781,13 @@ static void s_exit_code_process(GuestCtx& c) {
 static void wait_multiple_impl(GuestCtx& c, bool ex) {
   // (count, handles, waitAll, timeoutMs[, alertable])
   uint32_t count = (uint32_t)c.gpr[RCX];
-  uint32_t timeout = 0; guest_read(c, c.gpr[RSP] + 0x28, timeout);
+  // (count, handles, waitAll, timeoutMs[, alertable]): timeout is the
+  // 4th arg in R9, alertable the 5th on the stack. Reading timeout
+  // from the stack took the alertable/garbage slot, so a finite
+  // job-system wait could park INFINITE (presents=3 stall).
+  uint32_t timeout = (uint32_t)c.gpr[9];
   uint32_t alertable = 0;
-  if (ex) guest_read(c, c.gpr[RSP] + 0x30, alertable);
+  if (ex) guest_read(c, c.gpr[RSP] + 0x28, alertable);
   if (!count || count > 64 || !c.gpr[RDX]) {
     set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0xffffffffull; return;
   }
@@ -1893,7 +1897,7 @@ static void s_queue_user_apc(GuestCtx& c) {  // (fn, threadHandle, data)
 }
 static void s_duplicate_handle(GuestCtx& c) {
   // (srcProc, srcHandle, tgtProc, outHandle, access, inherit, options)
-  uint64_t out = 0; guest_read(c, c.gpr[RSP] + 0x28, out);
+  uint64_t out = c.gpr[9];  // 4th arg; stack holds access/inherit/options
   uint32_t options = 0; guest_read(c, c.gpr[RSP] + 0x38, options);
   auto o = sync_at(c.gpr[RDX], false);
   if (!o || !out) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return; }

@@ -834,8 +834,9 @@ void s_msg_wait(GuestCtx& c) {  // (count,handles,waitAll,timeout,mask)
   // INFINITE even when a waited event was signaled -- a loading
   // thread MsgWaiting on an IO/job event never woke.
   uint32_t count=(uint32_t)c.gpr[RCX];
-  uint64_t timeout=0,mask=0;
-  stack_arg(c,0x28,timeout); stack_arg(c,0x30,mask);
+  // (count,handles,waitAll,timeout,mask): timeout in R9, mask stack.
+  uint64_t timeout=(uint32_t)c.gpr[9],mask=0;
+  stack_arg(c,0x28,mask);
   const uint32_t tid=guest_current_tid();
   if (count > 63) { set_last_error(87); c.gpr[RAX]=0xffffffffull; return; }
   std::vector<uint64_t> handles;
