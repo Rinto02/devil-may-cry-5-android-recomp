@@ -645,3 +645,17 @@ proof pending: shader/present/title not claimed.
 - `link_entry.sh` now rebuilds runtime objects when a runtime header
   changes (it only compared .cpp times).
 - CI: one workflow, one APK. Status moved to `docs/STATUS.md`.
+
+## 2026-12-28 The "Wwise Term gate" was DirectInput
+
+- `0x1427feae0` calls slot 4 of `[0x147e67860+0x68]` with
+  (0, callback, 0, 1): `IDirectInput8::EnumDevices(ALL, cb, 0,
+  ATTACHEDONLY)`. It is the controller rescan, not an audio teardown.
+- Cause: `DirectInput8Create` returned E_NOTIMPL and nulled R8 (the
+  riid) instead of R9 (ppvOut). Now returns an IDirectInput8W with no
+  devices; controllers come through XInput. The dispatch guard stays
+  but no longer triggers.
+- APK run of 2026-12-28: swapchain created, Presents reached, then the
+  same loading stall as Termux (`reads=232` frozen, `draw=0`). This fix
+  is not claimed to solve the stall.
+

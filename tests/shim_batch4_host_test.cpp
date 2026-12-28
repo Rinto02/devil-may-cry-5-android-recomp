@@ -555,7 +555,22 @@ int main() {
   CHECK(call("mfplat.dll","MFCreateMediaType",B)==0x80004001ull);
   uint64_t out=1; guest_read(ctx,B,out); CHECK(out==0);
   guest_write(ctx,B,(uint64_t)0xdead);
-  CHECK(call("dinput8.dll","DirectInput8Create",0,0,0,B)==0x80004001ull);
+  guest_write(ctx,C,(uint64_t)0x1122334455667788ull);  // riid in R8
+  CHECK(call("dinput8.dll","DirectInput8Create",0,0x800,C,B)==0);
+  { uint64_t di=0, iid=0, vt=0, fn3=0, fn4=0;
+    guest_read(ctx,C,iid); CHECK(iid==0x1122334455667788ull);  // untouched
+    guest_read(ctx,B,di); CHECK(di!=0);
+    guest_read(ctx,di,vt); guest_read(ctx,vt+3*8,fn3); guest_read(ctx,vt+4*8,fn4);
+    GuestFn en=find_guest_fn(fn4), cd=find_guest_fn(fn3);
+    CHECK(en && cd);
+    if (en && cd) {
+      ctx.gpr[RCX]=di; ctx.gpr[RDX]=0; ctx.gpr[8]=0x1427fc810ull; ctx.gpr[9]=0;
+      en(ctx); CHECK(ctx.gpr[RAX]==0);  // DI_OK, no callback
+      guest_write(ctx,D,(uint64_t)0xdead);
+      ctx.gpr[RCX]=di; ctx.gpr[RDX]=C; ctx.gpr[8]=D;
+      cd(ctx); CHECK(ctx.gpr[RAX]==0x80040154ull);
+      guest_read(ctx,D,iid); CHECK(iid==0);
+    } }
   stack(0,B); stack(1,B);
   guest_write(ctx,B,(uint64_t)0xdead);
   CHECK(call("ole32.dll","CoCreateInstance",A,0,1,C)==0x80040154ull);

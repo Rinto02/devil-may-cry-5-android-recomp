@@ -2508,7 +2508,6 @@ void s_mf_create_attributes(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[RDX]); }
 void s_mf_create_media_type(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[RCX]); }
 void s_mf_create_bytestream(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[8]); }
 void s_mf_create_source_reader(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[8]); }
-void s_dinput_create(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[8]); }
 void s_d3d12_serialize(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[8]); }
 void s_d3d12_create_device(GuestCtx& c) {
   // Honest DXGI_ERROR_UNSUPPORTED so the guest picks its DX11 path;
@@ -2560,6 +2559,7 @@ AGUID(kIidStreamVolume,0x93014887,0x242D,0x4068,0x8A,0x15,0xCF,0x5E,0x93,0xB9,0x
 AGUID(kIidSessionControl2,0xBFB7FF88,0x7239,0x4FC9,0x8F,0xA2,0x07,0xC9,0x50,0xBE,0x9C,0x6D);
 AGUID(kClsidDirectSound8,0x3901CC3F,0x84B5,0x4FA4,0xBA,0x35,0xAA,0x81,0x72,0xB8,0xA0,0x9B);
 AGUID(kIidDirectSound8,0xC50A7E93,0xF395,0x4834,0x9E,0xFA,0x9D,0x58,0x66,0xB4,0x3D,0x03);
+AGUID(kIidDirectInput8W,0xBF798031,0x483A,0x4DA2,0xAA,0x99,0x5D,0x64,0xED,0x36,0x97,0x00);
 AGUID(kIidActivateOp,0x72A22D78,0xCDE4,0x431F,0xB8,0xCC,0x84,0x3A,0x70,0xF0,0x6D,0x8D);
 AGUID(kIidClassFactory,0x00000001,0x0000,0x0000,0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46);
 // WMI: device grep proved the only CoCreateInstance is WbemLocator
@@ -2583,7 +2583,7 @@ enum AKind : uint32_t { kADead=0, kAEnum, kAColl, kADevice, kAClient,
   kARender, kACapture, kAPropStore, kAClock, kASimpleVol, kASession,
   kAEndpointVol, kAXAudio2, kAXSource, kAXMaster, kAXSubmix, kADSound, kADSBuffer,
   kAWbemLocator, kAWbemServices, kAWbemEnum, kAWbemObject, kAWbemContext, kAWbemSink,
-  kAActivateOp, kAClassFactory, kAEndpoint };
+  kAActivateOp, kAClassFactory, kAEndpoint, kADInput };
 constexpr uint64_t kAudioComBase = 0x7FF180000000ull;  // in 7FF1..7FF3 routable range, clear of DX slots
 constexpr int kASlots = 64;
 std::atomic<uint64_t> g_audio_frames_submitted{0};
@@ -2683,6 +2683,17 @@ bool awrite_out(GuestCtx& c, uint64_t at, uint64_t v, const char* what) {
   }
   return guest_write(c, at, v);
 }
+// DirectInput8Create(hinst, version, riid, ppvOut=R9, outer). The old stub
+// nulled R8 (riid) and failed, so the game's controller manager kept a null
+// IDirectInput8 and faulted in EnumDevices (first misread as a Wwise gate).
+void s_dinput_create(GuestCtx& c) {
+  uint64_t o = amake(c, kADInput);
+  if (!o || !awrite_out(c, c.gpr[9], o, "DirectInput8Create ppv")) {
+    ret(c, 0x80070057ull); return;
+  }
+  std::fprintf(stderr, "checkpoint dinput DirectInput8Create ok devices=0\n");
+  ret(c, 0);
+}
 const AGuid* akind_iid(AKind k) {
   switch (k) {
     case kAEnum: return &kIidMMDeviceEnum;
@@ -2707,6 +2718,7 @@ const AGuid* akind_iid(AKind k) {
     case kAActivateOp: return &kIidActivateOp;
     case kAClassFactory: return &kIidClassFactory;
     case kAEndpoint: return &kIidIMMEndpoint;
+    case kADInput: return &kIidDirectInput8W;
     default: return &kIidUnknownA;
   }
 }
@@ -3109,7 +3121,7 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
   {
     static std::map<uint32_t, int> seen;
     uint32_t key = (kind << 16) | (uint32_t)slot;
-    if (kind >= kAWbemLocator) {
+    if (kind >= kAWbemLocator && kind != kADInput) {
       g_ac.wbem_com++;
       g_ac.wbem_last = kind * 100 + (uint32_t)slot;
       std::fprintf(stderr, "checkpoint wbem com kind=%u slot=%d name=%s self=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx s0=0x%llx s1=0x%llx\n",
@@ -3804,6 +3816,16 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
       if (slot >= 4 && slot <= 21) { ret(c, 0); return; }  // voice fx/volume/matrix
       break;
     }
+    case kADInput:
+      // IDirectInput8W with no attached devices; controllers come via XInput.
+      if (slot == 3) {  // CreateDevice(rguid, ppDevice, outer)
+        if (c.gpr[8]) awrite_out(c, c.gpr[8], 0, "DInput CreateDevice pp");
+        ret(c, 0x80040154ull); return; }  // DIERR_DEVICENOTREG
+      if (slot == 4) { ret(c, 0); return; }  // EnumDevices: none
+      if (slot == 5) { ret(c, 1); return; }  // DI_NOTATTACHED
+      if (slot == 6 || slot == 7) { ret(c, 0); return; }
+      if (slot == 8) { ret(c, 0x80040154ull); return; }  // FindDevice
+      break;
     case kADSound:
       if (slot == 3) return make_out(kADSBuffer, c.gpr[8], "CreateSoundBuffer pp");
       if (slot >= 4 && slot <= 11) { ret(c, 0); return; }  // caps/coop/init
