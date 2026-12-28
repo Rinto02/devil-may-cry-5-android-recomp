@@ -16,6 +16,43 @@ if [ ! -d "$WORK/dxvk" ]; then
   # APKs only package unversioned lib*.so names.
   sed -i 's/"libSDL3.so.0"/"libSDL3.so"/' "$WORK/dxvk/src/wsi/sdl3/wsi_platform_sdl3.cpp"
 fi
+# Android rotation: DXVK hardcodes preTransform=IDENTITY, the panel's
+# currentTransform is ROTATE_90 (natural portrait, landscape app), so
+# every vkQueuePresentKHR returns VK_SUBOPTIMAL_KHR and the presenter
+# recreated the swapchain per Present (28,687x in run_1_i61j, log
+# 18MB). SUBOPTIMAL images are still presentable and recreation with
+# the same IDENTITY preTransform can never fix it; treat SUBOPTIMAL
+# as success (compositor still applies the transform), recreate only
+# on real errors (OUT_OF_DATE etc). Zlib DXVK, patch ours.
+python3 - "$WORK/dxvk/src/dxvk/dxvk_presenter.cpp" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+if "dmc5rt-suboptimal" not in s:
+    a = """    // This is a normal occurence, but may be useful for
+    // debugging purposes in case WSI goes wrong somehow.
+    if (m_acquireStatus != VK_SUCCESS && m_swapchain)"""
+    b = """    // dmc5rt-suboptimal: acquired image is valid, do not recreate.
+    if (m_acquireStatus == VK_SUBOPTIMAL_KHR)
+      m_acquireStatus = VK_SUCCESS;
+    if (m_acquireStatus != VK_SUCCESS && m_swapchain)"""
+    assert a in s; s = s.replace(a, b)
+    a = """    if (status != VK_SUCCESS) {
+      Logger::info(str::format("Presenter: Got ", status, ", recreating swapchain"));
+
+      m_dirtySwapchain = true;
+    }"""
+    b = """    if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR) {
+      Logger::info(str::format("Presenter: Got ", status, ", recreating swapchain"));
+
+      m_dirtySwapchain = true;
+    }"""
+    assert a in s; s = s.replace(a, b)
+    a = "    if (status == VK_SUCCESS) {\n      PresenterSync& nextSync"
+    b = "    if (status == VK_SUCCESS || status == VK_SUBOPTIMAL_KHR) {\n      PresenterSync& nextSync"
+    assert a in s; s = s.replace(a, b)
+    open(p, "w").write(s)
+print("dxvk presenter suboptimal patch ok")
+PY
 # SDL3 headers only: the library itself is replaced by shim/sdl3_shim.c.
 [ -d "$WORK/SDL" ] || git clone -q --depth 1 -b "$SDL_TAG" https://github.com/libsdl-org/SDL "$WORK/SDL"
 cat > "$WORK/pc/sdl3.pc" <<PC

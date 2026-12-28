@@ -683,8 +683,27 @@ int main() {
     guest_write(ctx, cbvt, (uint64_t)0x140009200ull);      // OnProcessingPassStart
     guest_write(ctx, cbvt + 8, (uint64_t)0x140009200ull);  // OnProcessingPassEnd
     CHECK(com_call(xa,3,cbobj)==0);  // RegisterForCallbacks
+    // Voice pass callback (run_1_i61j: engine pump fired, voice
+    // callback never did, Submit=0, sink recreated 85x):
+    // OnVoiceProcessingPassStart(BytesRequired=3840) must fire
+    // for a started source voice.
+    static uint32_t voice_passes = 0; static uint64_t voice_bytes = 0;
+    register_guest_fn(0x140009300ull, [](GuestCtx& c){
+      voice_passes++; voice_bytes = c.gpr[RDX]; });
+    uint64_t vcbobj = 0x9800, vcbvt = 0x9900;  // not PP/BUF scratch
+    guest_write(ctx, vcbobj, vcbvt);
+    guest_write(ctx, vcbvt, (uint64_t)0x140009300ull);
+    guest_write(ctx, vcbvt + 8, (uint64_t)0x140009300ull);
+    stack(1, vcbobj);
+    guest_write(ctx,PP,(uint64_t)0);
+    CHECK(com_call(xa,5,PP,mix,0)==0);  // CreateSourceVoice w/ cb
+    uint64_t vsource=0; guest_read(ctx,PP,vsource); CHECK(vsource!=0);
+    CHECK(com_call(vsource,19)==0);  // Start
     std::this_thread::sleep_for(std::chrono::milliseconds(65));
     CHECK(passes >= 4);
+    CHECK(voice_passes >= 4);
+    CHECK(voice_bytes == 3840 || voice_bytes == 0);  // start/end alternate
+    CHECK(com_call(vsource,18)==0);  // DestroyVoice unregisters
     CHECK(com_call(xa,4,cbobj)==0);  // UnregisterForCallbacks
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
     uint32_t stopped = passes;

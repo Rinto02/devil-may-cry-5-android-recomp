@@ -2841,6 +2841,34 @@ std::map<uint64_t, std::shared_ptr<std::atomic<bool>>>& xaudio_pumps() {
   static std::map<uint64_t, std::shared_ptr<std::atomic<bool>>> m;
   return m;
 }
+// Source voices registered for OnVoiceProcessingPassStart/End.
+// run_1_i61j (353,994 lines): engine pump fired (passes log only
+// prints 1 and every 600th, sink cycle ~3.4s = ~340 passes, so
+// passes=1 never proved it stopped), yet SubmitSourceBuffer was
+// 0 and the sink recreated 85x. Real XAudio2 also fires the
+// *voice* callback every quantum: OnVoiceProcessingPassStart(
+// BytesRequired) is the refill signal (engine callback takes no
+// argument; a2=0 there was correct, not the bug). Nothing fired
+// the voice callback, so Wwise never submitted.
+struct XVoice { uint64_t engine, voice, cb; uint32_t ch, rate, bits; };
+std::mutex& xvoice_mu() { static std::mutex m; return m; }
+std::vector<XVoice>& xvoices() { static std::vector<XVoice> v; return v; }
+std::atomic<uint64_t>& xaudio_samples_clock() {
+  static std::atomic<uint64_t> n{0}; return n;
+}
+void xvoice_register(uint64_t engine, uint64_t voice, uint64_t cb,
+                     uint32_t ch, uint32_t rate, uint32_t bits) {
+  if (!cb) return;
+  std::lock_guard<std::mutex> l(xvoice_mu());
+  for (auto& v : xvoices()) if (v.voice == voice) { v = {engine, voice, cb, ch, rate, bits}; return; }
+  xvoices().push_back({engine, voice, cb, ch, rate, bits});
+}
+void xvoice_unregister(uint64_t voice) {
+  std::lock_guard<std::mutex> l(xvoice_mu());
+  auto& v = xvoices();
+  v.erase(std::remove_if(v.begin(), v.end(),
+          [&](const XVoice& x) { return x.voice == voice; }), v.end());
+}
 void xaudio_pump_stop(uint64_t obj) {
   std::lock_guard<std::mutex> l(g_mu);
   auto it = xaudio_pumps().find(obj);
@@ -2853,16 +2881,37 @@ void xaudio_pump_start(GuestCtx& c, uint64_t obj, uint64_t cb) {
   auto run = std::make_shared<std::atomic<bool>>(true);
   xaudio_pumps()[obj] = run;
   GuestCtx pc = c;
-  std::thread([run, pc, cb]() mutable {
+  std::thread([run, pc, cb, obj]() mutable {
     uint64_t passes = 0;
     while (run->load()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       if (!run->load()) break;
       call_guest_com(pc, cb, 0, 0, 0, 0, "xaudio2_engine");  // OnProcessingPassStart
+      // Voice pass callbacks: BytesRequired = one 10ms quantum
+      // (480 frames @48k x ch x bytes; 3840 for 2ch float32).
+      std::vector<XVoice> voices;
+      { std::lock_guard<std::mutex> l(xvoice_mu());
+        for (auto& v : xvoices()) if (v.engine == obj) voices.push_back(v); }
+      bool any_started = false;
+      for (auto& v : voices) {
+        uint32_t started = 0, kind = 0;
+        guest_read(pc, v.voice + 36, started);
+        guest_read(pc, v.voice + 12, kind);
+        if (!started || kind == kADead) continue;
+        any_started = true;
+        uint32_t frames = v.rate ? v.rate / 100 : 480;
+        uint32_t bytes = frames * (v.ch ? v.ch : 2) * ((v.bits ? v.bits : 32) / 8);
+        if (passes == 0)
+          std::fprintf(stderr, "checkpoint xaudio2 voice_pump cb=0x%llx bytes_required=%u frames=%u\n",
+                       (unsigned long long)v.cb, bytes, frames);
+        call_guest_com(pc, v.cb, 0, bytes, 0, 0, "xaudio2_voice");  // OnVoiceProcessingPassStart
+        call_guest_com(pc, v.cb, 1, 0, 0, 0, "xaudio2_voice");      // OnVoiceProcessingPassEnd
+      }
+      if (any_started) xaudio_samples_clock() += 480;
       call_guest_com(pc, cb, 1, 0, 0, 0, "xaudio2_engine");  // OnProcessingPassEnd
-      if (++passes == 1 || passes % 600 == 0)
-        std::fprintf(stderr, "checkpoint xaudio2 engine_pump passes=%llu cb=0x%llx\n",
-                     (unsigned long long)passes, (unsigned long long)cb);
+      if (++passes == 1 || passes % 100 == 0)
+        std::fprintf(stderr, "checkpoint xaudio2 engine_pump passes=%llu cb=0x%llx voices=%zu\n",
+                     (unsigned long long)passes, (unsigned long long)cb, voices.size());
     }
   }).detach();
   std::fprintf(stderr, "checkpoint xaudio2 engine_pump start obj=0x%llx cb=0x%llx period_ms=10\n",
@@ -2971,8 +3020,9 @@ bool call_guest_com(GuestCtx& c, uint64_t obj, int slot,
     return false;
   }
   { static std::atomic<int> engine_logs{0};
-    if (std::strcmp(tag, "xaudio2_engine") != 0 ||
-        engine_logs.fetch_add(1) < 4)
+    if ((std::strcmp(tag, "xaudio2_engine") != 0 &&
+         std::strcmp(tag, "xaudio2_voice") != 0) ||
+        engine_logs.fetch_add(1) < 8)
       std::fprintf(stderr, "checkpoint %s sink call obj=0x%llx slot=%d fn=0x%llx a2=0x%llx a3=0x%llx\n",
                    tag, (unsigned long long)obj, slot, (unsigned long long)fn,
                    (unsigned long long)a2, (unsigned long long)a3); }
@@ -3734,6 +3784,7 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
         // never stored before, so OnBufferEnd never fired and a
         // refill-on-callback producer parked forever.
         guest_write(c, o + 80, sarg(c, 1));
+        xvoice_register(self, o, sarg(c, 1), ch, rate, bits);
         std::fprintf(stderr, "checkpoint xaudio2 CreateSourceVoice ch=%u rate=%u bits=%u float=%u cb=0x%llx\n",
                      afield(c, o, 16), afield(c, o, 20), afield(c, o, 24), afield(c, o, 28),
                      (unsigned long long)sarg(c, 1));
@@ -3823,6 +3874,7 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
       if (slot == 13) { guest_write(c, c.gpr[RDX], afield(c, self, 64) ? afield(c, self, 64) : 0x3f800000u); ret(c, 0); return; }  // GetVolume
       if (slot == 18) {  // DestroyVoice(void): voice gone, no Release
         std::fprintf(stderr, "checkpoint xaudio2 DestroyVoice kind=%u\n", kind);
+        xvoice_unregister(self);
         aset(c, self, 12, kADead); ret(c, 0); return;
       }
       if (slot == 19 && kind == kAXMaster) { guest_write(c, c.gpr[RDX], (uint32_t)0x3); ret(c, 0); return; }  // GetChannelMask
@@ -3865,7 +3917,10 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
         if (slot == 25) {  // GetState(pState, flags)
           if (guest_range(c, c.gpr[RDX], 24)) {
             std::memset(guest_ptr(c, c.gpr[RDX]), 0, 24);
-            guest_write(c, c.gpr[RDX] + 16, g_audio_frames_submitted.load());
+            uint64_t played = g_audio_frames_submitted.load();
+            uint64_t clocked = xaudio_samples_clock().load();
+            if (clocked > played) played = clocked;
+            guest_write(c, c.gpr[RDX] + 16, played);
           }
           ret(c, 0); return;
         }
