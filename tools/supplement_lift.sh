@@ -219,6 +219,34 @@ if _latest is None:
             _latest = _toks[-1]
 if _latest is not None:
     targets.add(int(_latest, 16))
+    # Switch-case batch (device 2026-12-28): latest FATAL was a
+    # jump-table case (0x14438a934) in the same Wwise function as
+    # the previous crash (0x14438aabc). Lifting only the latest
+    # case = one crash per case. Expand to EVERY jump-table entry
+    # (qword VA / dword RVA in non-exec sections) pointing into
+    # the containing function, plus address-taken constants in
+    # generated C inside that range, all in this one pass -- even
+    # if the latest itself is already defined.
+    _tool = os.path.join(os.environ.get('ROOT', '.'), 'tools',
+                         'switch_case_targets.py')
+    if os.path.exists(_tool):
+        _r = subprocess.run(['python3', _tool, exe, _latest],
+                            capture_output=True, text=True)
+        _fn = None; _cases = 0
+        for _line in _r.stdout.splitlines():
+            if _line.startswith('# fn '):
+                _p = _line.split()
+                _fn = (int(_p[2], 16), int(_p[3], 16))
+            elif _line.startswith('0x'):
+                _v = int(_line, 16)
+                if _v not in targets:
+                    targets.add(_v); _cases += 1
+        if _fn:
+            for _v in consts:
+                if _fn[0] < _v < _fn[1] and _v not in targets:
+                    targets.add(_v); _cases += 1
+            print('supp switch_batch fn=0x%x-0x%x cases_added=%d'
+                  % (_fn[0], _fn[1], _cases))
 defined = set()
 for of in sorted(glob.glob(os.path.join(out, 'obj', '*.o'))):
     st = os.stat(of)

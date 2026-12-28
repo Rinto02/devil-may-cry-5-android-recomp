@@ -254,3 +254,36 @@ LIFT_OUT="$TMP6" PCRECOMP_DIR="$TMP6/pcrecomp" APP_LOG="$TMP6/app/run.log" \
 grep -q 'mid_function=1' "$TMP6/out.txt"
 nm -g --defined-only "$TMP6"/obj/supp-*.o | grep -qi 'L_000144491d82'
 echo "supplement app-log harvest mock OK"
+
+# Switch-case batch (device 2026-12-28): latest FATAL is one jump-table
+# case; sibling cases in the same containing function must lift in the
+# SAME pass, not one crash per case. Jump table = dword RVAs in .rdata.
+TMP7=$(mktemp -d); trap 'rm -rf "$TMP" "$TMP2" "$TMP3" "$TMP4" "$TMP5" "$TMP6" "$TMP7"' EXIT
+mkdir -p "$TMP7/obj" "$TMP7/generated" "$TMP7/pcrecomp/tools/lift" \
+  "$TMP7/pcrecomp/runtime/recomp64_cpu" "$TMP7/app"
+cp "$TMP/pcrecomp/runtime/recomp64_cpu/cpu64.h" \
+   "$TMP7/pcrecomp/runtime/recomp64_cpu/"
+cp "$TMP/pcrecomp/tools/lift/lift64_cpu.py" "$TMP7/pcrecomp/tools/lift/"
+cp "$TMP6/generated/chunk-0000.c" "$TMP7/generated/"
+cp "$TMP6/funcs.txt" "$TMP7/"
+cc -c -O0 -fPIC "$TMP7/generated/chunk-0000.c" -o "$TMP7/obj/chunk-0000.o"
+python3 - "$TMP3/fake.exe" "$TMP7/fake.exe" <<'PY'
+import struct, sys
+data = bytearray(open(sys.argv[1], 'rb').read())
+# .rdata jump table at file 0x1100: three case RVAs inside the fn
+# (0x4491d40..0x4491e40) + one outside (must be ignored).
+struct.pack_into('<IIII', data, 0x1100,
+                 0x4491d82, 0x4491d90, 0x4491da0, 0x4492000)
+open(sys.argv[2], 'wb').write(data)
+PY
+printf 'checkpoint FATAL unresolved dispatch_jmp target=0x144491d82 name=L_000144491d82\n' \
+  > "$TMP7/app/run.log"
+LIFT_OUT="$TMP7" PCRECOMP_DIR="$TMP7/pcrecomp" APP_LOG="$TMP7/app/run.log" \
+  bash tools/supplement_lift.sh "$TMP7/fake.exe" > "$TMP7/out.txt" 2>&1 || \
+  { cat "$TMP7/out.txt"; exit 1; }
+grep -q 'switch_batch' "$TMP7/out.txt" || { cat "$TMP7/out.txt"; exit 1; }
+for sym in L_000144491d82 L_000144491d90 L_000144491da0; do
+  nm -g --defined-only "$TMP7"/obj/supp-*.o | grep -qi "$sym" || \
+    { echo "FAIL switch batch missing $sym"; cat "$TMP7/out.txt"; exit 1; }
+done
+echo "supplement switch-batch mock OK"

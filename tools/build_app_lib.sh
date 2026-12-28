@@ -69,6 +69,23 @@ with open(harv, 'w') as f:
 if latest:
     print('app_lib: harvested latest unresolved target: ' + latest)
 PY
+    # Switch-case batch: expand the latest FATAL to every jump-table
+    # case in its containing function (see switch_case_targets.py),
+    # so sibling cases lift in THIS rebuild instead of crashing one
+    # per run. Needs the exe; without it only the latest gates (and
+    # FAILs below if undefined, as before).
+    EXE_PATH="${EXE:-${GAME_DIR:-/sdcard/Download/Maglev/DevilMayCry5}/DevilMayCry5.exe}"
+    if [ -s "$OUT/unresolved-targets.txt" ] && [ -f "$EXE_PATH" ]; then
+      python3 "$ROOT/tools/switch_case_targets.py" "$EXE_PATH" \
+          "$(cat "$OUT/unresolved-targets.txt")" \
+        | grep '^0x' > "$OUT/unresolved-targets.txt.tmp" || true
+      if [ -s "$OUT/unresolved-targets.txt.tmp" ]; then
+        mv "$OUT/unresolved-targets.txt.tmp" "$OUT/unresolved-targets.txt"
+        echo "app_lib: switch-case batch targets: $(wc -l < "$OUT/unresolved-targets.txt") (all cases in containing function)"
+      else
+        rm -f "$OUT/unresolved-targets.txt.tmp"
+      fi
+    fi
     if [ -s "$OUT/unresolved-targets.txt" ]; then
       # Defined check via herestring, NOT `printf | grep -q`: with
       # 513k defined symbols printf fills the pipe, grep -q exits on

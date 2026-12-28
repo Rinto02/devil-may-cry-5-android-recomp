@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Expand a mid-function dispatch target to every sibling switch case.
+
+Device 2026-12-28: Wwise event switch dispatched to 0x14438aabc
+(lifted as a tail alias), next run to 0x14438a934 -- same containing
+function, another jump-table case. Harvesting only the latest FATAL
+target means one crash + lib rebuild per case. Given the seed target
+and the owner's exe, find its containing .pdata function and scan
+non-exec sections for jump-table entries pointing into that function:
+qword VAs and dword RVAs (MSVC/LLVM jump tables store RVA dwords).
+Every hit is a case entry that must be lifted in the same batch.
+
+Usage: switch_case_targets.py <exe> <seed-va> [seed-va...]
+Output: first line "# fn <start> <end>" per seed with a containing
+function, then one hex target per line (sorted, deduped).
+"""
+import struct
+import sys
+
+
+def parse_pe(data):
+    nt = struct.unpack_from('<I', data, 0x3c)[0]
+    coff = nt + 4
+    nsec = struct.unpack_from('<H', data, coff + 2)[0]
+    opt = coff + 20
+    opt_size = struct.unpack_from('<H', data, coff + 16)[0]
+    base = struct.unpack_from('<Q', data, opt + 24)[0]
+    secs = []
+    for i in range(nsec):
+        s = opt + opt_size + i * 40
+        vs, va, rs, rp = struct.unpack_from('<IIII', data, s + 8)
+        chars = struct.unpack_from('<I', data, s + 36)[0]
+        secs.append((va, vs, rp, rs, chars))
+
+    def rva_off(rva):
+        for va, vs, rp, rs, _ch in secs:
+            if va <= rva < va + max(vs, rs):
+                return rp + (rva - va)
+        return None
+
+    exc_rva, exc_sz = struct.unpack_from('<II', data, opt + 112 + 3 * 8)
+    sizes = {}
+    o = rva_off(exc_rva)
+    if o is not None:
+        for i in range(exc_sz // 12):
+            b, e, _u = struct.unpack_from('<III', data, o + 12 * i)
+            if b and e > b:
+                sizes[base + b] = e - b
+    return base, secs, sizes
+
+
+def containing(sizes, seed):
+    starts = sorted(sizes)
+    import bisect
+    i = bisect.bisect_right(starts, seed) - 1
+    if i >= 0:
+        b = starts[i]
+        if b <= seed < b + sizes[b]:
+            return b, b + sizes[b]
+    return None
+
+
+def case_targets(data, base, secs, lo, hi):
+    hits = set()
+    for va, vs, rp, rs, ch in secs:
+        if ch & 0x20000000 or not rs:  # skip exec sections
+            continue
+        blob = data[rp:rp + rs]
+        for off in range(0, len(blob) - 7, 8):
+            v = struct.unpack_from('<Q', blob, off)[0]
+            if lo < v < hi:
+                hits.add(v)
+        for off in range(0, len(blob) - 3, 4):
+            v = base + struct.unpack_from('<I', blob, off)[0]
+            if lo < v < hi:
+                hits.add(v)
+    return hits
+
+
+def main(argv):
+    if len(argv) < 3:
+        print('usage: switch_case_targets.py <exe> <seed-va>...',
+              file=sys.stderr)
+        return 2
+    data = open(argv[1], 'rb').read()
+    base, secs, sizes = parse_pe(data)
+    out = set()
+    for arg in argv[2:]:
+        seed = int(arg, 16)
+        out.add(seed)
+        fn = containing(sizes, seed)
+        if fn:
+            lo, hi = fn
+            print('# fn 0x%x 0x%x' % (lo, hi))
+            out |= case_targets(data, base, secs, lo, hi)
+    for t in sorted(out):
+        print('0x%x' % t)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))
