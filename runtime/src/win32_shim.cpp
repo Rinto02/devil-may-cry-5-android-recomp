@@ -545,7 +545,7 @@ bool signal_event_impl(uint64_t handle) {
     // (wait_end signaled with no signal line, 2026-12-28 log).
     // 8192 lines is bounded and names caller tid/ret of the last
     // signal on every handle; beyond that every 1000th.
-    if (n <= 8192 || n % 1000 == 0)
+    if (n <= 512 || n % 1000 == 0)
       std::fprintf(stderr,
           "checkpoint signal_event handle=0x%llx count=%d "
           "handle_signals=%llu tid=%u ret=0x%llx\n",
@@ -634,7 +634,7 @@ static void wait_single_impl(GuestCtx& c, bool alertable) {
   { // Discriminator (trio 195/195/195, run_3): state+signals+consumed
     // at wait entry separates lost-latch from producer-stopped.
     static std::atomic<int> entry_logs{0};
-    if (entry_logs.fetch_add(1) < 4096) {
+    if (entry_logs.fetch_add(1) < 512) {
       std::lock_guard<std::mutex> g(o->m);
       std::fprintf(stderr,
           "checkpoint wait_entry handle=0x%llx kind=%d state=%d "
@@ -1675,7 +1675,7 @@ static void s_condvar_wake(GuestCtx& c) {
   diag_wait_event("WakeConditionVariable", c.gpr[RCX], "wake");
   static std::atomic<int> wake_logs{0};
   int n = wake_logs.fetch_add(1) + 1;
-  if (n <= 4096 || n % 1000 == 0)
+  if (n <= 64 || n % 1000 == 0)
     std::fprintf(stderr,
         "checkpoint condvar_wake cv=0x%llx tokens=%d waiters=%d count=%d "
         "tid=%u ret=0x%llx\n",

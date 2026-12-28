@@ -33,17 +33,34 @@ API bool SDL_GetClosestFullscreenDisplayMode(SDL_DisplayID d, int w, int h, floa
     (void)d; (void)w; (void)h; (void)r; (void)hd; *out = g_mode; return true; }
 API SDL_DisplayID SDL_GetDisplayForWindow(SDL_Window *w) { (void)w; return 1; }
 API SDL_WindowFlags SDL_GetWindowFlags(SDL_Window *w) { (void)w; return 0; }
+/* Guest display is 1920x1080 (DXGI mode list, window client and
+ * swapchain desc all agree); the physical surface is 2620x1215.
+ * Reporting the surface size here made DXVK build its presenter
+ * for 2620x1215 while the guest backbuffer stayed 1920x1080, so
+ * every vkQueuePresentKHR returned VK_SUBOPTIMAL_KHR and DXVK
+ * recreated the swapchain on every Present (123 recreations in
+ * the 2026-12-28 presents=120 device log). Track the guest size,
+ * report that, and pin the native buffers to it so the surface
+ * currentExtent matches the swapchain extent; the compositor
+ * scales to the panel. */
+static int g_win_w = 1920, g_win_h = 1080;
 API bool SDL_GetWindowSizeInPixels(SDL_Window *w, int *cx, int *cy) {
-#ifdef __ANDROID__
-    ANativeWindow *a = (ANativeWindow *)w;
-    if (cx) *cx = ANativeWindow_getWidth(a);
-    if (cy) *cy = ANativeWindow_getHeight(a);
-#else
-    (void)w; if (cx) *cx = 640; if (cy) *cy = 480;
-#endif
+    (void)w;
+    if (cx) *cx = g_win_w;
+    if (cy) *cy = g_win_h;
     return true;
 }
-API bool SDL_SetWindowSize(SDL_Window *w, int x, int y) { (void)w; (void)x; (void)y; return true; }
+API bool SDL_SetWindowSize(SDL_Window *w, int x, int y) {
+    if (x > 0 && y > 0) {
+        g_win_w = x; g_win_h = y;
+        g_mode.w = x; g_mode.h = y;
+#ifdef __ANDROID__
+        if (w) ANativeWindow_setBuffersGeometry((ANativeWindow *)w, x, y,
+                                                WINDOW_FORMAT_RGBA_8888);
+#endif
+    }
+    return true;
+}
 API bool SDL_SetWindowPosition(SDL_Window *w, int x, int y) { (void)w; (void)x; (void)y; return true; }
 API bool SDL_SetWindowFullscreen(SDL_Window *w, bool f) { (void)w; (void)f; return true; }
 API bool SDL_SetWindowFullscreenMode(SDL_Window *w, const SDL_DisplayMode *m) { (void)w; (void)m; return true; }

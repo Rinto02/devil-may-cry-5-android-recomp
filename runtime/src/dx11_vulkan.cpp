@@ -1288,6 +1288,13 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
     if (c && self) { uint64_t ev = 0; guest_read(*c, self + 224, ev);
       if (ev && !release_semaphore_handle(ev)) signal_event_handle(ev); }
     if (dx11_present_count() <= 3) milestone_note("present");
+    // Periodic summary: milestone lines used to stop at present=3,
+    // so the status line / exported log showed stale draw/shader
+    // counters while presents ran to 120 (2026-12-28 log; screen
+    // draw=1, log milestone draw=0). Every 60 presents keeps the
+    // tail truthful without spam.
+    else if (dx11_present_count() % 60 == 0)
+      milestone_print("present_periodic");
     if (dx11_present_count() <= 3 || dx11_present_count() % 60 == 0)
       std::fprintf(stderr, "checkpoint dxvk_bridge Present count=%llu\n",
                    (unsigned long long)dx11_present_count());
@@ -1321,7 +1328,12 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
       if (ctr.load() == 0) milestone_note(name); else ctr++;
     };
     if (slot==12||slot==13||slot==20||slot==21||slot==38||slot==39||
-        slot==40||slot==41||slot==42) cat(g_draw, "draw");
+        slot==40||slot==41||slot==42) {
+      if (g_draw.load()==0)
+        std::fprintf(stderr,"checkpoint d3d11 first_draw slot=%d presents=%llu\n",
+          slot,(unsigned long long)dx11_present_count());
+      cat(g_draw, "draw");
+    }
     else if (slot>=50 && slot<=53) cat(g_clear, "clear");
     else if (slot==33||slot==34) {
       // First-binding values (audit 2026-12-28): device logs showed

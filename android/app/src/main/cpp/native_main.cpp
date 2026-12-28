@@ -568,6 +568,20 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceCreated(JNIEnv* env,
   stop_render_thread();
   release_dxvk_window();
   ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+  if (window && g_dxvk_mode != 0) {
+    // Guest display/swapchain is 1920x1080; panel surface is
+    // 2620x1215. Without this the Vulkan surface currentExtent
+    // never matches the DXVK swapchain extent, every Present
+    // returns VK_SUBOPTIMAL_KHR and DXVK recreates the swapchain
+    // per frame (123x in the 2026-12-28 presents=120 log).
+    // Pin buffers to guest size; compositor scales to panel.
+    int32_t sw = ANativeWindow_getWidth(window);
+    int32_t sh = ANativeWindow_getHeight(window);
+    int32_t rc = ANativeWindow_setBuffersGeometry(
+        window, 1920, 1080, WINDOW_FORMAT_RGBA_8888);
+    shell_log(fmt("[shell-v1] buffers geometry %dx%d -> 1920x1080 rc=%d",
+                  (int)sw, (int)sh, (int)rc));
+  }
   DxvkShellMode mode = g_dxvk_mode == 0   ? DxvkShellMode::Off
                        : g_dxvk_mode == 1 ? DxvkShellMode::Force
                                           : DxvkShellMode::Auto;

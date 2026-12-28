@@ -85,7 +85,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/dxvk-host
-          key: dxvk-host-${{ runner.os }}-${{ hashFiles('dxvk-test/build_dxvk.sh') }}
+          key: dxvk-host-${{ runner.os }}-${{ hashFiles('dxvk-test/build_dxvk.sh', 'dxvk-test/shim/**') }}
       - name: D3D11 triangle
         run: dxvk-test/test_host.sh "$RUNNER_TEMP/dxvk-host"
       - name: COM bridge end-to-end
