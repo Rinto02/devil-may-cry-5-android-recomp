@@ -115,6 +115,27 @@ static uint64_t h_output_desc(void*, uint8_t* d) {
 static uint64_t h_present(void*, uint64_t, uint64_t) {
   g_present_calls++; return 0;
 }
+static int g_composition_calls = 0, g_forhwnd_calls = 0;
+static uint64_t g_forhwnd_hwnd = 0;
+static uint64_t h_composition(void*, uint64_t, uint64_t, uint64_t,
+                              void** pp) {
+  g_composition_calls++; *pp = nullptr; return 0x887A0004u;
+}
+static uint64_t h_forhwnd(void*, void* dev, uint64_t hwnd, void* desc,
+                          void* fs, void* restrict, void** pp) {
+  g_forhwnd_calls++; g_forhwnd_hwnd = hwnd;
+  if (dev != &g_device || !desc || fs || restrict) return 0x80004005u;
+  uint32_t w; std::memcpy(&w, desc, 4);
+  if (w != 1920) return 0x80004005u;
+  g_swap.refs++; *pp = &g_swap; return 0;
+}
+static uint64_t h_check_overlay(void*, uint64_t fmt, uint32_t* flags) {
+  *flags = fmt == 28 ? 1u : 0u; return 0;
+}
+static int64_t g_gpu_priority = -99;
+static uint64_t h_set_priority(void*, int64_t p) {
+  g_gpu_priority = p; return 0;
+}
 static uint64_t h_getbuffer(void*, uint64_t, void*, void** pp) {
   g_tex.refs++; *pp = &g_tex; return 0;
 }
@@ -254,6 +275,10 @@ int main() {
   g_vts[4][141] = (void*)&h_marker;
   g_vts[5][8] = (void*)&h_present;
   g_vts[5][9] = (void*)&h_getbuffer;
+  g_vts[0][15] = (void*)&h_forhwnd;
+  g_vts[0][24] = (void*)&h_composition;
+  g_vts[2][24] = (void*)&h_check_overlay;
+  g_vts[3][10] = (void*)&h_set_priority;
   DxvkBackendFns be{};
   be.create_dxgi_factory1 = (void*)&mock_factory1;
   be.create_device_and_swapchain = (void*)&mock_create_swap;
@@ -306,6 +331,23 @@ int main() {
   uint64_t bb=0; guest_read(ctx,F,bb); CHECK(bb!=0);
   CHECK(com_bridge_host_ptr(ctx,bb)==&g_tex);
   CHECK(com_call(swap,8,1,0)==0 && g_present_calls==1);
+  // Composition swapchain translates to host ForHwnd (DXVK Android
+  // has no composition surface; guest retry loop was the APK stall).
+  dx11_set_host_window((void*)(uintptr_t)0x1234);
+  std::memset(ctx.mem+G,0,64);
+  guest_write(ctx,G,(uint32_t)1920); guest_write(ctx,G+4,(uint32_t)1080);
+  guest_write(ctx,G+8,(uint32_t)28); guest_write(ctx,G+28,(uint32_t)2);
+  guest_write(ctx,F,(uint64_t)0);
+  CHECK(com_call(factory,24,device,G,0,F)==0);
+  CHECK(g_composition_calls==0 && g_forhwnd_calls==1);
+  CHECK(g_forhwnd_hwnd==0x1234);
+  uint64_t cswap=0; guest_read(ctx,F,cswap);
+  CHECK(cswap && com_bridge_host_ptr(ctx,cswap)==&g_swap);
+  dx11_set_host_window(nullptr);
+  // Output CheckOverlaySupport + DxgiDevice SetGPUThreadPriority sigs.
+  guest_write(ctx,G,(uint32_t)0);
+  CHECK(com_call(output,24,28,G)==0);
+  uint32_t oflags=0; guest_read(ctx,G,oflags); CHECK(oflags==1);
   // Context draw/state bridge (full category).
   CHECK(com_call(context,12,36,0,0)==0 && g_draw_calls==1);
   CHECK(g_last_draw_args[0]==36);
@@ -386,6 +428,12 @@ int main() {
   CHECK(com_call(device,0,A,F)==0);
   uint64_t qi=0; guest_read(ctx,F,qi); CHECK(qi!=0);
   CHECK(com_bridge_host_ptr(ctx,qi)==&g_device);
+  // QI IDXGIDevice -> SetGPUThreadPriority(INT scalar, not pointer).
+  const uint8_t dxd4[8]={0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c};
+  put_guid(A,0x54ec77fa,0x1377,0x44e6,dxd4);
+  CHECK(com_call(device,0,A,F)==0);
+  uint64_t dxdev=0; guest_read(ctx,F,dxdev); CHECK(dxdev!=0);
+  CHECK(com_call(dxdev,10,3)==0 && g_gpu_priority==3);
   // Release forwards to host.
   int before = g_swap.refs;
   com_call(swap,2); CHECK(g_swap.refs==before-1);

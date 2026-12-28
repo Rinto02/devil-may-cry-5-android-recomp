@@ -61,7 +61,13 @@ proof needs the APK shell window.
 - Factory slots 7–31: EnumAdapters[/1], MakeWindowAssociation,
   GetWindowAssociation, CreateSwapChain, CreateSoftwareAdapter,
   IsCurrent, IsWindowedStereoEnabled, CreateSwapChainForHwnd/
-  ForCoreWindow/ForComposition, GetSharedResourceAdapterLuid,
+  ForCoreWindow/ForComposition (ForCoreWindow/ForComposition
+  translate to host ForHwnd with the shell ANativeWindow: DXVK
+  Android has no composition/CoreWindow surface, and the guest
+  retry loop on the failing host call was the 2026-12-28 APK
+  stall -- device_create + adapter desc, then COM slot 24 loop,
+  swapchains=0; bridge calls now log first-per-kind/slot + first
+  hr failures live as `bridge_com`), GetSharedResourceAdapterLuid,
   Register/UnregisterStereoStatus[Window], Register/Unregister
   OcclusionStatus[Window], CreateSwapChainForCompositionSurfaceHandle,
   GetCreationFlags, EnumAdapterByLuid, EnumWarpAdapter,
@@ -69,10 +75,11 @@ proof needs the APK shell window.
 - Adapter slots 7–18: EnumOutputs, GetDesc/1/2/3 (**WCHAR override**,
   below), CheckInterfaceSupport, content-protection/budget events,
   QueryVideoMemoryInfo, SetVideoMemoryReservation.
-- Output slots 7–21, 27: GetDesc/1 (**WCHAR override**),
+- Output slots 7–28: GetDesc/1 (**WCHAR override**),
   GetDisplayModeList[/1], FindClosestMatchingMode[/1], WaitForVBlank,
   ownership, gamma, display surface data[/1], GetFrameStatistics,
-  DuplicateOutput.
+  DuplicateOutput[/1], SupportsOverlays, CheckOverlaySupport,
+  CheckOverlayColorSpaceSupport, CheckHardwareCompositionSupport.
 - SwapChain slots 7–40: GetDevice, Present/Present1 (milestone
   accounting), GetBuffer (backbuffer marked), fullscreen state,
   GetDesc/1, ResizeBuffers/1, ResizeTarget, GetContainingOutput,

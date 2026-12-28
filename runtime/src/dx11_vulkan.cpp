@@ -771,7 +771,7 @@ bool sig_for(Kind kind, int slot, uint32_t cslot, MethodSig& s) {
         case 9: return set("rp");
         case 12: case 16: return set("sp");
         case 13: case 17: return set("s");
-        case 14: return set("ssp");
+        case 14: return set("sp");  // QueryVideoMemoryInfo(seg,pInfo)
         case 15: return set("sss");
       }
       return false;
@@ -779,13 +779,21 @@ bool sig_for(Kind kind, int slot, uint32_t cslot, MethodSig& s) {
       switch (slot) {
         case 7: case 10: case 12: case 13: case 15: case 17:
           return set(slot == 10 || slot == 12 ? "" : "p");
-        case 8: case 18: return set("sspp");
-        case 9: case 19: return set("ppc");
+        case 8: return set("sspp");   // GetDisplayModeList
+        case 18: return set("p");     // GetFrameStatistics(pStats)
+        case 9: return set("ppc");    // FindClosestMatchingMode
+        case 19: return set("sspp");  // GetDisplayModeList1
+        case 20: return set("ppc");   // FindClosestMatchingMode1
         case 11: return set("cs");
         case 14: return set("p");
-        case 16: case 20: return set("c");
-        case 21: return set("co", kChild, 5);
+        case 16: return set("c");     // SetDisplaySurface
+        case 21: return set("co", kChild, 5);  // DuplicateOutput
+        case 23: return set("");      // SupportsOverlays -> BOOL
+        case 24: return set("sp");    // CheckOverlaySupport(fmt,pFlags)
+        case 25: return set("ssp");   // CheckOverlayColorSpaceSupport
+        case 26: return set("csspo", kChild, 5);  // DuplicateOutput1
         case 27: return set("p");  // Output6 GetDesc1 (WCHAR override)
+        case 28: return set("p");  // CheckHardwareCompositionSupport
       }
       return false;
     case kSwapChain:
@@ -817,8 +825,9 @@ bool sig_for(Kind kind, int slot, uint32_t cslot, MethodSig& s) {
         case 7: return set("o", kAdapter);
         case 8: return set("psspo", kChild, 5);
         case 9: return set("asp", kChild, 0, 1);
-        case 10: return set("p");
-        case 11: case 12: return set("s");
+        case 10: return set("s");  // SetGPUThreadPriority(INT)
+        case 11: return set("p");  // GetGPUThreadPriority(pPriority)
+        case 12: return set("s");  // SetMaximumFrameLatency
         case 13: return set("p");
         case 14: return set("sas", kChild, 0, 0);
         case 15: return set("sap", kChild, 0, 0);
@@ -1311,6 +1320,7 @@ bool bridge_context_override(GuestCtx& c, int slot, uint64_t self,
   }
   return true;
 }
+const char* com_slot_name(uint32_t kind, int slot);
 bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
                      void* host) {
   if (slot == 0) {  // QueryInterface(riid, ppv)
@@ -1357,6 +1367,74 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
       }
     }
     c.gpr[RAX] = r; return true;
+  }
+  if (kind == kFactory && (slot == 24 || slot == 16)) {
+    // CreateSwapChainForComposition(device, desc1, restrict, pp) /
+    // CreateSwapChainForCoreWindow(device, window, desc1, restrict,
+    // pp): DXVK-on-Android has no composition/CoreWindow surface --
+    // the host call fails (or waits on a surface that never comes)
+    // and the guest retries it in a loop (device 2026-12-28 APK:
+    // device_create + adapter GetDesc, then dispatch creeping with
+    // last=COM slot 24, swapchains=0, workers parked INFINITE).
+    // The fake path accepted composition and the guest progressed
+    // to shader/Present, so translate to the host ForHwnd call with
+    // the shell's ANativeWindow: same DESC1, same device/restrict.
+    uint64_t dev_g = guest_arg(c, 0);
+    uint64_t desc_g = guest_arg(c, slot == 24 ? 1 : 2);
+    uint64_t restrict_g = guest_arg(c, slot == 24 ? 2 : 3);
+    uint64_t pp = guest_arg(c, slot == 24 ? 3 : 4);
+    void* dev_h = dev_g ? host_ptr_of(c, dev_g) : nullptr;
+    void* restrict_h = restrict_g ? host_ptr_of(c, restrict_g) : nullptr;
+    void* hw = g_host_window.load();
+    uint32_t dw = 0, dh = 0, dfmt = 0, dcnt = 0;
+    if (desc_g && guest_range(c, desc_g, 48)) {
+      guest_read(c, desc_g, dw); guest_read(c, desc_g + 4, dh);
+      guest_read(c, desc_g + 8, dfmt); guest_read(c, desc_g + 28, dcnt);
+    }
+    if (!pp || !dev_h || !desc_g || !guest_range(c, desc_g, 48) ||
+        (restrict_g && !restrict_h)) {
+      std::fprintf(stderr,
+          "checkpoint dxvk_bridge CreateSwapChainFor%s E_INVALIDARG "
+          "dev=0x%llx desc=0x%llx pp=0x%llx\n",
+          slot == 24 ? "Composition" : "CoreWindow",
+          (unsigned long long)dev_g, (unsigned long long)desc_g,
+          (unsigned long long)pp);
+      if (pp) write_out(c, pp, 0, "composition pp");
+      c.gpr[RAX] = kEInvalidArg; return true;
+    }
+    if (!hw) {
+      std::fprintf(stderr,
+          "checkpoint dxvk_bridge CreateSwapChainFor%s "
+          "DXGI_ERROR_UNSUPPORTED no host window %ux%u fmt=%u cnt=%u\n",
+          slot == 24 ? "Composition" : "CoreWindow", dw, dh, dfmt, dcnt);
+      write_out(c, pp, 0, "composition pp");
+      c.gpr[RAX] = kDxgiUnsupported; return true;
+    }
+    void* out = nullptr;
+    uint64_t ha[11] = {(uint64_t)(uintptr_t)dev_h,
+                       (uint64_t)(uintptr_t)hw,
+                       (uint64_t)(uintptr_t)guest_ptr(c, desc_g),
+                       0,  // no fullscreen desc: windowed surface
+                       (uint64_t)(uintptr_t)restrict_h,
+                       (uint64_t)(uintptr_t)&out};
+    uint32_t hr = (uint32_t)call_host(host, 15, ha);
+    std::fprintf(stderr,
+        "checkpoint dxvk_bridge CreateSwapChainFor%s->ForHwnd "
+        "hr=0x%x %ux%u fmt=%u cnt=%u swap=%p\n",
+        slot == 24 ? "Composition" : "CoreWindow", hr, dw, dh, dfmt,
+        dcnt, out);
+    if ((int32_t)hr >= 0 && out) {
+      uint64_t wrap = wrap_host(c, kSwapChain, out, 0, 0);
+      if (!wrap) { c.gpr[RAX] = kEFail; return true; }
+      if (!write_out(c, pp, wrap, "composition pp")) {
+        c.gpr[RAX] = kEInvalidArg; return true;
+      }
+      milestone_note("swapchain_create");
+    } else {
+      write_out(c, pp, 0, "composition pp");
+      if (out) { uint64_t ha2[11] = {}; call_host(out, 2, ha2); }
+    }
+    c.gpr[RAX] = hr; return true;
   }
   { bool handled = false;
     bridge_wchar_desc(c, kind, slot, host, &handled);
@@ -1479,6 +1557,22 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   }
   uint64_t ret = call_host(host, slot, ha);
   uint32_t hr = (uint32_t)ret;
+  {  // Bridge calls were silent: a host hr failure (EnumOutputs /
+     // CreateSwapChain / ...) left no live trace and the guest
+     // retry loop looked like a waiter stall (2026-12-28 APK).
+     // Name the first call per kind+slot and the first failures.
+    static std::map<uint32_t, int> seen, seen_fail;
+    uint32_t key = ((uint32_t)kind << 16) | (uint32_t)slot;
+    bool fail_hr = !sig.ret64 && (int32_t)hr < 0;
+    if (++seen[key] <= 1 || (fail_hr && ++seen_fail[key] <= 2))
+      std::fprintf(stderr,
+          "checkpoint bridge_com kind=%u slot=%d name=%s hr=0x%x "
+          "rdx=0x%llx r8=0x%llx r9=0x%llx\n",
+          kind, slot, com_slot_name(kind, slot), hr,
+          (unsigned long long)c.gpr[RDX],
+          (unsigned long long)c.gpr[8],
+          (unsigned long long)c.gpr[9]);
+  }
   // Blob buffer pointer must be guest-readable.
   if (kind == kBlob && slot == 3 && ret && !c.identity_mem) {
     uint64_t ha2[11] = {};
@@ -2842,6 +2936,26 @@ const char* com_slot_name(uint32_t kind, int slot) {
     static const char* n[] = {"QI","AddRef","Release","GetDevice","GetPrivateData","SetPrivateData","SetPrivateDataInterface","Child7","Child8","Child9","Child10"};
     if (slot >= 0 && slot < (int)(sizeof n/sizeof n[0])) return n[slot];
     return "ChildExt";
+  }
+  if (kind == kFactory) {
+    static const char* n[] = {"QI","AddRef","Release","SetPrivateData","SetPrivateDataInterface","GetPrivateData","GetParent","EnumAdapters","MakeWindowAssociation","GetWindowAssociation","CreateSwapChain","CreateSoftwareAdapter","EnumAdapters1","IsCurrent","IsWindowedStereoEnabled","CreateSwapChainForHwnd","CreateSwapChainForCoreWindow","GetSharedResourceAdapterLuid","RegisterStereoStatusWindow","RegisterStereoStatusEvent","UnregisterStereoStatus","RegisterOcclusionStatusWindow","RegisterOcclusionStatusEvent","UnregisterOcclusionStatus","CreateSwapChainForComposition","GetCreationFlags","EnumAdapterByLuid","EnumWarpAdapter","CheckFeatureSupport","EnumAdapterByGpuPreference","RegisterAdaptersChangedEvent","UnregisterAdaptersChangedEvent"};
+    if (slot >= 0 && slot < (int)(sizeof n/sizeof n[0])) return n[slot];
+    return "FactoryExt";
+  }
+  if (kind == kAdapter) {
+    static const char* n[] = {"QI","AddRef","Release","SetPrivateData","SetPrivateDataInterface","GetPrivateData","GetParent","EnumOutputs","GetDesc","CheckInterfaceSupport","GetDesc1","GetDesc2","RegisterContentProtectionEvent","UnregisterContentProtectionEvent","QueryVideoMemoryInfo","SetVideoMemoryReservation","RegisterVideoMemoryBudgetEvent","UnregisterVideoMemoryBudgetEvent","GetDesc3"};
+    if (slot >= 0 && slot < (int)(sizeof n/sizeof n[0])) return n[slot];
+    return "AdapterExt";
+  }
+  if (kind == kOutput) {
+    static const char* n[] = {"QI","AddRef","Release","SetPrivateData","SetPrivateDataInterface","GetPrivateData","GetParent","GetDesc","GetDisplayModeList","FindClosestMatchingMode","WaitForVBlank","TakeOwnership","ReleaseOwnership","GetGammaControlCapabilities","SetGammaControl","GetGammaControl","SetDisplaySurface","GetDisplaySurfaceData","GetFrameStatistics","GetDisplayModeList1","FindClosestMatchingMode1","GetDisplaySurfaceData1","DuplicateOutput","SupportsOverlays","CheckOverlaySupport","CheckOverlayColorSpaceSupport","DuplicateOutput1","GetDesc1","CheckHardwareCompositionSupport"};
+    if (slot >= 0 && slot < (int)(sizeof n/sizeof n[0])) return n[slot];
+    return "OutputExt";
+  }
+  if (kind == kDxgiDevice) {
+    static const char* n[] = {"QI","AddRef","Release","SetPrivateData","SetPrivateDataInterface","GetPrivateData","GetParent","GetAdapter","CreateSurface","QueryResourceResidency","SetGPUThreadPriority","GetGPUThreadPriority","SetMaximumFrameLatency","GetMaximumFrameLatency","OfferResources","ReclaimResources","EnqueueSetEvent","Trim","OfferResources1","ReclaimResources1"};
+    if (slot >= 0 && slot < (int)(sizeof n/sizeof n[0])) return n[slot];
+    return "DxgiDeviceExt";
   }
   return "COM";
 }
