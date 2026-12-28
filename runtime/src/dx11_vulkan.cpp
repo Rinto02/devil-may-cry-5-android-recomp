@@ -657,6 +657,95 @@ uint64_t call_host_free(void* fnptr, const uint64_t* a) {
   return fn((void*)(uintptr_t)a[0], a[1], a[2], a[3], a[4], a[5], a[6],
             a[7], a[8], a[9], a[10], a[11], 0, 0);
 }
+// Lazy query/predicate/counter wraps (device 2026-12-28 APK): the
+// guest fills a timestamp-query pool with tens of thousands of
+// CreateQuery calls before swapchain creation. Each eager DXVK
+// query creation cost ~0.55ms on device (count 49000+ at ~1800/s,
+// swapchains=0, draw=0), so the pool looked like an infinite stall;
+// the fake/Termux path creates cheap guest objects and progresses.
+// A query object is only observable through Begin/End/GetData/
+// SetPredication/GetDesc/QI/refcount, so create the guest wrap now
+// (shared vtable, identity = the wrap itself) and materialize the
+// host DXVK query on first real use. Unused pool entries never
+// allocate a Vulkan query pool. Fields: +212 creation slot,
+// +216 type, +220 misc, +224 GetData polls, +228 lazy flag,
+// +204 CreateQuery1 context type, desc copy at +128 (GetDesc).
+uint64_t make_lazy_query_wrap(GuestCtx& c, uint64_t owner, int slot,
+                              uint32_t qtype, uint32_t qmisc,
+                              uint32_t qctx) {
+  ensure_thunks();
+  uint64_t vt = 0;
+  guest_read(c, owner + 240, vt);  // shared query vtable cache
+  if (!vt) {
+    vt = alloc_guest(c, kSlots * 8);
+    if (!vt) return 0;
+    for (int i = 0; i < kSlots; i++)
+      guest_write(c, vt + i * 8, kComBase + (uint64_t)i * 16);
+    guest_write(c, owner + 240, vt);
+  }
+  uint64_t obj = alloc_guest(c, 512);
+  if (!obj) return 0;
+  guest_write(c, obj, vt);
+  set_field32(c, obj, 8, 1);           // refcount
+  set_field32(c, obj, 12, kChild);
+  guest_write(c, obj + 16, owner);     // device (GetDevice)
+  set_field32(c, obj, 204, qctx);
+  set_field32(c, obj, 212, (uint32_t)slot);
+  set_field32(c, obj, 216, qtype);
+  set_field32(c, obj, 220, qmisc);
+  set_field32(c, obj, 224, 0);
+  set_field32(c, obj, 228, 1);         // lazy: no host object yet
+  guest_write(c, obj + 128, qtype);    // desc copy for GetDesc
+  guest_write(c, obj + 132, qmisc);
+  guest_write(c, obj + 136, qctx);
+  return obj;
+}
+void* materialize_query(GuestCtx& c, uint64_t async_g) {
+  if (!async_g || !guest_range(c, async_g, 240)) return nullptr;
+  if (void* h = host_ptr_of(c, async_g)) return h;
+  if (field32(c, async_g, 228) != 1) return nullptr;
+  uint64_t owner = 0;
+  guest_read(c, async_g + 16, owner);
+  void* dev_h = owner ? host_ptr_of(c, owner) : nullptr;
+  if (!dev_h) return nullptr;
+  int slot = (int)field32(c, async_g, 212);
+  uint32_t desc[3] = {field32(c, async_g, 216),
+                      field32(c, async_g, 220),
+                      field32(c, async_g, 204)};
+  void* out = nullptr;
+  uint64_t ha[11] = {(uint64_t)(uintptr_t)desc,
+                     (uint64_t)(uintptr_t)&out};
+  uint32_t hr = (uint32_t)call_host(dev_h, slot, ha);
+  if ((int32_t)hr < 0 || !out) {
+    std::fprintf(stderr,
+        "checkpoint bridge_query materialize FAIL slot=%d type=%u "
+        "hr=0x%x async=0x%llx\n", slot, desc[0], hr,
+        (unsigned long long)async_g);
+    if (out) { uint64_t h2[11] = {}; call_host(out, 2, h2); }
+    return nullptr;
+  }
+  // Balance host refs with guest refs taken while lazy (bridge
+  // Release forwards one host Release per guest Release).
+  uint32_t guest_refs = field32(c, async_g, 8);
+  for (uint32_t i = 1; i < guest_refs; i++) {
+    uint64_t h2[11] = {}; call_host(out, 1, h2);
+  }
+  guest_write(c, async_g + kHostPtrOff, (uint64_t)(uintptr_t)out);
+  set_field32(c, async_g, 228, 0);
+  {
+    std::lock_guard<std::mutex> lk(g_wrap_m);
+    g_wrappers[WrapKey{out, (uint32_t)kChild, (uintptr_t)c.mem}] =
+        async_g;
+  }
+  static std::atomic<uint64_t> mat_n{0};
+  uint64_t n = mat_n++;
+  if (n < 8 || (n + 1) % 1000 == 0)
+    std::fprintf(stderr,
+        "checkpoint bridge_query materialize count=%llu slot=%d "
+        "type=%u async=0x%llx\n", (unsigned long long)(n + 1), slot,
+        desc[0], (unsigned long long)async_g);
+  return out;
+}
 Kind kind_from_iid(const Guid& g, uint32_t* cslot) {
   if (cslot) *cslot = 0;
   if (is_factory_iid(g)) return kFactory;
@@ -1258,6 +1347,15 @@ bool bridge_context_override(GuestCtx& c, int slot, uint64_t self,
     // fall through to generic dispatch for the host Unmap call
     return true;
   }
+  if (slot == 30) {  // SetPredication(predicate, value): lazy-aware
+    *handled = true;
+    uint64_t pred_g = c.gpr[RDX];
+    void* pred_h = pred_g ? materialize_query(c, pred_g) : nullptr;
+    if (pred_g && !pred_h) { c.gpr[RAX] = kEInvalidArg; return true; }
+    uint64_t ha[11] = {(uint64_t)(uintptr_t)pred_h, c.gpr[8]};
+    call_host(host, slot, ha);
+    c.gpr[RAX] = 0; return true;
+  }
   if (slot == 27 || slot == 28 || slot == 29) {
     // Begin/End/GetData(async[,pData,size,flags]). Device 2026-12-28
     // APK: after CreateQuery (device slot24) dispatch crept ~1800/s
@@ -1272,7 +1370,7 @@ bool bridge_context_override(GuestCtx& c, int slot, uint64_t self,
     // returns it within the bound.
     *handled = true;
     uint64_t async_g = c.gpr[RDX];
-    void* async_h = guest_com(async_g);
+    void* async_h = materialize_query(c, async_g);
     if (!async_g || !async_h) { c.gpr[RAX] = kEInvalidArg; return true; }
     uint32_t qtype = field32(c, async_g, 216);
     static std::atomic<uint64_t> begin_n{0}, end_n{0}, getdata_n{0};
@@ -1526,6 +1624,46 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   if (kind == kContext) { bool handled = false;
     bridge_context_override(c, slot, self, host, &handled);
     if (handled) return true; }
+  if (kind == kDevice &&
+      (slot == 24 || slot == 25 || slot == 26 || slot == 60) &&
+      c.gpr[8]) {
+    // CreateQuery/Predicate/Counter/CreateQuery1 with an out
+    // pointer: lazy guest wrap, host query materializes on first
+    // Begin/End/GetData/SetPredication (see make_lazy_query_wrap).
+    // Null pp (validate-only) still goes to the host below.
+    uint64_t desc_g = c.gpr[RDX], pp = c.gpr[8];
+    uint32_t qtype = 0, qmisc = 0, qctx = 0;
+    if (!desc_g || !guest_range(c, desc_g, 8) ||
+        !guest_read(c, desc_g, qtype) ||
+        !guest_read(c, desc_g + 4, qmisc)) {
+      std::fprintf(stderr,
+          "checkpoint bridge_query Create slot=%d bad desc=0x%llx pp=0x%llx\n",
+          slot, (unsigned long long)desc_g, (unsigned long long)pp);
+      write_out(c, pp, 0, "bridge_query pp");
+      c.gpr[RAX] = kEInvalidArg; return true;
+    }
+    if (slot == 60) guest_read(c, desc_g + 8, qctx);
+    // Out-of-range query enum: let the host produce the real hr.
+    if (slot != 26 && qtype > 15) goto generic_bridge;
+    {
+      uint64_t wrap = make_lazy_query_wrap(c, self, slot, qtype,
+                                           qmisc, qctx);
+      if (!wrap || !write_out(c, pp, wrap, "bridge_query pp")) {
+        c.gpr[RAX] = kEFail; return true;
+      }
+      static std::atomic<uint64_t> lazy_n{0};
+      uint64_t n = lazy_n++;
+      if (n < 8 || (n + 1) % 10000 == 0)
+        std::fprintf(stderr,
+            "checkpoint bridge_query Create count=%llu slot=%d type=%u "
+            "misc=0x%x desc=0x%llx pp=0x%llx out=0x%llx hr=0x0 lazy=1\n",
+            (unsigned long long)(n + 1), slot, qtype, qmisc,
+            (unsigned long long)desc_g, (unsigned long long)pp,
+            (unsigned long long)wrap);
+      c.gpr[RAX] = kSOk; return true;
+    }
+  }
+ generic_bridge:
   MethodSig sig;
   uint32_t cslot = field32(c, self, 212);
   if (!sig_for(kind, slot, cslot, sig)) {
@@ -1674,6 +1812,35 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
           (unsigned long long)c.gpr[RDX],
           (unsigned long long)c.gpr[8],
           (unsigned long long)c.gpr[9]);
+  }
+  {  // Pool-size inputs: the query-pool count is computed guest-side
+     // from values returned before the loop; log them so a still-
+     // huge pool names its input instead of guessing.
+    static std::atomic<int> pool_logs{0};
+    if (pool_logs.load() < 16 &&
+        ((kind == kDevice && slot == 33) ||
+         (kind == kOutput && (slot == 8 || slot == 19)))) {
+      pool_logs++;
+      if (kind == kDevice) {  // CheckFeatureSupport(feature,pData,size)
+        uint32_t v[4] = {};
+        for (int i = 0; i < 4; i++)
+          if (ga[1] && guest_range(c, ga[1] + i * 4, 4))
+            guest_read(c, ga[1] + i * 4, v[i]);
+        std::fprintf(stderr,
+            "checkpoint bridge_pool_input CheckFeatureSupport "
+            "feature=%llu size=%llu out=[%u %u %u %u] hr=0x%x\n",
+            (unsigned long long)ga[0], (unsigned long long)ga[2],
+            v[0], v[1], v[2], v[3], hr);
+      } else {  // GetDisplayModeList(format,flags,pNumModes,pDesc)
+        uint32_t num = 0;
+        if (ga[2]) guest_read(c, ga[2], num);
+        std::fprintf(stderr,
+            "checkpoint bridge_pool_input GetDisplayModeList "
+            "format=%llu flags=%llu num_modes=%u pdesc=0x%llx hr=0x%x\n",
+            (unsigned long long)ga[0], (unsigned long long)ga[1],
+            num, (unsigned long long)ga[3], hr);
+      }
+    }
   }
   // Blob buffer pointer must be guest-readable.
   if (kind == kBlob && slot == 3 && ret && !c.identity_mem) {
@@ -2788,7 +2955,7 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         if (slot == 8) { copy_desc(40); return; }  // view GetDesc
       } else if ((cslot >= 20 && cslot <= 26) || cslot==45 || cslot==46 ||
                  cslot==56 || cslot==60) {
-        if (slot == 7) { copy_desc(cslot==21||cslot==23?52:cslot==22||cslot==46||cslot==56?40:cslot>=24&&cslot!=45?8:64); return; }
+        if (slot == 7) { copy_desc(cslot==21||cslot==23?52:cslot==22||cslot==46||cslot==56?40:cslot==60?12:cslot>=24&&cslot!=45?8:64); return; }
       }
       if (cslot == 67 || cslot == 68) {  // ID3D11Fence (7-10 after DeviceChild)
         // Fence state at +256/+264/+272: +232 is kHostPtrOff (DXVK

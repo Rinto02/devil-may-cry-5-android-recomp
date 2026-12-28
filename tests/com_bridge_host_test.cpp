@@ -77,7 +77,9 @@ static uint64_t h_marker(void*, const wchar_t* w, int64_t) {
 }
 static uint64_t h_generic(void*) { return 0; }
 static int g_flush_calls = 0, g_getdata_calls = 0;
+static int g_create_query_calls = 0;
 static uint64_t h_create_query(void*, uint32_t* desc, void** pp) {
+  g_create_query_calls++;
   if (!desc) return 0x80070057u;
   HostObj* q = desc[0] == 0 ? &g_query2 : &g_query;  // EVENT vs other
   if (pp) { q->refs++; *pp = q; }
@@ -436,9 +438,35 @@ int main() {
   guest_write(ctx,F,(uint64_t)0);
   CHECK(com_call(device,24,G,F)==0);
   uint64_t query=0; guest_read(ctx,F,query);
-  CHECK(query && com_bridge_host_ptr(ctx,query)==&g_query);
+  // Lazy wrap: no host query until first use (pool of tens of
+  // thousands must not allocate a DXVK query per entry).
+  CHECK(query && com_bridge_host_ptr(ctx,query)==nullptr);
+  CHECK(g_create_query_calls==0);
+  // GetDesc + QI identity + refcount work while lazy.
+  std::memset(ctx.mem+G+32,0,16);
+  CHECK(com_call(query,7,G+32)==0);
+  uint32_t qd=99; guest_read(ctx,G+32,qd); CHECK(qd==2);
+  const uint8_t qd4[8]={0x24,0x23,0x6c,0x5d,0x86,0x45,0x02,0x6a};
+  put_guid(A,0xd6c00747,0x87b7,0x425e,qd4);  // IID_ID3D11Query
+  CHECK(com_call(query,0,A,F)==0);
+  uint64_t qqi=0; guest_read(ctx,F,qqi); CHECK(qqi==query);
+  CHECK(com_call(query,2)==1);               // Release QI ref
   CHECK(com_call(device,24,0,F)==0x80070057u);  // bad desc rejected
-  CHECK(com_call(context,27,query)==0);         // Begin
+  // Pool loop: 5000 creates, still zero host queries.
+  uint64_t first_pool=0, last_pool=0;
+  for (int i=0;i<5000;i++) {
+    guest_write(ctx,F,(uint64_t)0);
+    if (com_call(device,24,G,F)!=0) { CHECK(false); break; }
+    uint64_t w=0; guest_read(ctx,F,w);
+    if (!w) { CHECK(false); break; }
+    if (i==0) first_pool=w;
+    last_pool=w;
+  }
+  CHECK(first_pool && last_pool && first_pool!=last_pool);
+  CHECK(g_create_query_calls==0);
+  CHECK(com_call(context,27,query)==0);         // Begin materializes
+  CHECK(com_bridge_host_ptr(ctx,query)==&g_query);
+  CHECK(g_create_query_calls==1);
   CHECK(com_call(context,28,query)==0);         // End
   uint64_t ts=0; int polls=0; uint64_t hr=1;
   while (hr==1 && polls<100) {
@@ -453,7 +481,7 @@ int main() {
   guest_write(ctx,G,(uint32_t)0);               // D3D11_QUERY_EVENT
   CHECK(com_call(device,24,G,F)==0);
   uint64_t ev=0; guest_read(ctx,F,ev);
-  CHECK(ev && ev!=query && com_bridge_host_ptr(ctx,ev)==&g_query2);
+  CHECK(ev && ev!=query && com_bridge_host_ptr(ctx,ev)==nullptr);
   hr=1; polls=0; uint32_t ev_data=0;
   while (hr==1 && polls<100) {
     guest_write(ctx,G+16,(uint32_t)0);
@@ -462,6 +490,7 @@ int main() {
   }
   guest_read(ctx,G+16,ev_data);
   CHECK(hr==0 && polls<=32 && ev_data==1);
+  CHECK(com_bridge_host_ptr(ctx,ev)==&g_query2);  // GetData materialized
   // Annotation wide string UTF-16 -> host wchar.
   const char* marker="frame";
   for (int i=0; marker[i]; i++)
