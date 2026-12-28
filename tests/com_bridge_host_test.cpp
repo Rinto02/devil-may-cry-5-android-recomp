@@ -351,7 +351,7 @@ int main() {
   std::memset(ctx.mem+G,0xA5,512);
   CHECK(com_call(output,7,G)==0);
   guest_read(ctx,G,ch); CHECK(ch=='\\');
-  uint32_t right=0; guest_read(ctx,G+72,right); CHECK(right==1920);
+  uint32_t right=0; guest_read(ctx,G+72,right); CHECK(right==1280);
   CHECK(ctx.mem[G+96]==0xA5);
   // CreateDeviceAndSwapChain (guest hwnd 0 in desc).
   std::memset(ctx.mem+A,0,72);

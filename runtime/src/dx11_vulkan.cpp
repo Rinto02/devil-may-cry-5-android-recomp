@@ -1231,8 +1231,8 @@ void post_swapchain_window_message(GuestCtx* c, uint64_t self,
     if (!h) guest_read(*c, self + 52, h);
     guest_read(*c, self + 40, hwnd);  // swapchain's own window
   }
-  if (!w) w = 1920;
-  if (!h) h = 1080;
+  if (!w) w = 1280;
+  if (!h) h = 720;
   if (!hwnd) hwnd = g_last_guest_hwnd.load();
   // WM_SIZE + WM_DISPLAYCHANGE + paint invalidation to the
   // swapchain's own hwnd (was: global last hwnd, stale desc size,
@@ -1447,6 +1447,12 @@ bool bridge_wchar_desc(GuestCtx& c, Kind kind, int slot, void* host,
     host_wide_to_guest(c, desc, hb.data(), 32);
     for (int i = 0; i < 4; i++)  // DesktopCoordinates RECT
       guest_write(c, desc + 64 + i * 4, rd32(name_b + i * 4));
+    // Virtual display is 1280x720 everywhere (user 2026-12-28);
+    // host DXVK reports the panel, guest must see one display.
+    guest_write(c, desc + 64, (uint32_t)0);
+    guest_write(c, desc + 68, (uint32_t)0);
+    guest_write(c, desc + 72, (uint32_t)1280);
+    guest_write(c, desc + 76, (uint32_t)720);
     guest_write(c, desc + 80, rd32(name_b + 16));  // AttachedToDesktop
     guest_write(c, desc + 84, rd32(name_b + 20));  // Rotation
     size_t mon = (name_b + 24 + 7) & ~size_t(7);
@@ -2805,7 +2811,7 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         uint32_t bw=0,bh=0,bfmt=0,busage=0;
         guest_read(c,self+48,bw); guest_read(c,self+52,bh);
         guest_read(c,self+64,bfmt); guest_read(c,self+84,busage);
-        if(!bw)bw=1920; if(!bh)bh=1080; if(!bfmt)bfmt=28;
+        if(!bw)bw=1280; if(!bh)bh=720; if(!bfmt)bfmt=28;
         set_field32(c,buf,212,5); set_field32(c,buf,224,1); // backbuffer mark
         guest_write(c,buf+128,bw); guest_write(c,buf+132,bh);
         guest_write(c,buf+136,(uint32_t)1); guest_write(c,buf+140,(uint32_t)1);
@@ -3445,10 +3451,10 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         const char* name = "\\.\\DISPLAY1";
         for (size_t i = 0; name[i]; i++)
           guest_write(c, c.gpr[RDX] + i * 2, (uint16_t)name[i]);
-        guest_write(c, c.gpr[RDX] + 72, (uint32_t)1920);  // right
-        guest_write(c, c.gpr[RDX] + 76, (uint32_t)1080);  // bottom
+        guest_write(c, c.gpr[RDX] + 72, (uint32_t)1280);  // right
+        guest_write(c, c.gpr[RDX] + 76, (uint32_t)720);  // bottom
         guest_write(c, c.gpr[RDX] + 80, (uint32_t)1);     // attached
-        std::fprintf(stderr, "checkpoint dxgi Output GetDesc 1920x1080 attached=1\n");
+        std::fprintf(stderr, "checkpoint dxgi Output GetDesc 1280x720 attached=1\n");
         c.gpr[RAX] = kSOk; return;
       }
       if (slot == 8 || slot == 19) {  // GetDisplayModeList[1]

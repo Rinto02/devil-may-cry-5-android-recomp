@@ -1889,7 +1889,14 @@ static void launch_thread(uint64_t h) {
         code = recomp_run_guest_thread(info.start, info.param);
       }
     } catch (const GuestExit& e) { code = (uint32_t)e.code; }
-      catch (const GuestException& e) { code = e.code; }
+      catch (const GuestException& e) {
+        // Unhandled guest RaiseException ends only this thread
+        // (exit code = exception code), never the process.
+        std::fprintf(stderr, "checkpoint thread_exception tid=%d "
+            "start=0x%llx code=0x%x flags=0x%x\n", info.tid,
+            (unsigned long long)info.start, e.code, e.flags);
+        std::fflush(stderr); code = e.code;
+      }
       catch (const std::exception& e) {
         std::fprintf(stderr, "checkpoint abort_summary "
             "source=guest_thread_exception type=%s what=%s\n",

@@ -85,11 +85,11 @@ int main() {
   // 1920x1080@120 (was 2620x1215 panel vs DXGI 1920x1080).
   CHECK(call(U,"SystemParametersInfoW",0x30,0,E,0)==1);
   for(int i=0;i<4;i++) guest_read(ctx,E+i*4,r[i]);
-  CHECK(r[2]==1920&&r[3]==1080);
+  CHECK(r[2]==1280&&r[3]==720);
   std::memset(ctx.mem+E,0,256); guest_write(ctx,E+68,(uint16_t)220);
   CHECK(call(U,"EnumDisplaySettingsW",0,0xffffffff,E)==1);
   uint32_t w=0,h=0,f=0; guest_read(ctx,E+172,w); guest_read(ctx,E+176,h);
-  guest_read(ctx,E+184,f); CHECK(w==1920&&h==1080&&f==120);
+  guest_read(ctx,E+184,f); CHECK(w==1280&&h==720&&f==120);
   uint32_t fields=0,bits=0; guest_read(ctx,E+72,fields);
   guest_read(ctx,E+168,bits); CHECK(fields==0x004C0000u && bits==32);
   // Full mode list matches DXGI: 28 modes, 1920x1080 present.
@@ -118,7 +118,7 @@ int main() {
   std::memset(ctx.mem+E,0,256); guest_write(ctx,E,(uint32_t)104);
   CHECK(call(U,"GetMonitorInfoW",mon,E)==1);
   for(int i=0;i<4;i++) guest_read(ctx,E+4+i*4,r[i]);
-  CHECK(r[2]==1920&&r[3]==1080);
+  CHECK(r[2]==1280&&r[3]==720);
   uint32_t mflags=0; guest_read(ctx,E+36,mflags); CHECK(mflags==1);
   std::memset(ctx.mem+E,0,900); guest_write(ctx,E,(uint32_t)840);
   CHECK(call(U,"EnumDisplayDevicesW",0,0,E,0)==1);
@@ -129,10 +129,10 @@ int main() {
   guest_write(ctx,E,(uint32_t)0xdead);
   CHECK(call("dwmapi.dll","DwmIsCompositionEnabled",E)==0);
   guest_read(ctx,E,mflags); CHECK(mflags==1);
-  CHECK(call(U,"GetSystemMetrics",0)==1920);
-  CHECK(call(U,"GetSystemMetrics",1)==1080);
+  CHECK(call(U,"GetSystemMetrics",0)==1280);
+  CHECK(call(U,"GetSystemMetrics",1)==720);
   CHECK(call(U,"GetSystemMetrics",80)==1);
-  CHECK(call("gdi32.dll","GetDeviceCaps",0,8)==1920);
+  CHECK(call("gdi32.dll","GetDeviceCaps",0,8)==1280);
   CHECK(call("gdi32.dll","GetDeviceCaps",0,12)==32);
   // ChangeDisplaySettings: enumerated mode ok, bogus BADMODE (-2).
   std::memset(ctx.mem+E,0,256); guest_write(ctx,E+172,(uint32_t)1920);

@@ -43,6 +43,13 @@ extern "C" int recomp_bind_import(int index, const char *dll,
       const char *what = "-"; const char *type = "-";
       if (auto ep = std::current_exception()) {
         try { std::rethrow_exception(ep); }
+        catch (const dmc5rt::GuestException &e) {
+          type = "GuestException";
+          static char buf[96];
+          std::snprintf(buf, sizeof buf, "code=0x%x flags=0x%x",
+                        e.code, e.flags);
+          what = buf;
+        }
         catch (const std::exception &e) { type = typeid(e).name(); what = e.what(); }
         catch (...) { type = "unknown"; }
       }
@@ -111,6 +118,27 @@ void call_shim(GenCpu *cpu, dmc5rt::ShimFn fn, const char *dll,
                  e.code, dll, name);
     std::fflush(stderr);
     std::_Exit(10 + (e.code & 0x3f));
+  } catch (const dmc5rt::GuestException &e) {
+    // RaiseException: guest SEH/C++ throw. This is NOT a host bug:
+    // the old catch(...) below labelled it type=unknown and
+    // _Exit(134)'d the whole app (device 2026-12-28 run_0_aoh1:
+    // presents=180 draw=1, new thread start=0x144422640, then
+    // abort_summary shim_exception via RaiseException). Log the
+    // exact code/info/return site and rethrow: the guest-thread
+    // launcher catches GuestException and ends only that thread
+    // with the exception code, app_entry catches it on the entry
+    // thread. Guest catch handlers in lifted frames are not
+    // dispatched yet -- that needs SEH unwind dispatch, and the
+    // code logged here is the evidence for it.
+    std::fprintf(stderr,
+        "checkpoint raise_exception code=0x%x flags=0x%x "
+        "info=0x%llx,0x%llx,0x%llx,0x%llx ret=0x%llx via %s!%s\n",
+        e.code, e.flags,
+        (unsigned long long)e.info[0], (unsigned long long)e.info[1],
+        (unsigned long long)e.info[2], (unsigned long long)e.info[3],
+        (unsigned long long)ret_addr, dll, name);
+    std::fflush(stderr);
+    throw;
   } catch (const std::exception &e) {
     // Uncaught shim exception used to std::terminate -> bare sig6
     // with no source in the tail (destroy_window run 2026-12-27).

@@ -1000,7 +1000,7 @@ int main() {
     CHECK(com_call(output, 7, G) == 0);  // GetDesc
     uint32_t right = 0, attached = 0;
     guest_read(ctx, G + 72, right); guest_read(ctx, G + 80, attached);
-    CHECK(right == 1920 && attached == 1);
+    CHECK(right == 1280 && attached == 1);
     CHECK(qi_ok(output, {0x00cddea8,0x939b,0x4b83,{0xa3,0x40,0xa6,0x85,0x22,0x66,0x66,0xcc}}));
     CHECK(get_parent_ok(output, {0x29038f61,0x3839,0x4626,{0x91,0xfd,0x08,0x68,0x79,0x01,0x1a,0x05}}));
     uint64_t ad4 = 0; guest_read(ctx, F, ad4);

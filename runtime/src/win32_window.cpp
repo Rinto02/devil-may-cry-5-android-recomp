@@ -109,7 +109,7 @@ constexpr uint64_t kDesktop = 0x7000ffffull;
 // reporting panel size here while DXGI said 1920x1080 left the
 // engine matching its config against two different displays
 // (silent-shutdown candidate, device 2026-12-27 shader=0).
-constexpr int32_t kDisplayW = 1920, kDisplayH = 1080, kDisplayHz = 120;
+constexpr int32_t kDisplayW = 1280, kDisplayH = 720, kDisplayHz = 120;  // user 2026-12-28: 1920 too heavy, run 720p
 constexpr uint64_t kMonitor = 0x72000000ull;
 struct NonClient { int32_t frame, caption, menu; };
 NonClient nonclient_for(uint32_t style, bool has_menu) {
@@ -1303,7 +1303,7 @@ constexpr uint32_t kDisplayModes[][2] = {
     {2560,1080},{2560,1440},{3440,1440},{3840,2160}};
 constexpr int32_t kDisplayModeCount =
     (int32_t)(sizeof(kDisplayModes) / sizeof(kDisplayModes[0])) * 2;
-constexpr int32_t kCurrentMode = 8 * 2 + 1;  // 1920x1080 @120
+constexpr int32_t kCurrentMode = 3 * 2 + 1;  // 1280x720 @120
 template <bool W> void s_enum_display(GuestCtx& c) {
   // (device, modeNum, DEVMODE*[, flags])  modeNum -1=current -2=registry
   int32_t mode = (int32_t)c.gpr[RDX];

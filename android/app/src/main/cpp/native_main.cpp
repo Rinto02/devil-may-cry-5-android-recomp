@@ -578,8 +578,8 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceCreated(JNIEnv* env,
     int32_t sw = ANativeWindow_getWidth(window);
     int32_t sh = ANativeWindow_getHeight(window);
     int32_t rc = ANativeWindow_setBuffersGeometry(
-        window, 1920, 1080, WINDOW_FORMAT_RGBA_8888);
-    shell_log(fmt("[shell-v1] buffers geometry %dx%d -> 1920x1080 rc=%d",
+        window, 1280, 720, WINDOW_FORMAT_RGBA_8888);
+    shell_log(fmt("[shell-v1] buffers geometry %dx%d -> 1280x720 rc=%d",
                   (int)sw, (int)sh, (int)rc));
   }
   DxvkShellMode mode = g_dxvk_mode == 0   ? DxvkShellMode::Off

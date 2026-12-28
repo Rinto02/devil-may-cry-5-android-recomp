@@ -68,6 +68,16 @@ void *run_thread(void *arg) {
     } catch (const dmc5rt::GuestExit &e) {
         fprintf(stderr, "checkpoint app guest_exit code=%d\n", e.code);
         r->ret = 1;
+    } catch (const dmc5rt::GuestException &e) {
+        // RaiseException on the entry thread: log and end the run,
+        // never let it escape the pthread into std::terminate.
+        fprintf(stderr,
+            "checkpoint app guest_exception code=0x%x flags=0x%x\n",
+            e.code, e.flags);
+        r->ret = 1;
+    } catch (...) {
+        fprintf(stderr, "checkpoint app entry_exception type=unknown\n");
+        r->ret = 1;
     }
     return nullptr;
 }
