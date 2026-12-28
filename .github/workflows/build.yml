@@ -1,9 +1,22 @@
-name: Build DMC5 Recomp Runtime
-on: [push, pull_request, workflow_dispatch]
+# The only workflow. Two jobs side by side:
+#  - test: runtime + host tests, then D3D11 triangle and COM bridge
+#    against real DXVK on lavapipe (no phone needed).
+#  - apk:  the one APK to install, dmc5-recomp-apk (game shell with
+#    DXVK bundled, stable-signed). Loads the Termux-built libraries,
+#    see docs/APP-LIB.md.
+name: Build DMC5 Recomp
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Clean-tree check (no game files / generated code)
@@ -58,62 +71,87 @@ jobs:
             -Lbuild -ldmc5rt -o build/com_bridge_host_test
           ./build/com_bridge_host_test
           python3 tools/audit_com_bridge.py
-          for t in shim_batch shim_batch2 shim_batch3 shim_batch4 vulkan_clear gen_loader audio_save prepare; do
+          for t in shim_batch shim_batch2 shim_batch3 shim_batch4 vulkan_clear gen_loader audio_save prepare guest_vma; do
             g++ -std=c++17 -Wall -Wextra -Iruntime/include tests/${t}_host_test.cpp \
               -Lbuild -ldmc5rt -o build/${t}_host_test
             ./build/${t}_host_test
           done
-      # Release APK + stable signing: android-apk job below builds
-      # assembleRelease and signs ONLY if the Actions secrets exist
-      # (DMC5_RECOMP_SIGN_KEYSTORE_B64 / DMC5_RECOMP_SIGN_PASS);
-      # otherwise it logs unsigned honestly. Never commit a keystore.
+      - name: DXVK host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build glslang-tools pkg-config libvulkan-dev mesa-vulkan-drivers
+          pipx install --force meson==1.6.1
+      - name: DXVK host build cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dxvk-host
+          key: dxvk-host-${{ runner.os }}-${{ hashFiles('dxvk-test/build_dxvk.sh') }}
+      - name: D3D11 triangle
+        run: dxvk-test/test_host.sh "$RUNNER_TEMP/dxvk-host"
+      - name: COM bridge end-to-end
+        run: dxvk-test/test_bridge_host.sh "$RUNNER_TEMP/dxvk-host"
 
-  android-apk:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.7' }
-      - name: Install SDK/NDK/CMake
+      - name: DXVK Android libs cache
+        id: dxvk
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dxvk/*.so
+          key: dxvk-android-ndk28.2-${{ hashFiles('dxvk-test/build_dxvk.sh', 'dxvk-test/shim/**') }}
+      - name: SDK, NDK, CMake
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-34" "build-tools;34.0.0" \
             "cmake;3.22.1" "ndk;26.3.11579264" >/dev/null
-      - name: Build debug + release APK (shell only, no game code)
+      - name: Build DXVK and the window shim
+        if: steps.dxvk.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build glslang-tools pkg-config
+          pipx install --force meson==1.6.1
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" >/dev/null
+          ANDROID_NDK="$ANDROID_HOME/ndk/28.2.13676358" dxvk-test/build_dxvk.sh android "$RUNNER_TEMP/dxvk"
+      - name: Bundle DXVK libs
+        run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          for lib in libdxvk_d3d11.so libdxvk_dxgi.so libSDL3.so; do
+            cp "$RUNNER_TEMP/dxvk/$lib" android/app/src/main/jniLibs/arm64-v8a/
+          done
+      - name: Build APK (stable-signed; pull requests without secrets get a compile check)
+        id: build
         working-directory: android
-        run: gradle :app:assembleDebug :app:assembleRelease --stacktrace
-      - name: Sign release APK if stable signing secrets exist
         env:
           SIGN_KEYSTORE_B64: ${{ secrets.DMC5_RECOMP_SIGN_KEYSTORE_B64 }}
           SIGN_PASS: ${{ secrets.DMC5_RECOMP_SIGN_PASS }}
         run: |
           set -euo pipefail
-          UNSIGNED=$(ls android/app/build/outputs/apk/release/*-unsigned.apk)
-          if [ -z "${SIGN_KEYSTORE_B64:-}" ] || [ -z "${SIGN_PASS:-}" ]; then
-            echo "release signing secrets absent: $UNSIGNED stays UNSIGNED"
-            echo "(install-in-place updates need the stable key; debug APK"
-            echo " artifact below is the installable one for now)"
+          if [ -z "$SIGN_KEYSTORE_B64" ] || [ -z "$SIGN_PASS" ]; then
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || { echo "FAIL stable signing secrets missing"; exit 1; }
+            gradle :app:assembleDebug --stacktrace
             exit 0
           fi
-          echo "$SIGN_KEYSTORE_B64" | base64 -d > /tmp/sign.keystore
-          BT="$ANDROID_HOME/build-tools/34.0.0"
-          "$BT/zipalign" -f 4 "$UNSIGNED" /tmp/aligned.apk
-          "$BT/apksigner" sign --ks /tmp/sign.keystore \
-            --ks-pass "pass:$SIGN_PASS" \
-            --out android/app/build/outputs/apk/release/dmc5-recomp-release.apk \
-            /tmp/aligned.apk
-          "$BT/apksigner" verify --verbose \
-            android/app/build/outputs/apk/release/dmc5-recomp-release.apk
-          rm -f /tmp/sign.keystore /tmp/aligned.apk
-          echo "release APK signed with stable key (update-in-place OK)"
+          echo "$SIGN_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/sign.p12"
+          # run_number only grows, so each APK installs over the last one.
+          DMC5_SIGN_KEYSTORE="$RUNNER_TEMP/sign.p12" DMC5_SIGN_PASS="$SIGN_PASS" \
+            gradle :app:assembleRelease -Pdmc5VersionCode=$((1000 + GITHUB_RUN_NUMBER)) --stacktrace
+          rm -f "$RUNNER_TEMP/sign.p12"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs \
+            app/build/outputs/apk/release/*.apk | head -5
+          unzip -l app/build/outputs/apk/release/*.apk > "$RUNNER_TEMP/apk.txt"
+          for lib in libdxvk_d3d11.so libdxvk_dxgi.so libSDL3.so libdmc5recomp_shell.so; do
+            grep "lib/arm64-v8a/$lib" "$RUNNER_TEMP/apk.txt" || { echo "FAIL APK missing $lib"; exit 1; }
+          done
+          echo "signed=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
+        if: steps.build.outputs.signed == 'true'
         with:
-          name: dmc5-recomp-shell-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dmc5-recomp-shell-release-apk
+          name: dmc5-recomp-apk
           path: android/app/build/outputs/apk/release/*.apk

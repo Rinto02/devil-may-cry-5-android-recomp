@@ -52,8 +52,9 @@ Verified from the current `main` branch files:
   window, pak load and D3D11 setup.
 - `android/` shell is D1/D3 device-proven (Vulkan clear/present);
   game code is not integrated into the APK yet.
-- `.github/workflows/build.yml` builds host runtime + tests and the
-  shell APK (ccache, stable signing via secrets).
+- `.github/workflows/build.yml` (the only workflow) builds and tests
+  the runtime and DXVK bridge, and the one APK (stable signing via
+  secrets).
 - D3D11/DXGI COM objects are device-proven to backbuffer RTV; the
   DXVK COM bridge (factory→context slots 3–147) is host/CI-proven
   opt-in (`DMC5RT_DXVK=1`), game shader/Present through it ⬜.

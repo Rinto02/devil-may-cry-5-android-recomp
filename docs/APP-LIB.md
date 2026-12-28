@@ -4,7 +4,7 @@ The game's generated code exists only on the player's phone, so the APK
 cannot ship it. Termux builds it into a library and the APK loads it,
 which gives it a window for DXVK. ABI: `runtime/include/dmc5rt/app_entry.h`.
 
-Needs the APK from the "DXVK triangle test" workflow, artifact
+Needs the APK from the "Build DMC5 Recomp" workflow, artifact
 `dmc5-recomp-apk` (stable-signed release, installs in place).
 
 ## Step 1: probe (no game files)

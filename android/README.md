@@ -107,11 +107,10 @@ directory) or let CI provide Gradle, then:
 # APK: app/build/outputs/apk/debug/app-debug.apk
 ```
 
-DXVK shell APK: the `dxvk-test` workflow (branches `dxvk-test`,
-`dxvk-step-integration`) builds DXVK once and bundles
-`libdxvk_d3d11.so`/`libdxvk_dxgi.so`/`libSDL3.so` into this shell's
-jniLibs (legacy/extracted packaging so dlopen-by-path works),
-artifact `dmc5-recomp-dxvk-shell-apk`, APK contents verified in CI.
+CI builds one APK (workflow "Build DMC5 Recomp", artifact
+`dmc5-recomp-apk`): this shell with `libdxvk_d3d11.so`,
+`libdxvk_dxgi.so` and `libSDL3.so` in jniLibs (legacy/extracted
+packaging so dlopen-by-path works).
 On surface creation `dxvk_shell_setup()` sets the host window +
 `DMC5RT_DXVK=1`/`DMC5RT_DXVK_DIR=nativeLibraryDir`/
 `DXVK_WSI_DRIVER=SDL3`/`DXVK_LOG_PATH=filesDir`, probes the backend,
@@ -123,11 +122,12 @@ window: `enabled=0 reason=libs_absent_forced|backend_load_failed|
 no_host_window` + on-screen DXVK FAIL (honest fail, no fake frame).
 Force/off: `adb shell am start -n dev.rinto02.dmc5recomp/.MainActivity
 --ei dmc5rt_dxvk 1` (1=force, 0=off/clear diagnostic, -1=auto).
-The `build.yml` shell APK has no DXVK libs: auto mode logs
+A local build without DXVK libs: auto mode logs
 `reason=libs_absent_shell_only clear_loop=1` and runs the clear
-diagnostic below. Game code is not integrated into either APK yet.
+diagnostic below. Game code is loaded from Termux-built libraries,
+see `docs/APP-LIB.md`.
 
-Device test: install the debug APK, launch, confirm the animated clear
+Device test: install the APK, launch, confirm the animated clear
 color + status overlay, and capture logcat filtered on
 `dmc5recomp-shell` (proof lines above) plus a screenshot. Rotate /
 background / foreground to exercise swapchain recreation; connect a
@@ -142,11 +142,10 @@ frame/boot claim.
 
 ## Signing
 
-Debug builds use the standard debug key. CI builds debug + release;
-the release APK is signed with a stable keystore from Actions secrets
-(`DMC5_RECOMP_SIGN_KEYSTORE_B64` / `DMC5_RECOMP_SIGN_PASS`) **only if
-those secrets exist**, otherwise CI logs it unsigned honestly and the
-debug artifact is the installable one. Never commit a keystore.
+CI builds the release APK signed with a stable keystore from Actions
+secrets (`DMC5_RECOMP_SIGN_KEYSTORE_B64` / `DMC5_RECOMP_SIGN_PASS`);
+without them a push fails and a pull request only compile-checks.
+Local debug builds use the standard debug key. Never commit a keystore.
 
 ### Where this stands (2026-12-27)
 

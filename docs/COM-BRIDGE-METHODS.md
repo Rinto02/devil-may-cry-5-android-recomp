@@ -34,12 +34,9 @@ reason=` and shows ready/FAIL on the status line. Auto + no libs =
 shell-only APK, env off, Vulkan clear diagnostic owns the surface.
 Force/bundled + absent/broken libs or no window = env stays on
 (guest D3D11 creation fails honestly), clear loop does not take
-the surface. The `dxvk-test` workflow builds DXVK once and bundles
-the same libs into both the triangle APK and the shell APK
-(artifact `dmc5-recomp-dxvk-shell-apk`, contents verified in CI);
-`build.yml`'s shell APK stays DXVK-free. Game code is not yet
-integrated into the shell APK, so that APK proves bundling +
-bridge-ready/fail status only — no game frame claim.
+the surface. CI ("Build DMC5 Recomp") bundles the DXVK libs into the one shell
+APK (artifact `dmc5-recomp-apk`). The game runs in it only as a
+Termux-built library (`docs/APP-LIB.md`) — no game frame claim.
 
 Termux/link_entry: `DMC5RT_DXVK=1 DMC5RT_DXVK_DIR=<libs dir>
 ENTRY_CALL=1 bash tools/link_entry.sh` — env exported through to
