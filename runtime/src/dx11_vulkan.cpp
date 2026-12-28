@@ -1207,8 +1207,28 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
     if (slot==12||slot==13||slot==20||slot==21||slot==38||slot==39||
         slot==40||slot==41||slot==42) cat(g_draw, "draw");
     else if (slot>=50 && slot<=53) cat(g_clear, "clear");
-    else if (slot==33||slot==34) cat(g_om_rt, "om_rt");
-    else if (slot==44) cat(g_viewport, "viewport");
+    else if (slot==33||slot==34) {
+      // First-binding values (audit 2026-12-28): device logs showed
+      // om_rt=0 with no bridge_com slot33/34 line at all, i.e. the
+      // guest had not reached binding yet -- not a binding failure.
+      // Log num/rtv0/dsv once so the first real bind is visible.
+      if (c && g_om_rt.load()==0) {
+        uint64_t rtv0=0; if (c->gpr[8]) guest_read(*c, c->gpr[8], rtv0);
+        std::fprintf(stderr,"checkpoint d3d11 first_om_bind slot=%d num=%llu rtv0=0x%llx dsv=0x%llx\n",
+          slot,(unsigned long long)c->gpr[RDX],
+          (unsigned long long)rtv0,(unsigned long long)c->gpr[9]);
+      }
+      cat(g_om_rt, "om_rt");
+    }
+    else if (slot==44) {
+      if (c && g_viewport.load()==0) {
+        float w=0,h=0;
+        if (c->gpr[8]) { guest_read(*c,c->gpr[8]+8,w); guest_read(*c,c->gpr[8]+12,h); }
+        std::fprintf(stderr,"checkpoint d3d11 first_viewport num=%llu w=%.0f h=%.0f\n",
+          (unsigned long long)c->gpr[RDX],(double)w,(double)h);
+      }
+      cat(g_viewport, "viewport");
+    }
     else if (slot==17) cat(g_ia_layout, "ia_layout");
     else if (slot==111) cat(g_flush, "flush");
     if ((slot==12||slot==41) && g_draw.load() <= 3)
