@@ -13,7 +13,7 @@ android {
         // 26 = first release with a stable Vulkan loader + adaptive icons.
         minSdk 26
         targetSdk 34
-        versionCode (project.findProperty('dmc5VersionCode') ?: '1') as int
+        versionCode = Integer.parseInt((project.findProperty('dmc5VersionCode') ?: '1').toString())
         versionName "0.2.0-apk-link"
 
         ndk {
