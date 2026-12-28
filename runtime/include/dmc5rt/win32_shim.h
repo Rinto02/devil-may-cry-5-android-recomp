@@ -26,6 +26,14 @@ bool reset_event_handle(uint64_t handle);
 // Mint a real event handle for host-side contracts that hand one to
 // the guest (DXGI frame-latency waitable object). CloseHandle-able.
 uint64_t create_event_handle(bool manual_reset, bool initial_signaled);
+// DXGI frame-latency waitable is semaphore-like: initially holds
+// maxLatency tokens, each Present releases one (capped at max).
+uint64_t create_semaphore_handle(long initial, long maximum);
+bool release_semaphore_handle(uint64_t handle);
+bool sync_handle_live(uint64_t handle);
+// PostThreadMessage validity + MsgWait alertable APC delivery.
+bool guest_tid_known(uint32_t tid);
+int run_pending_apcs_now(GuestCtx& c);
 // Make an existing non-sync handle waitable (file handle: Win32
 // signals it on overlapped completion when OVERLAPPED.hEvent is
 // null). Not added to the CloseHandle live set -- the owning

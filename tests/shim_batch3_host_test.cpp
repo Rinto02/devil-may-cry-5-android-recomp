@@ -872,6 +872,10 @@ int main() {
       uint64_t fl = com_call(swap, 33);
       CHECK(fl != 0);
       CHECK(com_call(swap, 33) == fl);       // same object each call
+      // Semaphore-like: latency=2 holds 2 tokens initially
+      // (pipeline-fill waits before first Present), Present
+      // releases one more.
+      CHECK(call(K, "WaitForSingleObject", fl, 0) == 0);
       CHECK(call(K, "WaitForSingleObject", fl, 0) == 0);
       CHECK(call(K, "WaitForSingleObject", fl, 0) == 0x102);
       CHECK(com_call(swap, 8, 0, 0) == 0);   // Present

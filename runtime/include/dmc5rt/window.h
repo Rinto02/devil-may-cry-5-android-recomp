@@ -27,6 +27,9 @@ constexpr uint32_t PM_REMOVE = 0x0001;
 // Host/platform input adapters enqueue events through this boundary.
 bool post_virtual_message(uint64_t hwnd, uint32_t message,
                           uint64_t wparam, uint64_t lparam);
+// DXGI resize/fullscreen: post WM_SIZE+WM_DISPLAYCHANGE to the
+// swapchain's own window and invalidate it (WM_PAINT follows).
+bool post_resize_messages(uint64_t hwnd, uint32_t width, uint32_t height);
 
 void register_user32_window_shims();
 // Guest-thread teardown: Win32 destroys the exiting thread's windows

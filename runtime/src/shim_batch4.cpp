@@ -3634,7 +3634,13 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
       if (slot >= 3 && slot <= 18) { ret(c, 0); return; }  // notify/set/step
       break;
     case kAXAudio2:
-      if (slot == 3 || slot == 4) { ret(c, 0); return; }  // callbacks
+      if (slot == 3) {  // RegisterForCallbacks(pCallback)
+        guest_write(c, self + 80, c.gpr[RDX]);
+        std::fprintf(stderr, "checkpoint xaudio2 RegisterForCallbacks cb=0x%llx\n",
+                     (unsigned long long)c.gpr[RDX]);
+        ret(c, 0); return;
+      }
+      if (slot == 4) { guest_write(c, self + 80, (uint64_t)0); ret(c, 0); return; }
       if (slot == 5) {  // CreateSourceVoice(pp, fmt, flags, ratio, cb, sends, fx)
         uint32_t ch, rate, bits; bool fl;
         if (!c.gpr[8] || !parse_wave_format(c, c.gpr[8], ch, rate, bits, fl)) {
@@ -3647,6 +3653,10 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
         uint64_t o = amake(c, kAXSource);
         if (!o) { ret(c, 0x80004005ull); return; }
         store_format(c, o, ch, rate, bits, fl);
+        // pCallback is stack arg 1 (pp,fmt,flags,ratio,cb,...):
+        // never stored before, so OnBufferEnd never fired and a
+        // refill-on-callback producer parked forever.
+        guest_write(c, o + 80, sarg(c, 1));
         std::fprintf(stderr, "checkpoint xaudio2 CreateSourceVoice ch=%u rate=%u bits=%u float=%u\n",
                      afield(c, o, 16), afield(c, o, 20), afield(c, o, 24), afield(c, o, 28));
         awrite_out(c, c.gpr[RDX], o, "CreateSourceVoice pp");
@@ -3723,12 +3733,28 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
         }
         if (slot == 24) {  // SubmitSourceBuffer(pBuffer, pBufferWMA)
           uint64_t buf = c.gpr[RDX];
-          uint32_t bytes = 0; uint64_t data = 0;
+          uint32_t bytes = 0, bflags = 0; uint64_t data = 0, ctx = 0;
+          guest_read(c, buf, bflags);
           guest_read(c, buf + 4, bytes); guest_read(c, buf + 8, data);
+          guest_read(c, buf + 40, ctx);  // pContext
           uint32_t block = afield(c, self, 16) * (afield(c, self, 24) / 8);
           uint32_t frames = block ? bytes / block : 0;
           audio_submit_pcm(c, data, frames, afield(c, self, 16),
                            afield(c, self, 24), afield(c, self, 28) != 0);
+          uint64_t cb = 0; guest_read(c, self + 80, cb);
+          if (cb) {
+            // Buffer consumed synchronously: fire OnBufferStart(3)/
+            // OnBufferEnd(4) (+OnStreamEnd(2) on END_OF_STREAM).
+            static thread_local int depth = 0;
+            if (depth < 64) {
+              depth++;
+              call_guest_com(c, cb, 3, ctx, 0, 0, "xaudio2_cb");
+              call_guest_com(c, cb, 4, ctx, 0, 0, "xaudio2_cb");
+              if (bflags & 0x40)
+                call_guest_com(c, cb, 2, 0, 0, 0, "xaudio2_cb");
+              depth--;
+            }
+          }
           ret(c, 0); return;
         }
         if (slot == 28) {  // GetState(pState, flags)

@@ -1188,19 +1188,26 @@ uint64_t guest_arg(GuestCtx& c, int i) {
 // IO on events. Our transition posted nothing, so a frame loop
 // gated on the resize message never submitted the next frame.
 void post_swapchain_window_message(GuestCtx* c, uint64_t self,
-                                   const char* why) {
-  uint32_t w = 0, h = 0;
-  if (c && self) { guest_read(*c, self + 48, w); guest_read(*c, self + 52, h); }
+                                   const char* why,
+                                   uint32_t arg_w = 0, uint32_t arg_h = 0) {
+  uint32_t w = arg_w, h = arg_h;
+  uint64_t hwnd = 0;
+  if (c && self) {
+    if (!w) guest_read(*c, self + 48, w);
+    if (!h) guest_read(*c, self + 52, h);
+    guest_read(*c, self + 40, hwnd);  // swapchain's own window
+  }
   if (!w) w = 1920;
   if (!h) h = 1080;
-  uint64_t hwnd = g_last_guest_hwnd.load();
-  uint64_t lp = (uint64_t)(uint16_t)w | ((uint64_t)(uint16_t)h << 16);
-  bool a = post_virtual_message(hwnd, WM_SIZE, 0, lp);
-  bool b = post_virtual_message(hwnd, 0x007e /*WM_DISPLAYCHANGE*/, 32, lp);
+  if (!hwnd) hwnd = g_last_guest_hwnd.load();
+  // WM_SIZE + WM_DISPLAYCHANGE + paint invalidation to the
+  // swapchain's own hwnd (was: global last hwnd, stale desc size,
+  // no WM_PAINT -- main dispatched SIZE then parked, paint_dirty=0).
+  bool posted = post_resize_messages(hwnd, w, h);
   std::fprintf(stderr,
       "checkpoint dxgi window_message why=%s hwnd=0x%llx size=%ux%u "
       "posted=%d\n",
-      why, (unsigned long long)hwnd, w, h, (a && b) ? 1 : 0);
+      why, (unsigned long long)hwnd, w, h, posted ? 1 : 0);
 }
 void bridge_milestone(Kind kind, int slot, uint32_t hr,
                       GuestCtx* c = nullptr, uint64_t self = 0) {
@@ -1213,7 +1220,7 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
     // so a guest waiting on it after Present #1 parked INFINITE
     // (device 2026-12-28 presents=1 stall candidate).
     if (c && self) { uint64_t ev = 0; guest_read(*c, self + 224, ev);
-      if (ev) signal_event_handle(ev); }
+      if (ev && !release_semaphore_handle(ev)) signal_event_handle(ev); }
     if (dx11_present_count() <= 3) milestone_note("present");
     if (dx11_present_count() <= 3 || dx11_present_count() % 60 == 0)
       std::fprintf(stderr, "checkpoint dxvk_bridge Present count=%llu\n",
@@ -1224,10 +1231,16 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
     // ResizeBuffers1 (bridge). Slot 39 was missing: a guest
     // resizing via IDXGISwapChain3::ResizeBuffers1 got no WM_SIZE
     // producer message (fake path already posted it).
+    uint32_t aw = 0, ah = 0;
+    if (c && (slot == 13 || slot == 39)) {
+      aw = (uint32_t)c->gpr[8]; ah = (uint32_t)c->gpr[9];
+    } else if (c && slot == 14 && c->gpr[RDX]) {
+      guest_read(*c, c->gpr[RDX], aw); guest_read(*c, c->gpr[RDX] + 4, ah);
+    }
     post_swapchain_window_message(c, self,
         slot == 10 ? "SetFullscreenState" :
         slot == 13 ? "ResizeBuffers" :
-        slot == 39 ? "ResizeBuffers1" : "ResizeTarget");
+        slot == 39 ? "ResizeBuffers1" : "ResizeTarget", aw, ah);
   } else if (kind == kSwapChain && slot == 9) {
     milestone_note("getbuffer");
   } else if (kind == kFactory &&
@@ -1736,6 +1749,35 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   if (kind == kContext) { bool handled = false;
     bridge_context_override(c, slot, self, host, &handled);
     if (handled) return true; }
+  if (kind == kDxgiDevice && slot == 16) {
+    // EnqueueSetEvent: generic bridge forwarded the GUEST event
+    // handle (0x100xx) to host DXVK as a host HANDLE -- host
+    // signaled nothing the guest can wait on, frame-sync waiter
+    // parked INFINITE after Present. Work is synchronous here:
+    // signal the guest event like the fake path.
+    bool ok = c.gpr[RDX] && signal_event_handle(c.gpr[RDX]);
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1) < 16)
+      std::fprintf(stderr,
+          "checkpoint dxvk_bridge EnqueueSetEvent event=0x%llx "
+          "signaled=%d tid=%u\n",
+          (unsigned long long)c.gpr[RDX], (int)ok, guest_current_tid());
+    c.gpr[RAX] = ok ? kSOk : kEInvalidArg; return true;
+  }
+  if ((kind == kDevice && slot == 65) ||
+      (kind == kFactory && (slot == 19 || slot == 22 || slot == 30)) ||
+      (kind == kAdapter && (slot == 12 || slot == 16))) {
+    // Register*StatusEvent / RegisterDeviceRemovedEvent(event,
+    // cookie*): never forward the guest handle to the host. The
+    // event simply never signals (no device removal / occlusion
+    // change in this runtime), which is the honest state.
+    if (c.gpr[8]) guest_write(c, c.gpr[8], (uint32_t)1);
+    std::fprintf(stderr,
+        "checkpoint dxvk_bridge RegisterStatusEvent kind=%u slot=%d "
+        "event=0x%llx stored=1\n",
+        kind, slot, (unsigned long long)c.gpr[RDX]);
+    c.gpr[RAX] = kSOk; return true;
+  }
   if (kind == kSwapChain && slot == 33) {
     // GetFrameLatencyWaitableObject: host DXVK returns a host
     // HANDLE value the guest would WaitForSingleObject on -- not a
@@ -1743,12 +1785,18 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     // auto-reset event (initially signaled), re-signaled by
     // bridge Present above. Same contract as the fake path.
     uint64_t ev = 0; guest_read(c, self + 224, ev);
-    if (!ev) {
-      ev = create_event_handle(false, true);
+    if (!ev || !sync_handle_live(ev)) {
+      // Semaphore-like: initially maxLatency tokens (pipeline fill
+      // waits before first Present must not deadlock), Present
+      // releases one. Guest CloseHandle + re-get recreates.
+      long lat = (long)field32(c, self, 216);
+      if (lat < 1) lat = 1;
+      ev = create_semaphore_handle(lat, lat);
       guest_write(c, self + 224, ev);
       std::fprintf(stderr,
-          "checkpoint dxvk_bridge frame_latency_waitable event=0x%llx\n",
-          (unsigned long long)ev);
+          "checkpoint dxvk_bridge frame_latency_waitable event=0x%llx "
+          "latency=%ld\n",
+          (unsigned long long)ev, lat);
     }
     c.gpr[RAX] = ev; return true;
   }
@@ -1958,8 +2006,9 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         (fail_hr && n_fail <= 2))
       std::fprintf(stderr,
           "checkpoint bridge_com kind=%u slot=%d name=%s hr=0x%x "
-          "count=%d rdx=0x%llx r8=0x%llx r9=0x%llx\n",
+          "count=%d tid=%u rdx=0x%llx r8=0x%llx r9=0x%llx\n",
           kind, slot, com_slot_name(kind, slot), hr, n_seen,
+          guest_current_tid(),
           (unsigned long long)c.gpr[RDX],
           (unsigned long long)c.gpr[8],
           (unsigned long long)c.gpr[9]);
@@ -2486,7 +2535,7 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         if (!g_init) dx11_init(nullptr);
         dx11_present();
         { uint64_t ev = 0; guest_read(c, self + 224, ev);
-          if (ev) signal_event_handle(ev); } if(dx11_present_count()<=3||dx11_present_count()%10==0) milestone_print("present");
+          if (ev && !release_semaphore_handle(ev)) signal_event_handle(ev); } if(dx11_present_count()<=3||dx11_present_count()%10==0) milestone_print("present");
         if (dx11_present_count() <= 3 || dx11_present_count() % 60 == 0)
           std::fprintf(stderr, "checkpoint dxgi Present count=%llu\n",
                        (unsigned long long)dx11_present_count());
@@ -2517,9 +2566,12 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
       // GetFrameLatencyWaitableObject 34/35 matrix. SwapChain3: 36
       // GetCurrentBackBufferIndex 37 CheckColorSpaceSupport 38
       // SetColorSpace1 39 ResizeBuffers1. SwapChain4: 40 SetHDRMetaData.
-      if (slot == 29) {
+      if (slot == 29) {  // SetSourceSize
         guest_write(c, self + 48, (uint32_t)c.gpr[RDX]);
         guest_write(c, self + 52, (uint32_t)c.gpr[8]);
+        post_swapchain_window_message(&c, self, "SetSourceSize",
+                                      (uint32_t)c.gpr[RDX],
+                                      (uint32_t)c.gpr[8]);
         c.gpr[RAX] = kSOk; return;
       }
       if (slot == 30) {
@@ -2538,12 +2590,15 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
       }
       if (slot == 33) {  // GetFrameLatencyWaitableObject
         uint64_t ev = 0; guest_read(c, self + 224, ev);
-        if (!ev) {
-          ev = create_event_handle(false, true);
+        if (!ev || !sync_handle_live(ev)) {
+          long lat = (long)field32(c, self, 216);
+          if (lat < 1) lat = 1;
+          ev = create_semaphore_handle(lat, lat);
           guest_write(c, self + 224, ev);
           std::fprintf(stderr,
-              "checkpoint dxgi frame_latency_waitable event=0x%llx\n",
-              (unsigned long long)ev);
+              "checkpoint dxgi frame_latency_waitable event=0x%llx "
+              "latency=%ld\n",
+              (unsigned long long)ev, lat);
         }
         c.gpr[RAX] = ev; return;
       }
@@ -2562,6 +2617,9 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
       if (slot == 39) {  // ResizeBuffers1(count,w,h,format,flags,...)
         if (c.gpr[8]) guest_write(c, self + 48, (uint32_t)c.gpr[8]);
         if (c.gpr[9]) guest_write(c, self + 52, (uint32_t)c.gpr[9]);
+        post_swapchain_window_message(&c, self, "ResizeBuffers1",
+                                      (uint32_t)c.gpr[8],
+                                      (uint32_t)c.gpr[9]);
         c.gpr[RAX] = kSOk; return;
       }
       if (slot >= 19 && slot <= 28) { c.gpr[RAX] = kSOk; return; }
@@ -2586,7 +2644,10 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         c.gpr[RAX] = kSOk; return;
       }
       if (slot == 14) {  // ResizeTarget
-        post_swapchain_window_message(&c, self, "ResizeTarget");
+        uint32_t aw = 0, ah = 0;
+        if (c.gpr[RDX]) { guest_read(c, c.gpr[RDX], aw);
+                          guest_read(c, c.gpr[RDX] + 4, ah); }
+        post_swapchain_window_message(&c, self, "ResizeTarget", aw, ah);
         c.gpr[RAX] = kSOk; return; }
       if (slot == 15) {  // GetContainingOutput: the one display
         if (!c.gpr[RDX]) { c.gpr[RAX] = kEInvalidArg; return; }
@@ -3066,6 +3127,26 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
       }
       if (slot>=50 && slot<=53) {  // Clear RTV/UAVUint/UAVFloat/DSV
         if (!g_clear.load()) milestone_note("clear"); else g_clear++;
+      }
+      if (slot == 146 || slot == 147) {
+        // Context4 Signal(fence,value) / Wait(fence,value): advance
+        // the fence completed value + signal pending events (was
+        // no-op S_OK: fence completion via context never advanced,
+        // SetEventOnCompletion waiters parked forever).
+        uint64_t fence = c.gpr[RDX], value = c.gpr[8];
+        if (fence && guest_range(c, fence, 288)) {
+          uint64_t completed = 0; guest_read(c, fence + 256, completed);
+          if (slot == 146 && value > completed) {
+            guest_write(c, fence + 256, value);
+            uint64_t pv = 0, pev = 0;
+            guest_read(c, fence + 264, pv); guest_read(c, fence + 272, pev);
+            if (pev && value >= pv) {
+              signal_event_handle(pev);
+              guest_write(c, fence + 272, (uint64_t)0);
+            }
+          }
+        }
+        c.gpr[RAX] = kSOk; return;
       }
       // Remaining context methods: void state/draw, accept no-op
       // until Vulkan backend records them; never E_NOTIMPL for void ABI.

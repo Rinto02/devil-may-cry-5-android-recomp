@@ -217,11 +217,22 @@ int main() {
   c.gpr[RCX]=0xdead; c.gpr[RDX]=0x0400; c.gpr[8]=0; c.gpr[9]=0; post(c);
   assert(c.gpr[RAX]==0);
 
-  // Queue cap: flooding a dead tid drops past 8192, never grows
+  // PostThreadMessage to an unknown tid fails honestly
+  // (ERROR_INVALID_THREAD_ID), no orphan queue.
+  c.gpr[RCX]=0x7777; c.gpr[RDX]=0x0402; c.gpr[8]=0; c.gpr[9]=0;
+  post_thread(c); assert(c.gpr[RAX]==0);
+  // Queue cap: flooding past 8192 fails honestly, never grows
   // unbounded (teardown poster with no pumper, 2026-12-26).
+  int posted_ok = 0;
   for (int i = 0; i < 9000; i++) {
-    c.gpr[RCX]=0x7777; c.gpr[RDX]=0x0402; c.gpr[8]=0; c.gpr[9]=0;
-    post_thread(c); assert(c.gpr[RAX]==1);
+    c.gpr[RCX]=0x1000; c.gpr[RDX]=0x0402; c.gpr[8]=0; c.gpr[9]=0;
+    post_thread(c); if (c.gpr[RAX]==1) posted_ok++;
+  }
+  assert(posted_ok > 8000 && posted_ok < 9000);
+  for (int i = 0; i < posted_ok; i++) {  // drain flood
+    c.gpr[RSP]=0x8000; put_stack_arg(c,0x28,PM_REMOVE);
+    c.gpr[RCX]=0x4000; c.gpr[RDX]=0; c.gpr[8]=0x0402; c.gpr[9]=0x0402;
+    peek(c); assert(c.gpr[RAX]==1);
   }
   // DestroyWindow kills its timers + purges queued msgs for hwnd.
   c.gpr[RCX]=hwnd; c.gpr[RDX]=9; c.gpr[8]=10; c.gpr[9]=0; set_timer(c);

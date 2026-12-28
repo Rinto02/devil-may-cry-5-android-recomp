@@ -1739,6 +1739,7 @@ void complete_overlapped(GuestCtx& c, uint64_t overlapped, uint32_t bytes,
   guest_write(c, overlapped + 8, (uint64_t)bytes);
   uint64_t ev = 0;
   guest_read(c, overlapped + 24, ev);
+  ev &= ~1ull;  // hEvent low bit = no-completion-port flag, not handle
   if (ev) signal_event_handle(ev);
   else if (file_handle) signal_event_handle(file_handle);
 }
@@ -1767,10 +1768,13 @@ bool start_async_io(GuestCtx& c, std::shared_ptr<FileObj> o, bool is_write,
       if (is_write) std::fflush(o->f);
     }
     if (is_write) diag_file_write(got); else diag_file_read(got);
+    uint32_t err = (!is_write && got < want) ? 38 : 0;  // HANDLE_EOF
     if (bytes_out) guest_write(tc, bytes_out, (uint32_t)got);
-    complete_overlapped(tc, overlapped, (uint32_t)got, 0, file_handle);
+    // done BEFORE signaling: an event-woken waiter calling
+    // GetOverlappedResult(wait=FALSE) got spurious IO_INCOMPLETE.
     { std::lock_guard<std::mutex> g(pend->m);
-      pend->done = true; pend->bytes = (uint32_t)got; }
+      pend->done = true; pend->bytes = (uint32_t)got; pend->err = err; }
+    complete_overlapped(tc, overlapped, (uint32_t)got, err, file_handle);
     pend->cv.notify_all();
     if (rw_log_on(want))
       std::fprintf(stderr,
@@ -1876,15 +1880,18 @@ void s_get_overlapped_result(GuestCtx& c) {
   }
   uint64_t tok = diag_wait_begin("GetOverlappedResult", c.gpr[RCX],
                                  c.gpr[9] ? 0xffffffffu : 0, guest_ret(c));
-  bool done;
+  bool done; uint32_t perr = 0;
   {
     std::unique_lock<std::mutex> lk(pend->m);
     if (c.gpr[9]) pend->cv.wait(lk, [&] { return pend->done; });
-    done = pend->done;
+    done = pend->done; perr = pend->err;
     if (done) guest_write(c, c.gpr[8], pend->bytes);
   }
   diag_wait_end(tok, done ? "complete" : "incomplete");
   if (!done) { set_last_error(996); c.gpr[RAX] = 0; return; }  // IO_INCOMPLETE
+  if (perr) { set_last_error(perr); c.gpr[RAX] = 0;
+    std::lock_guard<std::mutex> g(o->pend_m); o->pending.erase(c.gpr[RDX]);
+    return; }
   { std::lock_guard<std::mutex> g(o->pend_m); o->pending.erase(c.gpr[RDX]); }
   c.gpr[RAX] = 1;
 }
