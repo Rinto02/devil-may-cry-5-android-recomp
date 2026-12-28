@@ -217,7 +217,7 @@ if [ -n "$_rt_pending" ]; then
     o="$1/$(basename "$2").o"
     case "$2" in *.c) cc="${CC:-clang}"; std="-std=c11";; *) cc="${CXX:-c++}"; std="-std=c++17";; esac
     "$cc" -c -fPIC -O2 -g0 -w $std -I"$3/runtime/include" "$2" -o "$o" && touch "$o.o2"
-  ' _ "$RT_OBJ" {} "$ROOT" || echo "checkpoint rt_compile FAIL"
+  ' _ "$RT_OBJ" {} "$ROOT" || { echo "FAIL: rt_compile (see compiler errors above); not linking stale/missing runtime objects"; exit 1; }
 fi
 # Device 2026-12-27 regression: an absent/empty extra.stamp made the
 # FIRST candidate "" (no libs). A shared link succeeds with undefined

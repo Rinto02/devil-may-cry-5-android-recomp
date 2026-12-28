@@ -3,9 +3,11 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 #include <vector>
 #if defined(__ANDROID__)
 #include <aaudio/AAudio.h>
+#include <dlfcn.h>
 #endif
 namespace dmc5rt {
 namespace {
@@ -18,6 +20,77 @@ bool g_init = false, g_paused = false;
 #if defined(__ANDROID__)
 AAudioStream* g_stream = nullptr;
 bool g_device_open = false;
+// AAudio is API 26+; Termux clang defaults to a lower API level, so
+// direct calls fail to compile there ('unavailable: introduced in
+// Android 26') and neither Termux script links -laaudio. Resolve
+// libaaudio.so at runtime instead: compiles at any API level, no
+// DT_NEEDED, honest no-device below API 26 / if the lib is absent.
+struct AAudioApi {
+  aaudio_result_t (*createStreamBuilder)(AAudioStreamBuilder**);
+  void (*builder_setDirection)(AAudioStreamBuilder*, aaudio_direction_t);
+  void (*builder_setSampleRate)(AAudioStreamBuilder*, int32_t);
+  void (*builder_setChannelCount)(AAudioStreamBuilder*, int32_t);
+  void (*builder_setFormat)(AAudioStreamBuilder*, aaudio_format_t);
+  void (*builder_setPerformanceMode)(AAudioStreamBuilder*,
+                                     aaudio_performance_mode_t);
+  void (*builder_setSharingMode)(AAudioStreamBuilder*, aaudio_sharing_mode_t);
+  void (*builder_setDataCallback)(
+      AAudioStreamBuilder*,
+      aaudio_data_callback_result_t (*)(AAudioStream*, void*, void*, int32_t),
+      void*);
+  void (*builder_setErrorCallback)(
+      AAudioStreamBuilder*, void (*)(AAudioStream*, void*, aaudio_result_t),
+      void*);
+  aaudio_result_t (*builder_openStream)(AAudioStreamBuilder*, AAudioStream**);
+  aaudio_result_t (*builder_delete)(AAudioStreamBuilder*);
+  int32_t (*stream_getFramesPerBurst)(AAudioStream*);
+  aaudio_result_t (*stream_setBufferSizeInFrames)(AAudioStream*, int32_t);
+  int32_t (*stream_getSampleRate)(AAudioStream*);
+  int32_t (*stream_getChannelCount)(AAudioStream*);
+  int32_t (*stream_getBufferSizeInFrames)(AAudioStream*);
+  aaudio_result_t (*stream_requestStart)(AAudioStream*);
+  aaudio_result_t (*stream_requestPause)(AAudioStream*);
+  aaudio_result_t (*stream_requestStop)(AAudioStream*);
+  aaudio_result_t (*stream_close)(AAudioStream*);
+};
+const AAudioApi* aaudio_api() {
+  static const AAudioApi* api = []() -> const AAudioApi* {
+    void* lib = dlopen("libaaudio.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return nullptr;
+    static AAudioApi a;
+    bool ok = true;
+    auto sym = [&](const char* name, auto& slot) {
+      slot = reinterpret_cast<std::decay_t<decltype(slot)>>(
+          dlsym(lib, name));
+      if (!slot) ok = false;
+    };
+    sym("AAudio_createStreamBuilder", a.createStreamBuilder);
+    sym("AAudioStreamBuilder_setDirection", a.builder_setDirection);
+    sym("AAudioStreamBuilder_setSampleRate", a.builder_setSampleRate);
+    sym("AAudioStreamBuilder_setChannelCount", a.builder_setChannelCount);
+    sym("AAudioStreamBuilder_setFormat", a.builder_setFormat);
+    sym("AAudioStreamBuilder_setPerformanceMode",
+        a.builder_setPerformanceMode);
+    sym("AAudioStreamBuilder_setSharingMode", a.builder_setSharingMode);
+    sym("AAudioStreamBuilder_setDataCallback", a.builder_setDataCallback);
+    sym("AAudioStreamBuilder_setErrorCallback", a.builder_setErrorCallback);
+    sym("AAudioStreamBuilder_openStream", a.builder_openStream);
+    sym("AAudioStreamBuilder_delete", a.builder_delete);
+    sym("AAudioStream_getFramesPerBurst", a.stream_getFramesPerBurst);
+    sym("AAudioStream_setBufferSizeInFrames",
+        a.stream_setBufferSizeInFrames);
+    sym("AAudioStream_getSampleRate", a.stream_getSampleRate);
+    sym("AAudioStream_getChannelCount", a.stream_getChannelCount);
+    sym("AAudioStream_getBufferSizeInFrames",
+        a.stream_getBufferSizeInFrames);
+    sym("AAudioStream_requestStart", a.stream_requestStart);
+    sym("AAudioStream_requestPause", a.stream_requestPause);
+    sym("AAudioStream_requestStop", a.stream_requestStop);
+    sym("AAudioStream_close", a.stream_close);
+    return ok ? &a : nullptr;
+  }();
+  return api;
+}
 // AAudio data callback (real-time thread): drain ring, silence-fill
 // and count any shortfall as underrun. No allocation, no logging here.
 aaudio_data_callback_result_t data_cb(AAudioStream*, void*, void* audio_data,
@@ -49,18 +122,24 @@ void error_cb(AAudioStream*, void*, aaudio_result_t error) {
 }
 bool open_stream_locked() {
   if (g_stream) return g_device_open;
+  const AAudioApi* aa = aaudio_api();
+  if (!aa) {
+    DMC5RT_LOG("dmc5rt", "[audio-v1] libaaudio.so unavailable "
+                         "(API<26?); ring only, honest no-device");
+    return false;
+  }
   AAudioStreamBuilder* b = nullptr;
-  if (AAudio_createStreamBuilder(&b) != AAUDIO_OK || !b) return false;
-  AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
-  AAudioStreamBuilder_setSampleRate(b, kAudioSampleRate);
-  AAudioStreamBuilder_setChannelCount(b, kAudioChannels);
-  AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
-  AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-  AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
-  AAudioStreamBuilder_setDataCallback(b, data_cb, nullptr);
-  AAudioStreamBuilder_setErrorCallback(b, error_cb, nullptr);
-  aaudio_result_t r = AAudioStreamBuilder_openStream(b, &g_stream);
-  AAudioStreamBuilder_delete(b);
+  if (aa->createStreamBuilder(&b) != AAUDIO_OK || !b) return false;
+  aa->builder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
+  aa->builder_setSampleRate(b, kAudioSampleRate);
+  aa->builder_setChannelCount(b, kAudioChannels);
+  aa->builder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
+  aa->builder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+  aa->builder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
+  aa->builder_setDataCallback(b, data_cb, nullptr);
+  aa->builder_setErrorCallback(b, error_cb, nullptr);
+  aaudio_result_t r = aa->builder_openStream(b, &g_stream);
+  aa->builder_delete(b);
   if (r != AAUDIO_OK || !g_stream) {
     g_stream = nullptr;
     DMC5RT_LOG("dmc5rt", "[audio-v1] AAudio open FAILED (honest no-device)");
@@ -68,16 +147,16 @@ bool open_stream_locked() {
   }
   // ~4 bursts of headroom against callback jitter; exact burst is
   // device-reported, so this adapts instead of hard-coding frames.
-  int32_t burst = AAudioStream_getFramesPerBurst(g_stream);
-  if (burst > 0) AAudioStream_setBufferSizeInFrames(g_stream, burst * 4);
+  int32_t burst = aa->stream_getFramesPerBurst(g_stream);
+  if (burst > 0) aa->stream_setBufferSizeInFrames(g_stream, burst * 4);
   g_device_open = true;
   char msg[192];
   std::snprintf(msg, sizeof msg,
       "[audio-v1] AAudio open rate=%d ch=%d burst=%d buffer=%d "
       "(audible output still needs Wwise gate + device proof)",
-      AAudioStream_getSampleRate(g_stream),
-      AAudioStream_getChannelCount(g_stream), burst,
-      AAudioStream_getBufferSizeInFrames(g_stream));
+      aa->stream_getSampleRate(g_stream),
+      aa->stream_getChannelCount(g_stream), burst,
+      aa->stream_getBufferSizeInFrames(g_stream));
   DMC5RT_LOG("dmc5rt", msg);
   return true;
 }
@@ -89,7 +168,7 @@ bool audio_init() {
   g_init = true; g_paused = false;
 #if defined(__ANDROID__)
   if (!open_stream_locked()) return true;  // ring works; device honest-fail
-  if (AAudioStream_requestStart(g_stream) != AAUDIO_OK) {
+  if (!aaudio_api() || aaudio_api()->stream_requestStart(g_stream) != AAUDIO_OK) {
     DMC5RT_LOG("dmc5rt", "[audio-v1] AAudio requestStart FAILED");
     g_device_open = false;
   }
@@ -124,7 +203,8 @@ void audio_pause() {
   std::lock_guard<std::mutex> lk(g_mu);
   g_paused = true;
 #if defined(__ANDROID__)
-  if (g_stream && g_device_open) AAudioStream_requestPause(g_stream);
+  if (g_stream && g_device_open && aaudio_api())
+    aaudio_api()->stream_requestPause(g_stream);
 #endif
 }
 void audio_resume() {
@@ -137,10 +217,11 @@ void audio_resume() {
       dead = g_stream; g_stream = nullptr;  // close outside the lock:
     }                                       // close waits for the data
   }                                         // callback, which needs g_mu
-  if (dead) AAudioStream_close(dead);
+  if (dead && aaudio_api()) aaudio_api()->stream_close(dead);
   std::lock_guard<std::mutex> lk(g_mu);
   if (g_init && !g_stream) open_stream_locked();
-  if (g_stream && g_device_open) AAudioStream_requestStart(g_stream);
+  if (g_stream && g_device_open && aaudio_api())
+    aaudio_api()->stream_requestStart(g_stream);
 #else
   std::lock_guard<std::mutex> lk(g_mu);
   g_paused = false;
@@ -165,9 +246,9 @@ void audio_shutdown() {
     stream = g_stream; g_stream = nullptr; g_device_open = false;
     g_init = false; g_paused = false; g_count = 0;
   }
-  if (stream) {  // outside g_mu: close waits for the data callback
-    AAudioStream_requestStop(stream);
-    AAudioStream_close(stream);
+  if (stream && aaudio_api()) {  // outside g_mu: close waits for
+    aaudio_api()->stream_requestStop(stream);  // the data callback,
+    aaudio_api()->stream_close(stream);        // which needs g_mu
   }
 #else
   std::lock_guard<std::mutex> lk(g_mu);

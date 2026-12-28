@@ -24,5 +24,7 @@ target_include_directories(dmc5rt PUBLIC include)
 # and modern glibc, CMAKE_DL_LIBS covers older toolchains.
 target_link_libraries(dmc5rt PUBLIC ${CMAKE_DL_LIBS})
 if(ANDROID)
-  target_link_libraries(dmc5rt PUBLIC log android aaudio)
+  # No -laaudio: audio.cpp dlsyms libaaudio.so (API 26+) so the
+  # same source compiles/links at Termux's lower default API level.
+  target_link_libraries(dmc5rt PUBLIC log android)
 endif()
