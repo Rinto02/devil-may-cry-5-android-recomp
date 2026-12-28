@@ -3,6 +3,7 @@
 #include "dmc5rt/win32_shim.h"
 #include "dmc5rt/window.h"
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 
 using namespace dmc5rt;
@@ -51,6 +52,50 @@ int main() {
   assert(guest_read(c, 0x1008, msg) && msg == WM_LBUTTONDOWN);
   assert(!input_post_mouse_button(0, 4, 0, 0, true));
 
+  // Sanitize: clamp, NaN->0, dead zone.
+  PadState wild; wild.buttons = 0x1FFFF; wild.lx = 2.0f; wild.ly = NAN;
+  wild.rx = 0.05f; wild.ry = -3.0f;
+  input_set_pad_state(wild); read = pad_state();
+  assert(read.buttons == 0xFFFF && read.lx == 1.0f && read.ly == 0.0f &&
+         read.rx == 0.0f && read.ry == -1.0f);
+  // Touch merges with physical; physical axes win.
+  PadState touch; touch.buttons = PAD_A | PAD_RT; touch.lx = -0.5f;
+  input_set_touch_pad_state(touch); read = pad_state();
+  assert((read.buttons & PAD_A) && (read.buttons & PAD_RT));
+  assert(read.lx == 1.0f);
+  input_clear(); read = pad_state();
+  assert(read.buttons == 0 && read.lx == 0.0f);
+  input_set_touch_pad_state(touch); read = pad_state();
+  assert(read.lx == -0.5f);
+  // Remap: swap A/B, unbind RT; invalid maps rejected whole.
+  uint32_t map[16];
+  for (int i = 0; i < 16; ++i) map[i] = 1u << i;
+  map[2] = PAD_A; map[3] = PAD_B; map[5] = 0;
+  assert(input_set_remap(map));
+  read = pad_state();
+  assert((read.buttons & PAD_B) && !(read.buttons & PAD_A) &&
+         !(read.buttons & PAD_RT));
+  uint32_t bad[16]; for (int i = 0; i < 16; ++i) bad[i] = 1u << i;
+  bad[0] = PAD_A;  // duplicate destination
+  assert(!input_set_remap(bad));
+  bad[0] = PAD_Y | PAD_X;  // multi-bit destination
+  assert(!input_set_remap(bad));
+  assert(!input_set_remap(nullptr));
+  read = pad_state();  // previous map kept
+  assert((read.buttons & PAD_B) && !(read.buttons & PAD_RT));
+  input_reset_remap(); read = pad_state();
+  assert((read.buttons & PAD_A) && (read.buttons & PAD_RT));
+  // Touch zones: diamond, shoulders, d-pad, dead center, out of range.
+  assert(touch_zone_button(0.89f, 0.65f) == PAD_Y);
+  assert(touch_zone_button(0.81f, 0.78f) == PAD_X);
+  assert(touch_zone_button(0.96f, 0.78f) == PAD_B);
+  assert(touch_zone_button(0.89f, 0.91f) == PAD_A);
+  assert(touch_zone_button(0.07f, 0.08f) == PAD_LT);
+  assert(touch_zone_button(0.93f, 0.08f) == PAD_RT);
+  assert(touch_zone_button(0.11f, 0.69f) == PAD_DPAD_UP);
+  assert(touch_zone_button(0.50f, 0.50f) == 0);
+  assert(touch_zone_button(-0.1f, 0.5f) == 0);
+  assert(touch_zone_button(NAN, 0.5f) == 0);
   input_clear();
   read = pad_state();
   assert(read.buttons == 0 && read.lx == 0.0f && read.ry == 0.0f);

@@ -300,7 +300,7 @@ data[0x2380:0x238d] = b'KERNEL32.dll\0'
 data[0x2502:0x2517] = b'GetCurrentProcessId\0'
 open(sys.argv[1], 'wb').write(data)
 PY
-ENTRY_CALL=1 EXE="$TMP/fake.exe" LIFT_OUT="$TMP" bash tools/link_entry.sh > "$TMP/out.txt"
+ENTRY_CALL=1 DMC5RT_DXVK=1 DMC5RT_DXVK_DIR="$TMP/no-dxvk-libs" EXE="$TMP/fake.exe" LIFT_OUT="$TMP" bash tools/link_entry.sh > "$TMP/out.txt"
 ! grep -q 'WARNING:.*lack -fPIC' "$TMP/out.txt"
 python3 - "$TMP/link-summary.json" <<'PY'
 import json, sys
@@ -321,6 +321,8 @@ assert 'L_000144494c50=resolved via=self_handle' in log, log
 assert s['exact_144494c50_defined'] is True, s
 assert s['entry_candidates'], s
 assert 'entry_log_tail' in s and 'abort_reason' in s, s
+assert s['dxvk_env']['enabled'] == '1' and s['dxvk_env']['wsi_driver'] == 'SDL3', s
+assert s['dxvk_env']['libs_present'] is False, s
 print('link_entry mock OK', s['entry_candidates'])
 PY
 
@@ -335,5 +337,7 @@ grep -q 'checkpoint tail_unwind unwinds=1 frames=2 target=0x144494ca0' "$TMP/out
 grep -q 'checkpoint stack_collapse collapses=1' "$TMP/out.txt"
 grep -q 'postprocess:.*tail_jmp=' "$TMP/out.txt"
 grep -q 'dispatch_ring' "$TMP/out.txt"
+grep -q 'checkpoint dxvk_env enabled=1 .*libs_present=0 wsi=SDL3' "$TMP/out.txt"
+grep -q 'dxvk_env WARNING libs absent' "$TMP/out.txt"
 grep -q 'VERDICT link_rc=0' "$TMP/out.txt"
 grep -q 'entry trace tail' "$TMP/out.txt"

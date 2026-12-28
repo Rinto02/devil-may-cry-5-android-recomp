@@ -1,0 +1,102 @@
+/* libdmc5game.so entry: the APK counterpart of the link_entry.sh
+ * harness. Built only on the player's phone, together with the lifted
+ * objects (tools/build_app_lib.sh). */
+#include "app_common.h"
+#include "dmc5rt/win32_shim.h"
+#include <cstdint>
+#include <cstring>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <signal.h>
+
+#ifndef DMC5_ENTRY_SYMBOL
+#define DMC5_ENTRY_SYMBOL "L_000144492134"
+#endif
+
+extern "C" {
+void recomp_set_self_handle(void *);
+uint64_t recomp_map_image(const char *);
+int recomp_run_entry(void *, void *);
+uint64_t recomp_last_dispatch(void) __attribute__((weak));
+unsigned long recomp_last_dispatch_no(void) __attribute__((weak));
+void recomp_dump_dispatch_ring(void) __attribute__((weak));
+}
+
+namespace {
+const int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+struct sigaction g_old[5];
+
+/* Record where it died, then hand the signal back to the previous
+ * handler (ART / debuggerd) so Android still writes its tombstone. */
+void on_fault(int sig, siginfo_t *si, void *) {
+    for (int i = 0; i < 5; i++)
+        if (kSignals[i] == sig) sigaction(sig, &g_old[i], nullptr);
+    char line[160];
+    int n = snprintf(line, sizeof line,
+        "checkpoint app_fault sig=%d addr=%p last_dispatch=#%lu target=0x%llx\n",
+        sig, si ? si->si_addr : nullptr,
+        recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0,
+        recomp_last_dispatch ? (unsigned long long)recomp_last_dispatch() : 0);
+    if (n > 0) { ssize_t w = write(2, line, (size_t)n); (void)w; }
+    if (recomp_dump_dispatch_ring) recomp_dump_dispatch_ring();
+}
+
+struct Run { void *fn; void *cpu; int ret; };
+void *run_thread(void *arg) {
+    Run *r = static_cast<Run *>(arg);
+    static unsigned char alt[65536];
+    stack_t ss = {};
+    ss.ss_sp = alt; ss.ss_size = sizeof alt;
+    sigaltstack(&ss, nullptr);
+    try {
+        r->ret = recomp_run_entry(r->fn, r->cpu);
+    } catch (const dmc5rt::GuestExit &e) {
+        fprintf(stderr, "checkpoint app guest_exit code=%d\n", e.code);
+        r->ret = 1;
+    }
+    return nullptr;
+}
+}  // namespace
+
+extern "C" __attribute__((visibility("default")))
+int dmc5_app_run(const Dmc5AppParams *p) {
+    int rc = app_prepare(p);
+    if (rc) return rc;
+    if (!p->game_dir) return -3;
+    std::string dir = p->game_dir, exe = dir + "/DevilMayCry5.exe";
+    setenv("GAME_DIR", dir.c_str(), 1);
+    setenv("EXE", exe.c_str(), 1);
+
+    struct sigaction sa = {};
+    sa.sa_sigaction = on_fault;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    for (int i = 0; i < 5; i++) sigaction(kSignals[i], &sa, &g_old[i]);
+
+    Dl_info info;
+    void *self = dladdr((void *)dmc5_app_run, &info) && info.dli_fname
+        ? dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL) : nullptr;
+    if (!self) { fprintf(stderr, "checkpoint app self_handle FAIL\n"); return -4; }
+    recomp_set_self_handle(self);
+    void *fn = dlsym(self, DMC5_ENTRY_SYMBOL);
+    fprintf(stderr, "checkpoint app entry_symbol=%s addr=%p\n", DMC5_ENTRY_SYMBOL, fn);
+    if (!fn) return -5;
+    if (!recomp_map_image(exe.c_str())) return -6;
+
+    static unsigned char cpu[65536], stack[16 << 20];
+    *reinterpret_cast<uint64_t *>(cpu + 32) =
+        (uint64_t)(uintptr_t)(stack + sizeof stack - 64) & 0x00FFFFFFFFFFFFFFull;
+    static Run run;
+    run = {fn, cpu, 0};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64u << 20);  // deep lifted recursion
+    pthread_t t;
+    int err = pthread_create(&t, &attr, run_thread, &run);
+    pthread_attr_destroy(&attr);
+    if (err) return -7;
+    pthread_join(t, nullptr);
+    fprintf(stderr, "checkpoint app entry_call=%s\n",
+            run.ret ? "returned" : "fell_through");
+    return 0;
+}

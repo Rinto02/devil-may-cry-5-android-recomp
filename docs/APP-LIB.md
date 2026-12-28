@@ -1,0 +1,37 @@
+# Running a Termux-built library inside the APK
+
+The game's generated code exists only on the player's phone, so the APK
+cannot ship it. Termux builds it into a library and the APK loads it,
+which gives it a window for DXVK. ABI: `runtime/include/dmc5rt/app_entry.h`.
+
+Needs the APK from the "DXVK triangle test" workflow, artifact
+`dmc5-recomp-dxvk-shell-apk`.
+
+## Step 1: probe (no game files)
+
+    git pull
+    termux-setup-storage          # once
+    bash tools/build_app_lib.sh --test
+
+In the app: **Load libs** → in `Download/dmc5-app` pick both
+`libdmc5apptest.so` and `libc++_shared.so` → **Run test**. Expected: the
+screen fades through red, green and blue for about ten seconds, and
+**Log** ends with `apptest RESULT: PASS frames=600`.
+
+## Step 2: the game (after step 1 passes)
+
+    bash tools/link_entry.sh      # as before: objects up to date
+    bash tools/build_app_lib.sh
+
+**Load libs** → `libdmc5game.so` + `libc++_shared.so` → **Run game**. The
+first press asks for "All files access" (the game folder is read from
+`Download/Maglev/DevilMayCry5`).
+
+## Limits
+
+- One run per app start; leaving the app while it runs loses the window.
+- A crash closes the app. Open it again and press **Log**.
+- The Termux-side auto-closure loop does not run inside the app: an
+  `unresolved dispatch` in the log still needs `link_entry.sh`, then
+  `build_app_lib.sh` again.
+- Each CI APK has a new debug signature: uninstall the old one first.

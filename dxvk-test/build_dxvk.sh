@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Build DXVK (pinned) plus the SDL3 window shim.
+#   build_dxvk.sh host <outdir>
+#   ANDROID_NDK=/path build_dxvk.sh android <outdir>
+set -euo pipefail
+MODE=$1; OUT=$(mkdir -p "$2" && cd "$2" && pwd); HERE=$(cd "$(dirname "$0")" && pwd)
+DXVK_REV=104cf5c72298db77b12e86bb5159b1b6c077c1dc
+SDL_TAG=release-3.2.0
+WORK=$OUT/work; mkdir -p "$WORK/pc"
+
+if [ ! -d "$WORK/dxvk" ]; then
+  git init -q "$WORK/dxvk"
+  git -C "$WORK/dxvk" fetch -q --depth 1 https://github.com/doitsujin/dxvk "$DXVK_REV"
+  git -C "$WORK/dxvk" checkout -q FETCH_HEAD
+  git -C "$WORK/dxvk" submodule update -q --init --recursive --depth 1
+  # APKs only package unversioned lib*.so names.
+  sed -i 's/"libSDL3.so.0"/"libSDL3.so"/' "$WORK/dxvk/src/wsi/sdl3/wsi_platform_sdl3.cpp"
+fi
+# SDL3 headers only: the library itself is replaced by shim/sdl3_shim.c.
+[ -d "$WORK/SDL" ] || git clone -q --depth 1 -b "$SDL_TAG" https://github.com/libsdl-org/SDL "$WORK/SDL"
+cat > "$WORK/pc/sdl3.pc" <<PC
+Name: sdl3
+Description: SDL3 headers for DXVK
+Version: 3.2.0
+Cflags: -I$WORK/SDL/include
+PC
+
+MESON_ARGS=(-Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false
+  -Dnative_sdl3=enabled -Dnative_sdl2=disabled -Dnative_glfw=disabled
+  -Dnative_wayland=disabled -Dnative_xcb=disabled --buildtype=release)
+if [ "$MODE" = android ]; then
+  TC=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+  CC=$TC/aarch64-linux-android29-clang; CXX=$TC/aarch64-linux-android29-clang++
+  cat > "$WORK/cross.txt" <<CR
+[binaries]
+c = '$CC'
+cpp = '$CXX'
+ar = '$TC/llvm-ar'
+strip = '$TC/llvm-strip'
+pkg-config = 'pkg-config'
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+CR
+  MESON_ARGS+=(--cross-file "$WORK/cross.txt")
+  export PKG_CONFIG_LIBDIR=$WORK/pc
+  SHIM_LIBS="-lvulkan -landroid"
+else
+  CC=${CC:-cc}; export PKG_CONFIG_PATH=$WORK/pc
+  SHIM_LIBS="-lvulkan"
+fi
+[ -f "$WORK/build/build.ninja" ] || meson setup "${MESON_ARGS[@]}" "$WORK/build" "$WORK/dxvk"
+ninja -C "$WORK/build"
+"$CC" -shared -fPIC -O2 -fvisibility=hidden -I"$WORK/SDL/include" \
+  -Wl,-soname,libSDL3.so "$HERE/shim/sdl3_shim.c" -o "$OUT/libSDL3.so" $SHIM_LIBS
+cp -L "$WORK/build/src/d3d11/libdxvk_d3d11.so" "$OUT/libdxvk_d3d11.so"
+cp -L "$WORK/build/src/dxgi/libdxvk_dxgi.so" "$OUT/libdxvk_dxgi.so"
+echo "built: $(ls "$OUT"/*.so | xargs -n1 basename | tr '\n' ' ')"

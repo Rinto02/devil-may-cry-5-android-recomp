@@ -13,6 +13,7 @@ namespace dmc5rt {
 namespace {
 constexpr uint64_t kKeyboard = 0x71000001ull;
 constexpr uint64_t kMouse = 0x71000002ull;
+constexpr uint64_t kGamepad = 0x71000003ull;  // virtual HID gamepad
 constexpr uint32_t kDeviceListEntrySize = 16;
 constexpr uint32_t kRawHeaderSize = 24;
 constexpr uint32_t kRawInputSize = 48;
@@ -41,17 +42,22 @@ uint64_t g_next_raw = 0x72000000ull;
 uint64_t g_next_notification = 0x73000000ull;
 bool g_mouse_present = true;
 bool g_keyboard_present = true;
+bool g_gamepad_present = false;  // no phantom pad until frontend arrival
 bool device_present(uint32_t type) {
   return type == RIM_TYPEMOUSE ? g_mouse_present :
-         type == RIM_TYPEKEYBOARD ? g_keyboard_present : false;
+         type == RIM_TYPEKEYBOARD ? g_keyboard_present :
+         type == RIM_TYPEHID ? g_gamepad_present : false;
 }
 uint64_t device_handle(uint32_t type) {
   return type == RIM_TYPEMOUSE ? kMouse :
-         type == RIM_TYPEKEYBOARD ? kKeyboard : 0;
+         type == RIM_TYPEKEYBOARD ? kKeyboard :
+         type == RIM_TYPEHID ? kGamepad : 0;
 }
 uint16_t device_usage(uint32_t type) {
+  // HID usage page 1: mouse=2, gamepad=5, keyboard=6.
   return type == RIM_TYPEMOUSE ? 2 :
-         type == RIM_TYPEKEYBOARD ? 6 : 0;
+         type == RIM_TYPEKEYBOARD ? 6 :
+         type == RIM_TYPEHID ? 5 : 0;
 }
 
 template<class T> bool read_at(GuestCtx& c,uint64_t a,T& v){return guest_read(c,a,v);}
@@ -125,13 +131,14 @@ void s_get_device_list(GuestCtx& c) {
   uint32_t cb=static_cast<uint32_t>(c.gpr[8]), count=0;
   if(cb!=kDeviceListEntrySize || !read_at(c,count_ptr,count)){c.gpr[RAX]=0xffffffffull;return;}
   std::lock_guard<std::mutex> lock(g_raw_mutex);
-  const uint32_t required=(g_mouse_present?1u:0u)+(g_keyboard_present?1u:0u);
+  const uint32_t required=(g_mouse_present?1u:0u)+(g_keyboard_present?1u:0u)+(g_gamepad_present?1u:0u);
   if(!list){write_at(c,count_ptr,required);c.gpr[RAX]=required;return;}
   if(count<required){write_at(c,count_ptr,required);c.gpr[RAX]=0xffffffffull;return;}
   if(!guest_range(c,list,required*kDeviceListEntrySize)){c.gpr[RAX]=0xffffffffull;return;}
   uint32_t index=0;
   if(g_mouse_present){write_at(c,list+index*16,kMouse);write_at(c,list+index*16+8,RIM_TYPEMOUSE);++index;}
   if(g_keyboard_present){write_at(c,list+index*16,kKeyboard);write_at(c,list+index*16+8,RIM_TYPEKEYBOARD);++index;}
+  if(g_gamepad_present){write_at(c,list+index*16,kGamepad);write_at(c,list+index*16+8,RIM_TYPEHID);++index;}
   write_at(c,count_ptr,required); c.gpr[RAX]=required;
 }
 void s_get_registered(GuestCtx& c) {
@@ -154,12 +161,14 @@ void s_get_device_info(GuestCtx& c) {
   const uint64_t data=c.gpr[8], size_ptr=c.gpr[9]; uint32_t size=0;
   if(!read_at(c,size_ptr,size)){c.gpr[RAX]=0xffffffffull;return;}
   std::lock_guard<std::mutex> lock(g_raw_mutex);
-  if((device!=kMouse && device!=kKeyboard) ||
-     !device_present(device==kMouse?RIM_TYPEMOUSE:RIM_TYPEKEYBOARD)){
+  const uint32_t dev_type=device==kMouse?RIM_TYPEMOUSE:
+      device==kKeyboard?RIM_TYPEKEYBOARD:RIM_TYPEHID;
+  if((device!=kMouse && device!=kKeyboard && device!=kGamepad) ||
+     !device_present(dev_type)){
     c.gpr[RAX]=0xffffffffull;return;
   }
   if(command==kRidiDeviceName){
-    const char16_t* name=device==kMouse?u"\\\\?\\ROOT#VIRTUALMOUSE":u"\\\\?\\ROOT#VIRTUALKEYBOARD";
+    const char16_t* name=device==kMouse?u"\\\\?\\ROOT#VIRTUALMOUSE":device==kKeyboard?u"\\\\?\\ROOT#VIRTUALKEYBOARD":u"\\\\?\\ROOT#VIRTUALGAMEPAD";
     const uint32_t required=static_cast<uint32_t>(std::char_traits<char16_t>::length(name)+1);
     if(!data){write_at(c,size_ptr,required);c.gpr[RAX]=0;return;}
     if(size<required || !guest_range(c,data,static_cast<size_t>(required)*2)){write_at(c,size_ptr,required);c.gpr[RAX]=0xffffffffull;return;}
@@ -168,9 +177,10 @@ void s_get_device_info(GuestCtx& c) {
   if(command==kRidiDeviceInfo){
     if(!data){write_at(c,size_ptr,kDeviceInfoSize);c.gpr[RAX]=0;return;}
     uint32_t cb=0;if(!read_at(c,data,cb)||cb<kDeviceInfoSize||size<kDeviceInfoSize||!guest_range(c,data,kDeviceInfoSize)){c.gpr[RAX]=0xffffffffull;return;}
-    const uint32_t type=device==kMouse?RIM_TYPEMOUSE:RIM_TYPEKEYBOARD;
+    const uint32_t type=dev_type;
     write_at(c,data+4,type);
     if(type==RIM_TYPEMOUSE){write_at(c,data+8,uint32_t{1});write_at(c,data+12,uint32_t{5});write_at(c,data+16,uint32_t{120});write_at(c,data+20,uint32_t{1});}
+    else if(type==RIM_TYPEHID){write_at(c,data+8,uint32_t{0});write_at(c,data+12,uint32_t{0});write_at(c,data+16,uint32_t{1});write_at(c,data+20,uint16_t{1});write_at(c,data+22,uint16_t{5});}
     else {write_at(c,data+8,uint32_t{1});write_at(c,data+12,uint32_t{0});write_at(c,data+16,uint32_t{0});write_at(c,data+20,uint32_t{12});write_at(c,data+24,uint32_t{3});write_at(c,data+28,uint32_t{104});}
     write_at(c,size_ptr,kDeviceInfoSize);c.gpr[RAX]=kDeviceInfoSize;return;
   }
@@ -232,7 +242,7 @@ bool raw_input_set_device_present(uint32_t type, bool present) {
   std::vector<uint64_t> recipients;
   {
     std::lock_guard<std::mutex> lock(g_raw_mutex);
-    bool& current=type==RIM_TYPEMOUSE?g_mouse_present:g_keyboard_present;
+    bool& current=type==RIM_TYPEMOUSE?g_mouse_present:type==RIM_TYPEKEYBOARD?g_keyboard_present:g_gamepad_present;
     if(current==present) return false;
     current=present;
     for(const auto& registration:g_registrations) {
@@ -249,7 +259,7 @@ bool raw_input_set_device_present(uint32_t type, bool present) {
 void reset_raw_input_for_test() {
   std::lock_guard<std::mutex> lock(g_raw_mutex);
   g_registrations.clear();g_records.clear();g_notifications.clear();
-  g_mouse_present=true;g_keyboard_present=true;
+  g_mouse_present=true;g_keyboard_present=true;g_gamepad_present=false;
   g_next_raw=0x72000000ull;g_next_notification=0x73000000ull;
 }
 void register_user32_raw_input_shims() {

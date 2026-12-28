@@ -1,14 +1,40 @@
 package dev.rinto02.dmc5recomp;
 
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.os.Environment;
+import android.provider.OpenableColumns;
+import android.provider.Settings;
+import android.widget.ScrollView;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 import android.app.Activity;
+import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.hardware.input.InputManager;
+import android.net.Uri;
+import android.provider.DocumentsContract;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.InputDevice;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
@@ -37,6 +63,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     // Native entry points (android/app/src/main/cpp/native_main.cpp).
+    private native void nativeInit(String libDir, String filesDir, int dxvkMode);
     private native void nativeSurfaceCreated(Surface surface);
     private native void nativeSurfaceChanged(int width, int height);
     private native void nativeSurfaceDestroyed();
@@ -47,6 +74,27 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private native void nativeOnKey(int keyCode, boolean down, int repeatCount);
     private native void nativeOnPadState(int buttons, float lx, float ly, float rx, float ry);
     private native String nativeStatus();
+    private native void nativeSetPrivateDir(String dir);
+    private native String nativePrepareEvaluate(String[] names, long[] sizes,
+                                                String exeSha256);
+    private native String nativeSaveExport(String path);
+    private native String nativeSaveImport(String path);
+    private native String nativeRunApp(String lib, String libcxx, String gameDir,
+                                       String logPath);
+    private native void nativeOnDevicePresent(int type, boolean present);
+    private native void nativeOnTouchButton(int bit, boolean down);
+
+    private static final int REQ_FOLDER = 41;
+    private static final int REQ_EXPORT = 42;
+    private static final int REQ_IMPORT = 43;
+    private static final int REQ_LIBS = 44;
+    // Libraries built in Termux by tools/build_app_lib.sh.
+    private static final String GAME_LIB = "libdmc5game.so";
+    private static final String TEST_LIB = "libdmc5apptest.so";
+    private static final String CXX_LIB = "libc++_shared.so";
+    private static final String GAME_DIR = "/storage/emulated/0/Download/Maglev/DevilMayCry5";
+    private InputManager inputManager;
+    private boolean devKeyboard, devMouse, devGamepad;
 
     private TextView statusView;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -74,6 +122,25 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         lifecycle("onCreate sdk=" + Build.VERSION.SDK_INT
                 + " device=" + Build.MANUFACTURER + " " + Build.MODEL
                 + " abi=" + Build.SUPPORTED_ABIS[0]);
+
+        // DXVK wiring: nativeLibraryDir holds bundled DXVK libs when
+        // present (dxvk-test workflow APK); intent extra
+        // dmc5rt_dxvk: -1 auto (default), 0 off, 1 force.
+        // adb: am start -n dev.rinto02.dmc5recomp/.MainActivity --ei dmc5rt_dxvk 1
+        int dxvkMode = getIntent() != null
+                ? getIntent().getIntExtra("dmc5rt_dxvk", -1) : -1;
+        Log.i(TAG, "[dxvk-shell-v1] mode=" + dxvkMode
+                + " libDir=" + getApplicationInfo().nativeLibraryDir);
+        if (nativeLoaded) {
+            nativeInit(getApplicationInfo().nativeLibraryDir,
+                    getFilesDir().getAbsolutePath(), dxvkMode);
+            nativeSetPrivateDir(getFilesDir().getAbsolutePath());
+        }
+        inputManager = (InputManager) getSystemService(INPUT_SERVICE);
+        if (inputManager != null) {
+            inputManager.registerInputDeviceListener(deviceListener, handler);
+            refreshDevices("initial inventory");
+        }
 
         PackageManager pm = getPackageManager();
         boolean vulkanLevel = pm.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL);
@@ -106,6 +173,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         root.addView(statusView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT));
+        root.addView(buildActionBar());
+        root.addView(buildLibBar());
+        root.addView(buildTouchCluster(true));
+        root.addView(buildTouchCluster(false));
         setContentView(root);
         surfaceView.requestFocus();
     }
@@ -130,7 +201,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     @Override protected void onStop() { lifecycle("onStop"); super.onStop(); }
-    @Override protected void onDestroy() { lifecycle("onDestroy"); super.onDestroy(); }
+    @Override protected void onDestroy() {
+        lifecycle("onDestroy");
+        if (inputManager != null)
+            inputManager.unregisterInputDeviceListener(deviceListener);
+        super.onDestroy();
+    }
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
@@ -260,5 +336,396 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             return true;
         }
         return super.onGenericMotionEvent(event);
+    }
+
+    // ---- Prepare / save actions (SAF: user's own folder/files only,
+    // no storage permission, nothing uploaded).
+    private Button actionButton(String label, Runnable action) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(12);
+        b.setOnClickListener(v -> action.run());
+        return b;
+    }
+
+    private LinearLayout buildActionBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.addView(actionButton("Game folder", () -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(i, REQ_FOLDER);
+        }));
+        bar.addView(actionButton("Export saves", () -> {
+            Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            i.setType("application/octet-stream");
+            i.putExtra(Intent.EXTRA_TITLE, "dmc5-saves.bundle");
+            startActivityForResult(i, REQ_EXPORT);
+        }));
+        bar.addView(actionButton("Import saves", () -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.setType("*/*");
+            startActivityForResult(i, REQ_IMPORT);
+        }));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        bar.setLayoutParams(lp);
+        return bar;
+    }
+
+    private LinearLayout buildLibBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.addView(actionButton("Load libs", () -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.setType("*/*");
+            i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(i, REQ_LIBS);
+        }));
+        bar.addView(actionButton("Run test", () -> runLib(TEST_LIB, false)));
+        bar.addView(actionButton("Run game", () -> runLib(GAME_LIB, true)));
+        bar.addView(actionButton("Log", this::showRunLog));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.CENTER;
+        bar.setLayoutParams(lp);
+        return bar;
+    }
+
+    private File libDir() { return new File(getFilesDir(), "applib"); }
+    private File runLog() { return new File(getFilesDir(), "run.log"); }
+
+    private void runLib(String name, boolean needsGame) {
+        if (!nativeLoaded) return;
+        File lib = new File(libDir(), name);
+        if (!lib.isFile()) {
+            showStatus("[app-lib] " + name + " not loaded yet: use Load libs");
+            return;
+        }
+        if (needsGame && Build.VERSION.SDK_INT >= 30
+                && !Environment.isExternalStorageManager()) {
+            showStatus("[app-lib] allow \"All files access\", then press Run game again");
+            startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        File cxx = new File(libDir(), CXX_LIB);
+        showStatus("[app-lib] " + name + ": " + nativeRunApp(lib.getAbsolutePath(),
+                cxx.isFile() ? cxx.getAbsolutePath() : "",
+                needsGame ? GAME_DIR : "", runLog().getAbsolutePath()));
+    }
+
+    private void importLibs(List<Uri> uris) {
+        StringBuilder done = new StringBuilder();
+        File dir = libDir();
+        dir.mkdirs();
+        for (Uri uri : uris) {
+            String name = null;
+            try (Cursor c = getContentResolver().query(uri,
+                    new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst()) name = c.getString(0);
+            }
+            if (!GAME_LIB.equals(name) && !TEST_LIB.equals(name) && !CXX_LIB.equals(name)) {
+                done.append("skipped ").append(name).append("; ");
+                continue;
+            }
+            // Write beside, then rename: a loaded library is never overwritten.
+            File tmp = new File(dir, name + ".tmp");
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 OutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[1 << 16];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            } catch (IOException | RuntimeException e) {
+                tmp.delete();
+                done.append("FAIL ").append(name).append(": ").append(e).append("; ");
+                continue;
+            }
+            tmp.setReadOnly();
+            File dst = new File(dir, name);
+            done.append(tmp.renameTo(dst) ? "loaded " : "FAIL rename ")
+                    .append(name).append(" (").append(dst.length()).append(" bytes); ");
+        }
+        showStatus("[app-lib] " + done);
+    }
+
+    // Last 64 KB of the library's output, selectable and copyable. It
+    // survives a crash: reopen the app and press Log.
+    private void showRunLog() {
+        String text = "(no run log yet)";
+        try (RandomAccessFile f = new RandomAccessFile(runLog(), "r")) {
+            long start = Math.max(0, f.length() - 65536);
+            byte[] data = new byte[(int) (f.length() - start)];
+            f.seek(start);
+            f.readFully(data);
+            text = new String(data, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            Log.i(TAG, "[app-lib] log: " + e);
+        }
+        final String shown = text;
+        TextView view = new TextView(this);
+        view.setText(shown);
+        view.setTextSize(11);
+        view.setTextIsSelectable(true);
+        view.setPadding(24, 16, 24, 16);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(view);
+        new AlertDialog.Builder(this)
+                .setTitle("Run log")
+                .setView(scroll)
+                .setPositiveButton("Copy all", (d, w) ->
+                        ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                                .setPrimaryClip(ClipData.newPlainText("dmc5 log", shown)))
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    // Diagnostic touch layout (Phase G.5 wiring, not final HUD art):
+    // left = LT/LB + d-pad, right = RB/RT + Y/X/B/A diamond.
+    private Button touchButton(String label, int bit) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(12);
+        b.setAlpha(0.75f);
+        b.setOnTouchListener((v, event) -> {
+            int a = event.getActionMasked();
+            if (nativeLoaded && (a == MotionEvent.ACTION_DOWN
+                    || a == MotionEvent.ACTION_UP
+                    || a == MotionEvent.ACTION_CANCEL)) {
+                nativeOnTouchButton(bit, a == MotionEvent.ACTION_DOWN);
+            }
+            return true;
+        });
+        return b;
+    }
+
+    private LinearLayout touchRow(Object... cells) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (Object c : cells) {
+            if (c instanceof Button) row.addView((Button) c);
+            else {
+                TextView spacer = new TextView(this);
+                spacer.setWidth(72);
+                row.addView(spacer);
+            }
+        }
+        return row;
+    }
+
+    private LinearLayout buildTouchCluster(boolean left) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        if (left) {
+            col.addView(touchRow(touchButton("LT", 1 << 7),
+                                 touchButton("LB", 1 << 6)));
+            col.addView(touchRow("", touchButton("UP", 1 << 8), ""));
+            col.addView(touchRow(touchButton("LEFT", 1 << 10), "",
+                                 touchButton("RIGHT", 1 << 11)));
+            col.addView(touchRow("", touchButton("DOWN", 1 << 9), ""));
+        } else {
+            col.addView(touchRow(touchButton("RB", 1 << 4),
+                                 touchButton("RT", 1 << 5)));
+            col.addView(touchRow("", touchButton("Y", 1), ""));
+            col.addView(touchRow(touchButton("X", 1 << 1), "",
+                                 touchButton("B", 1 << 2)));
+            col.addView(touchRow("", touchButton("A", 1 << 3), ""));
+        }
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM | (left ? Gravity.LEFT : Gravity.RIGHT);
+        col.setLayoutParams(lp);
+        return col;
+    }
+
+    private void showStatus(String text) {
+        handler.post(() -> { if (statusView != null) statusView.setText(text); });
+        Log.i(TAG, text);
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == REQ_LIBS) {
+            if (result != RESULT_OK || data == null) return;
+            List<Uri> uris = new ArrayList<>();
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) uris.add(clip.getItemAt(i).getUri());
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+            new Thread(() -> importLibs(uris), "lib-import").start();
+            return;
+        }
+        if (result != RESULT_OK || data == null || data.getData() == null) {
+            if (request >= REQ_FOLDER && request <= REQ_IMPORT)
+                showStatus("[prepare-v1] selection cancelled");
+            return;
+        }
+        Uri uri = data.getData();
+        if (request == REQ_FOLDER) {
+            try {
+                getContentResolver().takePersistableUriPermission(uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException e) {
+                Log.w(TAG, "[prepare-v1] persistable permission denied: " + e);
+            }
+            showStatus("[prepare-v1] scanning your game folder + hashing exe…");
+            new Thread(() -> scanGameFolder(uri), "prepare-scan").start();
+        } else if (request == REQ_EXPORT) {
+            new Thread(() -> exportSaves(uri), "save-export").start();
+        } else if (request == REQ_IMPORT) {
+            new Thread(() -> importSaves(uri), "save-import").start();
+        }
+    }
+
+    private void scanGameFolder(Uri treeUri) {
+        List<String> names = new ArrayList<>();
+        List<Long> sizes = new ArrayList<>();
+        String exeDocId = null;
+        try {
+            String rootId = DocumentsContract.getTreeDocumentId(treeUri);
+            List<String[]> stack = new ArrayList<>();
+            stack.add(new String[]{rootId, "0"});
+            while (!stack.isEmpty()) {
+                String[] cur = stack.remove(stack.size() - 1);
+                int depth = Integer.parseInt(cur[1]);
+                Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(
+                        treeUri, cur[0]);
+                try (Cursor c = getContentResolver().query(children,
+                        new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                                DocumentsContract.Document.COLUMN_SIZE,
+                                DocumentsContract.Document.COLUMN_MIME_TYPE},
+                        null, null, null)) {
+                    while (c != null && c.moveToNext()) {
+                        String docId = c.getString(0);
+                        String name = c.getString(1);
+                        long size = c.isNull(2) ? 0 : c.getLong(2);
+                        String mime = c.getString(3);
+                        if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                            if (depth < 2)
+                                stack.add(new String[]{docId,
+                                        String.valueOf(depth + 1)});
+                        } else if (name != null) {
+                            names.add(name);
+                            sizes.add(size);
+                            if (name.equalsIgnoreCase("DevilMayCry5.exe"))
+                                exeDocId = docId;
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            showStatus("[prepare-v1] folder scan FAILED: " + e);
+            return;
+        }
+        String sha = "";
+        if (exeDocId != null) {
+            try {
+                Uri exeUri = DocumentsContract.buildDocumentUriUsingTree(
+                        treeUri, exeDocId);
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                try (InputStream in = getContentResolver().openInputStream(exeUri)) {
+                    byte[] buf = new byte[1 << 16];
+                    int n;
+                    while (in != null && (n = in.read(buf)) > 0)
+                        md.update(buf, 0, n);
+                }
+                StringBuilder sb = new StringBuilder();
+                for (byte b : md.digest()) sb.append(String.format("%02x", b));
+                sha = sb.toString();
+            } catch (Exception e) {
+                showStatus("[prepare-v1] exe hash FAILED: " + e);
+                return;
+            }
+        }
+        long[] sizeArr = new long[sizes.size()];
+        for (int i = 0; i < sizes.size(); i++) sizeArr[i] = sizes.get(i);
+        String verdict = nativeLoaded
+                ? nativePrepareEvaluate(names.toArray(new String[0]), sizeArr, sha)
+                : "[prepare-v1] native library NOT loaded";
+        showStatus(verdict);
+    }
+
+    private void exportSaves(Uri uri) {
+        try {
+            File tmp = new File(getFilesDir(), "export.bundle");
+            String status = nativeLoaded ? nativeSaveExport(tmp.getAbsolutePath())
+                    : "[save-v1] native library NOT loaded";
+            if (!status.contains("export ok")) { showStatus(status); return; }
+            try (InputStream in = new FileInputStream(tmp);
+                 OutputStream out = getContentResolver().openOutputStream(uri)) {
+                byte[] buf = new byte[1 << 16];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            showStatus(status + " -> your chosen file");
+        } catch (Exception e) {
+            showStatus("[save-v1] export FAILED: " + e);
+        }
+    }
+
+    private void importSaves(Uri uri) {
+        try {
+            File tmp = new File(getFilesDir(), "import.bundle");
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 OutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[1 << 16];
+                int n;
+                while (in != null && (n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            showStatus(nativeLoaded ? nativeSaveImport(tmp.getAbsolutePath())
+                    : "[save-v1] native library NOT loaded");
+        } catch (Exception e) {
+            showStatus("[save-v1] import FAILED: " + e);
+        }
+    }
+
+    // ---- Raw Input device lifecycle (Phase C.8): notify the runtime
+    // only on actual arrival/removal transitions, never per frame.
+    private final InputManager.InputDeviceListener deviceListener =
+            new InputManager.InputDeviceListener() {
+        @Override public void onInputDeviceAdded(int id) {
+            refreshDevices("added id=" + id);
+        }
+        @Override public void onInputDeviceRemoved(int id) {
+            refreshDevices("removed id=" + id);
+        }
+        @Override public void onInputDeviceChanged(int id) {
+            refreshDevices("changed id=" + id);
+        }
+    };
+
+    private void refreshDevices(String why) {
+        boolean kb = false, mouse = false, pad = false;
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice d = InputDevice.getDevice(id);
+            if (d == null || d.isVirtual()) continue;
+            int src = d.getSources();
+            if ((src & InputDevice.SOURCE_KEYBOARD)
+                    == InputDevice.SOURCE_KEYBOARD) kb = true;
+            if ((src & InputDevice.SOURCE_MOUSE)
+                    == InputDevice.SOURCE_MOUSE) mouse = true;
+            if ((src & InputDevice.SOURCE_GAMEPAD)
+                    == InputDevice.SOURCE_GAMEPAD
+                    || (src & InputDevice.SOURCE_JOYSTICK)
+                    == InputDevice.SOURCE_JOYSTICK) pad = true;
+        }
+        Log.i(TAG, "[input-v1] devices " + why + " keyboard=" + kb
+                + " mouse=" + mouse + " gamepad=" + pad);
+        if (!nativeLoaded) { devKeyboard = kb; devMouse = mouse; devGamepad = pad; return; }
+        if (kb != devKeyboard) nativeOnDevicePresent(1, kb);    // RIM_TYPEKEYBOARD
+        if (mouse != devMouse) nativeOnDevicePresent(0, mouse); // RIM_TYPEMOUSE
+        if (pad != devGamepad) {
+            nativeOnDevicePresent(2, pad);                      // RIM_TYPEHID
+            if (!pad) { padButtons = 0; sendPadState(); }
+        }
+        devKeyboard = kb; devMouse = mouse; devGamepad = pad;
     }
 }

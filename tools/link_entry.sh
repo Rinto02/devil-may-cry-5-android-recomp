@@ -17,6 +17,30 @@ if [ -f "$GAME_DIR/re_chunk_000.pak" ]; then _pak=1; else _pak=0; fi
 if [ -z "${EXE:-}" ] && [ -f "$GAME_DIR/DevilMayCry5.exe" ]; then
   EXE="$GAME_DIR/DevilMayCry5.exe"; export EXE
 fi
+# DXVK bridge env passthrough (opt-in, fake-COM gate unchanged):
+#   DMC5RT_DXVK=1 DMC5RT_DXVK_DIR=<dir with libdxvk_d3d11.so
+#     libdxvk_dxgi.so libSDL3.so> ENTRY_CALL=1 bash tools/link_entry.sh
+# Defaults filled here (WSI driver, log path), everything exported
+# so the harness/entry child inherits it, and the exact values +
+# lib presence are logged. Absent libs = honest guest E_FAIL at
+# D3D11/factory creation, never fake success. Termux has no
+# ANativeWindow, so swapchain creation fails DXGI_ERROR_UNSUPPORTED
+# in bridge mode; swapchain/Present proof needs the APK shell
+# window (dxvk_shell_setup). Device/context/factory still bridge.
+export DMC5RT_DXVK="${DMC5RT_DXVK:-0}"
+export DMC5RT_DXVK_DIR="${DMC5RT_DXVK_DIR:-}"
+if [ "$DMC5RT_DXVK" = "1" ]; then
+  export DXVK_WSI_DRIVER="${DXVK_WSI_DRIVER:-SDL3}"
+  export DXVK_LOG_PATH="${DXVK_LOG_PATH:-${LIFT_OUT:-$HOME/dmc5-lift-local}}"
+  _dxvk_libs=1
+  for _l in libdxvk_d3d11.so libdxvk_dxgi.so libSDL3.so; do
+    [ -f "$DMC5RT_DXVK_DIR/$_l" ] || _dxvk_libs=0
+  done
+  echo "checkpoint dxvk_env enabled=1 dir=${DMC5RT_DXVK_DIR:-unset} libs_present=$_dxvk_libs wsi=$DXVK_WSI_DRIVER log_path=$DXVK_LOG_PATH host_window=none-termux"
+  [ "$_dxvk_libs" = "1" ] || echo "checkpoint dxvk_env WARNING libs absent in DMC5RT_DXVK_DIR; guest D3D11 creation will fail honestly (E_FAIL)"
+else
+  echo "checkpoint dxvk_env enabled=0 (DMC5RT_DXVK=1 + DMC5RT_DXVK_DIR=<dxvk libs> to bridge)"
+fi
 _T0=$(date +%s)
 echo "checkpoint game_dir=$GAME_DIR pak_present=$_pak exe=${EXE:-unset}"
 # Indirect/mid closure automation: a computed jump target that is
@@ -566,6 +590,14 @@ s = {
  'todo_kinds': dict(todo),
  'todo_macro_def': macro_def,
  'stop_reason': 'link_ok' if link_rc == 0 else 'link_fail',
+ 'dxvk_env': {
+   'enabled': os.environ.get('DMC5RT_DXVK', '0'),
+   'dir': os.environ.get('DMC5RT_DXVK_DIR', ''),
+   'wsi_driver': os.environ.get('DXVK_WSI_DRIVER', ''),
+   'libs_present': all(os.path.isfile(os.path.join(
+       os.environ.get('DMC5RT_DXVK_DIR', ''), n)) for n in
+       ('libdxvk_d3d11.so', 'libdxvk_dxgi.so', 'libSDL3.so')),
+ },
 }
 json.dump(s, open(os.path.join(out,'link-summary.json'),'w'), indent=2)
 # Terminal-first verdict: owner reads terminal, not log files.

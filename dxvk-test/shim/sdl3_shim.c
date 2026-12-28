@@ -1,0 +1,75 @@
+/* The SDL3 functions DXVK's WSI resolves, backed by a plain window handle.
+ * Android: SDL_Window* is the ANativeWindow*. Host test: a headless surface. */
+#include <stdint.h>
+#include <string.h>
+#include <vulkan/vulkan.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#ifdef __ANDROID__
+#include <android/native_window.h>
+#include <vulkan/vulkan_android.h>
+#endif
+#define API __attribute__((visibility("default")))
+
+static SDL_DisplayMode g_mode = { .displayID = 1, .w = 1920, .h = 1080,
+    .pixel_density = 1.0f, .refresh_rate = 60.0f,
+    .refresh_rate_numerator = 60, .refresh_rate_denominator = 1,
+    .format = SDL_PIXELFORMAT_XRGB8888 };
+
+API const char *SDL_GetError(void) { return "dxvk-test shim"; }
+API bool SDL_InitSubSystem(SDL_InitFlags f) { (void)f; return true; }
+API void SDL_QuitSubSystem(SDL_InitFlags f) { (void)f; }
+API void SDL_free(void *p) { (void)p; }
+API SDL_DisplayID *SDL_GetDisplays(int *n) {
+    static SDL_DisplayID d[2] = { 1, 0 }; if (n) *n = 1; return d; }
+API bool SDL_GetDisplayBounds(SDL_DisplayID d, SDL_Rect *r) {
+    (void)d; r->x = r->y = 0; r->w = g_mode.w; r->h = g_mode.h; return true; }
+API bool SDL_GetDisplayUsableBounds(SDL_DisplayID d, SDL_Rect *r) { return SDL_GetDisplayBounds(d, r); }
+API const SDL_DisplayMode *SDL_GetCurrentDisplayMode(SDL_DisplayID d) { (void)d; return &g_mode; }
+API const SDL_DisplayMode *SDL_GetDesktopDisplayMode(SDL_DisplayID d) { (void)d; return &g_mode; }
+API SDL_DisplayMode **SDL_GetFullscreenDisplayModes(SDL_DisplayID d, int *n) {
+    static SDL_DisplayMode *m[2] = { &g_mode, 0 }; (void)d; if (n) *n = 1; return m; }
+API bool SDL_GetClosestFullscreenDisplayMode(SDL_DisplayID d, int w, int h, float r, bool hd, SDL_DisplayMode *out) {
+    (void)d; (void)w; (void)h; (void)r; (void)hd; *out = g_mode; return true; }
+API SDL_DisplayID SDL_GetDisplayForWindow(SDL_Window *w) { (void)w; return 1; }
+API SDL_WindowFlags SDL_GetWindowFlags(SDL_Window *w) { (void)w; return 0; }
+API bool SDL_GetWindowSizeInPixels(SDL_Window *w, int *cx, int *cy) {
+#ifdef __ANDROID__
+    ANativeWindow *a = (ANativeWindow *)w;
+    if (cx) *cx = ANativeWindow_getWidth(a);
+    if (cy) *cy = ANativeWindow_getHeight(a);
+#else
+    (void)w; if (cx) *cx = 640; if (cy) *cy = 480;
+#endif
+    return true;
+}
+API bool SDL_SetWindowSize(SDL_Window *w, int x, int y) { (void)w; (void)x; (void)y; return true; }
+API bool SDL_SetWindowPosition(SDL_Window *w, int x, int y) { (void)w; (void)x; (void)y; return true; }
+API bool SDL_SetWindowFullscreen(SDL_Window *w, bool f) { (void)w; (void)f; return true; }
+API bool SDL_SetWindowFullscreenMode(SDL_Window *w, const SDL_DisplayMode *m) { (void)w; (void)m; return true; }
+API bool SDL_Vulkan_LoadLibrary(const char *p) { (void)p; return true; }
+API char const *const *SDL_Vulkan_GetInstanceExtensions(Uint32 *n) {
+    static const char *const e[] = { "VK_KHR_surface",
+#ifdef __ANDROID__
+        "VK_KHR_android_surface"
+#else
+        "VK_EXT_headless_surface"
+#endif
+    };
+    *n = 2; return e;
+}
+API bool SDL_Vulkan_CreateSurface(SDL_Window *w, VkInstance inst,
+                                  const VkAllocationCallbacks *a, VkSurfaceKHR *out) {
+#ifdef __ANDROID__
+    VkAndroidSurfaceCreateInfoKHR ci = { VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
+                                         0, 0, (ANativeWindow *)w };
+    PFN_vkCreateAndroidSurfaceKHR f = (PFN_vkCreateAndroidSurfaceKHR)
+        vkGetInstanceProcAddr(inst, "vkCreateAndroidSurfaceKHR");
+#else
+    (void)w;
+    VkHeadlessSurfaceCreateInfoEXT ci = { VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT, 0, 0 };
+    PFN_vkCreateHeadlessSurfaceEXT f = (PFN_vkCreateHeadlessSurfaceEXT)
+        vkGetInstanceProcAddr(inst, "vkCreateHeadlessSurfaceEXT");
+#endif
+    return f && f(inst, &ci, a, out) == VK_SUCCESS;
+}

@@ -5,12 +5,15 @@
 **Reality check (2026-12-28):** not a bootable port yet, but far past
 skeleton. Whole-image lift + ARM64 compile are complete on the owner's
 phone (Gate B PASS), entry/init runs on device through window, pak
-load, D3D11 device/swapchain/backbuffer, Steam offline init and the
-Wwise Term gate (guard `c70ea32`, device 2026-12-27). ✅ Shader
-creation (33), input layout (4), clear (33) and **first Present (3)**
-device-proven 2026-12-28, dispatch 50.79M, timeout in `Sleep`.
-Draw, OM/viewport/IA set, real D3D11→Vulkan rendering, title (D5),
-gameplay (D6), audible audio and APK game integration are still ⬜.
+load, D3D11 device/swapchain/backbuffer, Steam offline init. Wwise
+Term is bypassed by guard `c70ea32` (device 2026-12-27) — that is
+**not** a Wwise fix: sink init was never attempted, audible audio
+⬜, real sink-init fix in progress. ✅ Shader creation (70), input
+layout (4), clear (50) and **Present (20)** device-proven
+2026-12-28; draw/OM/viewport/IA still 0, loading stall under fix.
+DXVK COM bridge + APK Prepare/save/audio/input scaffolding merged
+from `dxvk-test` 2026-12-28, host/CI-proven, game rendering through
+it device ⬜. Title (D5), gameplay (D6), APK game integration ⬜.
 No boot date is promised; rendering is the hardest remaining category.
 
 No game executable, game assets, generated game code, shader cache, Steam credentials, or signing key may be committed. All executable analysis and code generation remain local to the player's legally owned copy. Do not unpack, patch, defeat, or bypass protection. If the clean-room workflow cannot analyze or execute the required code without circumvention, stop and document the blocker.
@@ -51,14 +54,13 @@ Verified from the current `main` branch files:
   game code is not integrated into the APK yet.
 - `.github/workflows/build.yml` builds host runtime + tests and the
   shell APK (ccache, stable signing via secrets).
-- D3D11/DXGI COM objects (device/context/swapchain/resources/views)
-  exist and are device-proven to backbuffer RTV; shader translation
-  and real Vulkan rendering do not exist yet (dxvk-native candidate,
-  not integrated).
-- WASAPI/XAudio2 COM objects + PCM ring exist; AAudio audible output
-  is not open yet, and Wwise init never reaches device creation.
-- Raw Input virtual-device work is host-side; Android frontend
-  device-change notification is still ⬜.
+- D3D11/DXGI COM objects are device-proven to backbuffer RTV; the
+  DXVK COM bridge (factory→context slots 3–147) is host/CI-proven
+  opt-in (`DMC5RT_DXVK=1`), game shader/Present through it ⬜.
+- WASAPI/XAudio2 COM objects + PCM ring + AAudio output stream exist;
+  audible output ⬜ (Wwise init never reaches device creation yet).
+- Raw Input virtual keyboard/mouse/gamepad + Android frontend
+  device-arrival notification exist host/CI-side; device proof ⬜.
 
 ### Pinned executable identity
 
@@ -76,7 +78,7 @@ Use only the exact build represented by the following metadata. If the local exe
 
 ---
 
-## Execution status (evidence ticks, updated 2026-12-26)
+## Execution status (evidence ticks, updated 2026-12-27)
 
 Tick rule: ✅ only with a command/test/CI artifact; ⬜ = not done or
 blocked, blocker named. No placeholder success.
@@ -97,7 +99,7 @@ Phase B — M1/M2 qualification:
 - ✅ pcrecomp candidate recorded (MIT, rev `8988811`, not vendored)
 - ✅ Pinned-exe census re-run + SHA match — owner Termux output
   identical to `census-real-exe.json` (SHA `1ba17bb0…ac6d5`, 553
-  imports, no diff); `--no-insns`, so instruction census still ⬜
+  imports, no diff); instruction counts via objdump below ✅
 - ✅ Real .text function lift/compile/differential — synthetic
   equivalents, `tests/lift_phaseb_differential_test.cpp` 46/46:
   RVA `0x29bc` wide-string duplicate tail (alloc/copy/free paths),
@@ -228,8 +230,9 @@ parallel; prep only, gates unchanged):
 - ✅ Lift pipeline parallel: WORKERS=8 (xargs -P) chunk lift, resume
   skips finished chunks, progress rate func/min + ETA log, MAX_CHUNKS
   default all; mock test proves max concurrency >= 2.
-- ✅ Phase G prep: audio ring buffer + atomic private save write/read
-  (host test); AAudio device open, save import/export UI, remap ⬜.
+- ✅ Phase G prep: audio ring + atomic private save (host test).
+  2026-12-27: AAudio stream, save bundle import/export UI, remap +
+  touch buttons host/CI ✅; audible/in-game proof ⬜ (below).
 - ⬜ Phase H title / Phase I gameplay: lift/compile/link/entry done
   and device-proven to the Wwise gate (below); title/gameplay ⬜.
 
@@ -265,6 +268,35 @@ batches, CI green each; detail in `docs/ENGINEERING-LOG.md`):
 - ⬜ Draw (`draw=0`), OM/viewport/IA set (all 0 in that run), real
   D3D11→Vulkan rendering, first frame, audible audio, title D5, save,
   gameplay D6, APK Prepare integration, touch/HUD, FPS/heat.
+
+2026-12-27 (device + host/CI, dxvk-test branch):
+
+- ✅ Device: pre-closure lift all .pdata starts (defined=364214
+  missing=0); GetDisplayModeList stride heap corruption root-fixed;
+  clean shutdown exit 0 diagnosed (no COM failure); **Steam gate
+  passed** (local/offline shim, app 601150, `steam_init ret=1
+  local_offline=1`, interfaces known=1); pump flows (`get=1248
+  dispatch=1248 paint=1`), pak + patch_001–008 opened; DXVK triangle
+  PASS standalone on device.
+- ⏳ Device gate unchanged: Wwise Term fault (`fault_addr=0x0
+  rip=0x1427feb6b`, `rtv_bb=1 shader=0 presents=0`). Paint-loop
+  regeneration root-fixed host-side; `wwise_gate` log line added.
+- ✅ Host/CI: Step 4 COM bridge to DXVK incl. context slots 3–147
+  (mock-backend test); APK Prepare scaffolding (SAF folder pick, exe
+  size/SHA pinned validation, cache-key/stale verdict, manifest);
+  save CRC bundle export/import with backup-before-overwrite +
+  fsync-atomic writes; AAudio output stream (pause/resume/underrun
+  counted, device-change reopen); input remap + touch layout/buttons
+  + axis sanitize; Raw Input virtual HID gamepad + Android
+  device-arrival frontend (transition-only); shell sets DXVK host
+  window + private saves/prepare dirs; CI release APK build with
+  conditional stable signing (unsigned honestly if secrets absent).
+- ⬜ Device-only: Wwise completion, shader creation, first Present,
+  game frame, audible audio, title D5, in-game save/load, gameplay
+  D6, stability D7, FPS/heat, in-APK lift/compile to
+  `libdmc5gen.so`, final HUD design. Caller-path tracing and
+  function-scoped x87/VEX/GS attribution need the player's exe
+  locally (⬜, not host-fakeable).
 
 ## 3. Work sequence and gates
 
@@ -512,16 +544,15 @@ Do not change the goal to emulation/JIT without an explicit project decision. Do
 
 **Do this next, in order:**
 
-1. Device rerun of the message-pump + host-fault batches; proof
-   `pump_summary` post/get/dispatch climbing, no Wwise Term fault
-   (or `host_fault`/`fault_summary` naming the teardown fault).
-2. Close the Wwise gate: audio init completes, WASAPI/XAudio2 device
-   creation attempted and succeeding, `term_field68` non-null.
-3. Shader creation + context setup (input layout/OM/viewport), then
-   first Present and real D3D11→Vulkan rendering (dxvk-native
-   candidate) to a first game frame.
-4. Title screen (D5) with screenshot + log, then save/audio/input,
-   gameplay (D6), APK Prepare integration, touch/HUD, FPS/heat.
+1. Device rerun past the Wwise gate (`wwise_gate` line + pump
+   summary): audio init completes, WASAPI/XAudio2 device creation
+   attempted and succeeding, `term_field68` non-null, no Term fault.
+2. Shader creation + context setup through the DXVK COM bridge
+   (`DMC5RT_DXVK=1`), then first Present and a real game frame.
+3. Title screen (D5) with screenshot + log, audible audio, in-game
+   save/load, gameplay (D6), FPS/heat.
+4. APK device proof of Prepare folder validation / save bundle /
+   touch / device-arrival; then in-APK lift/compile stage.
 
 Keep milestones distinct: shell clear/present (D3, done) is not a
 game frame; D3D11 setup is not rendering; Gate B is not boot.

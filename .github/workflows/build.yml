@@ -19,6 +19,7 @@ jobs:
           bash tests/test_compile_generated_mock.sh
           bash tests/test_link_entry_mock.sh
           bash tests/test_supplement_mock.sh
+          bash tests/test_app_lib_mock.sh
           python3 tests/test_postprocess_generated.py
           mkdir -p /tmp/liftmock && printf "func_1 RECOMP_TODO unresolved\n" > /tmp/liftmock/a.c && python3 tools/lift_summary.py /tmp/liftmock /tmp/liftmock/s.json
       - name: ccache
@@ -53,14 +54,19 @@ jobs:
           g++ -std=c++17 -Iruntime/include tests/lift_phaseb_differential_test.cpp \
             -Lbuild -ldmc5rt -o build/lift_phaseb_differential_test
           ./build/lift_phaseb_differential_test
-          for t in shim_batch shim_batch2 shim_batch3 shim_batch4 vulkan_clear gen_loader audio_save; do
+          g++ -std=c++17 -Wall -Wextra -Iruntime/include tests/com_bridge_host_test.cpp \
+            -Lbuild -ldmc5rt -o build/com_bridge_host_test
+          ./build/com_bridge_host_test
+          python3 tools/audit_com_bridge.py
+          for t in shim_batch shim_batch2 shim_batch3 shim_batch4 vulkan_clear gen_loader audio_save prepare; do
             g++ -std=c++17 -Wall -Wextra -Iruntime/include tests/${t}_host_test.cpp \
               -Lbuild -ldmc5rt -o build/${t}_host_test
             ./build/${t}_host_test
           done
-      # APK packaging + stable signing land at M3/M4. Signing secrets:
-      # DMC5_RECOMP_SIGN_KEYSTORE_B64 / DMC5_RECOMP_SIGN_PASS
-      # (Actions secrets only, never committed).
+      # Release APK + stable signing: android-apk job below builds
+      # assembleRelease and signs ONLY if the Actions secrets exist
+      # (DMC5_RECOMP_SIGN_KEYSTORE_B64 / DMC5_RECOMP_SIGN_PASS);
+      # otherwise it logs unsigned honestly. Never commit a keystore.
 
   android-apk:
     runs-on: ubuntu-latest
@@ -76,10 +82,38 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-34" "build-tools;34.0.0" \
             "cmake;3.22.1" "ndk;26.3.11579264" >/dev/null
-      - name: Build debug APK (shell only, no game code)
+      - name: Build debug + release APK (shell only, no game code)
         working-directory: android
-        run: gradle :app:assembleDebug --stacktrace
+        run: gradle :app:assembleDebug :app:assembleRelease --stacktrace
+      - name: Sign release APK if stable signing secrets exist
+        env:
+          SIGN_KEYSTORE_B64: ${{ secrets.DMC5_RECOMP_SIGN_KEYSTORE_B64 }}
+          SIGN_PASS: ${{ secrets.DMC5_RECOMP_SIGN_PASS }}
+        run: |
+          set -euo pipefail
+          UNSIGNED=$(ls android/app/build/outputs/apk/release/*-unsigned.apk)
+          if [ -z "${SIGN_KEYSTORE_B64:-}" ] || [ -z "${SIGN_PASS:-}" ]; then
+            echo "release signing secrets absent: $UNSIGNED stays UNSIGNED"
+            echo "(install-in-place updates need the stable key; debug APK"
+            echo " artifact below is the installable one for now)"
+            exit 0
+          fi
+          echo "$SIGN_KEYSTORE_B64" | base64 -d > /tmp/sign.keystore
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          "$BT/zipalign" -f 4 "$UNSIGNED" /tmp/aligned.apk
+          "$BT/apksigner" sign --ks /tmp/sign.keystore \
+            --ks-pass "pass:$SIGN_PASS" \
+            --out android/app/build/outputs/apk/release/dmc5-recomp-release.apk \
+            /tmp/aligned.apk
+          "$BT/apksigner" verify --verbose \
+            android/app/build/outputs/apk/release/dmc5-recomp-release.apk
+          rm -f /tmp/sign.keystore /tmp/aligned.apk
+          echo "release APK signed with stable key (update-in-place OK)"
       - uses: actions/upload-artifact@v4
         with:
           name: dmc5-recomp-shell-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmc5-recomp-shell-release-apk
+          path: android/app/build/outputs/apk/release/*.apk

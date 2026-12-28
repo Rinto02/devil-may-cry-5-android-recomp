@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.22)
+project(dxvktest CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(LIBS "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}")
+foreach(lib dxvk_d3d11 dxvk_dxgi)
+  add_library(${lib} SHARED IMPORTED)
+  set_target_properties(${lib} PROPERTIES IMPORTED_LOCATION "${LIBS}/lib${lib}.so"
+                        IMPORTED_NO_SONAME FALSE IMPORTED_SONAME "lib${lib}.so")
+endforeach()
+add_library(dxvktest SHARED jni.cpp ../../../../../src/triangle.cpp)
+target_include_directories(dxvktest PRIVATE "${DXVK_INCLUDE}/windows" "${DXVK_INCLUDE}/directx")
+target_link_libraries(dxvktest PRIVATE dxvk_d3d11 dxvk_dxgi android log)

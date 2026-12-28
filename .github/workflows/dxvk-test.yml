@@ -1,0 +1,87 @@
+name: DXVK triangle test
+# Builds DXVK once and bundles the same libs into two APKs:
+#  - dxvk-test-apk: standalone D3D11 triangle through DXVK
+#  - dmc5-recomp-dxvk-shell-apk: game shell (android/) with DXVK
+#    libs in jniLibs; dxvk_shell_setup() sets host window +
+#    DMC5RT_DXVK=1/DMC5RT_DXVK_DIR at surface creation. Game code
+#    is not integrated into the shell yet, so this APK proves
+#    lib bundling + bridge-ready/fail status only, no game frame.
+# build.yml's shell APK stays DXVK-free (fast, clear diagnostic).
+on:
+  push:
+    branches: [dxvk-test, dxvk-step-integration]
+  workflow_dispatch:
+jobs:
+  # Triangle + COM bridge against real DXVK on lavapipe (no phone needed).
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build glslang-tools pkg-config libvulkan-dev mesa-vulkan-drivers
+          pipx install --force meson==1.6.1
+      - name: D3D11 triangle
+        run: dxvk-test/test_host.sh "$RUNNER_TEMP/dxvk-host"
+      - name: COM bridge end-to-end
+        run: dxvk-test/test_bridge_host.sh "$RUNNER_TEMP/dxvk-host"
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Tools and NDK
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build glslang-tools pkg-config unzip
+          pipx install --force meson==1.6.1
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" "build-tools;34.0.0" \
+            "cmake;3.22.1" "ndk;28.2.13676358" "ndk;26.3.11579264" >/dev/null
+      - name: Build DXVK and the window shim
+        run: |
+          ANDROID_NDK="$ANDROID_HOME/ndk/28.2.13676358" dxvk-test/build_dxvk.sh android "$RUNNER_TEMP/dxvk"
+          ls -l "$RUNNER_TEMP"/dxvk/*.so
+          for lib in libdxvk_d3d11.so libdxvk_dxgi.so libSDL3.so; do
+            test -s "$RUNNER_TEMP/dxvk/$lib" || { echo "missing $lib"; exit 1; }
+          done
+          mkdir -p dxvk-test/android/app/src/main/jniLibs/arm64-v8a \
+                   android/app/src/main/jniLibs/arm64-v8a
+          cp "$RUNNER_TEMP"/dxvk/*.so dxvk-test/android/app/src/main/jniLibs/arm64-v8a/
+          cp "$RUNNER_TEMP"/dxvk/*.so android/app/src/main/jniLibs/arm64-v8a/
+          echo "DXVK_INCLUDE=$RUNNER_TEMP/dxvk/work/dxvk/include/native" >> "$GITHUB_ENV"
+      - name: Build triangle APK
+        working-directory: dxvk-test/android
+        run: gradle :app:assembleDebug --stacktrace
+      - name: Build shell APK with bundled DXVK
+        working-directory: android
+        run: gradle :app:assembleDebug --stacktrace
+      - name: Verify DXVK libs inside both APKs
+        run: |
+          set -e
+          for apk in dxvk-test/android/app/build/outputs/apk/debug/*.apk \
+                     android/app/build/outputs/apk/debug/*.apk; do
+            echo "== $apk"
+            unzip -l "$apk" | grep -E 'lib/arm64-v8a/.*\.so'
+            for lib in libdxvk_d3d11.so libdxvk_dxgi.so libSDL3.so; do
+              unzip -l "$apk" | grep -q "lib/arm64-v8a/$lib" \
+                || { echo "FAIL $apk missing $lib"; exit 1; }
+            done
+          done
+          unzip -l android/app/build/outputs/apk/debug/*.apk \
+            | grep -q 'lib/arm64-v8a/libdmc5recomp_shell.so'
+          echo "APK DXVK bundle check OK"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dxvk-test-apk
+          path: dxvk-test/android/app/build/outputs/apk/debug/*.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmc5-recomp-dxvk-shell-apk
+          path: android/app/build/outputs/apk/debug/*.apk
