@@ -207,7 +207,9 @@ _rt_srcs="$SCRIPT_DIR/gen_runtime_support.c $SCRIPT_DIR/gen_image_map.c $SCRIPT_
 _rt_objs=""; _rt_pending=""
 for _f in $_rt_srcs; do
   _o="$RT_OBJ/$(basename "$_f").o"; _rt_objs="$_rt_objs $_o"
-  if [ ! -f "$_o" ] || [ "$_f" -nt "$_o" ] || [ ! -f "$_o.o2" ]; then
+  # A changed runtime header must rebuild too, not only the source file.
+  if [ ! -f "$_o" ] || [ "$_f" -nt "$_o" ] || [ ! -f "$_o.o2" ] \
+     || [ -n "$(find "$ROOT/runtime/include" -name '*.h' -newer "$_o")" ]; then
     _rt_pending="$_rt_pending $_f"
   fi
 done

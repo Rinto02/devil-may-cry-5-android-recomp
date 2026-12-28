@@ -2,19 +2,10 @@
 
 **Document purpose:** the working, end-to-end plan from the current repository state to a tested Android build that can attempt to start the player's own Devil May Cry 5 installation.
 
-**Reality check (2026-12-28):** not a bootable port yet, but far past
-skeleton. Whole-image lift + ARM64 compile are complete on the owner's
-phone (Gate B PASS), entry/init runs on device through window, pak
-load, D3D11 device/swapchain/backbuffer, Steam offline init. Wwise
-Term is bypassed by guard `c70ea32` (device 2026-12-27) — that is
-**not** a Wwise fix: sink init was never attempted, audible audio
-⬜, real sink-init fix in progress. ✅ Shader creation (70), input
-layout (4), clear (50) and **Present (20)** device-proven
-2026-12-28; draw/OM/viewport/IA still 0, loading stall under fix.
-DXVK COM bridge + APK Prepare/save/audio/input scaffolding merged
-from `dxvk-test` 2026-12-28, host/CI-proven, game rendering through
-it device ⬜. Title (D5), gameplay (D6), APK game integration ⬜.
-No boot date is promised; rendering is the hardest remaining category.
+**Reality check (2026-12-28):** the game does not boot yet. Whole-image
+lift and compile are done, init runs on the phone to Present 20 with no
+draw. The current status table and next steps are in
+[docs/STATUS.md](docs/STATUS.md). No boot date is promised.
 
 No game executable, game assets, generated game code, shader cache, Steam credentials, or signing key may be committed. All executable analysis and code generation remain local to the player's legally owned copy. Do not unpack, patch, defeat, or bypass protection. If the clean-room workflow cannot analyze or execute the required code without circumvention, stop and document the blocker.
 
@@ -79,7 +70,20 @@ Use only the exact build represented by the following metadata. If the local exe
 
 ---
 
-## Execution status (evidence ticks, updated 2026-12-27)
+## Execution status (evidence ticks, updated 2026-12-28)
+
+2026-12-28:
+
+- ✅ Device: shader=70, clear=50, input_layout=4, Present=20 (fake COM,
+  no picture). Then loading stall, `draw=0`.
+- ✅ Host/CI: COM bridge against real DXVK (float-argument register fix);
+  APK loads a Termux-built library (`tools/build_app_lib.sh`); VMA cache
+  fix; `link_entry.sh` rebuilds runtime objects when a header changes;
+  one workflow, one APK.
+- ⬜ Device: rerun after the stall/audio/memory fixes, APK probe, game
+  inside the APK, first draw and picture.
+
+Older entries below are a dated record.
 
 Tick rule: ✅ only with a command/test/CI artifact; ⬜ = not done or
 blocked, blocker named. No placeholder success.
@@ -543,17 +547,8 @@ Do not change the goal to emulation/JIT without an explicit project decision. Do
 
 ## 8. Immediate next task
 
-**Do this next, in order:**
+See "Next steps, in order" in [docs/STATUS.md](docs/STATUS.md):
+Termux game rerun, APK probe, then the game inside the APK.
 
-1. Device rerun past the Wwise gate (`wwise_gate` line + pump
-   summary): audio init completes, WASAPI/XAudio2 device creation
-   attempted and succeeding, `term_field68` non-null, no Term fault.
-2. Shader creation + context setup through the DXVK COM bridge
-   (`DMC5RT_DXVK=1`), then first Present and a real game frame.
-3. Title screen (D5) with screenshot + log, audible audio, in-game
-   save/load, gameplay (D6), FPS/heat.
-4. APK device proof of Prepare folder validation / save bundle /
-   touch / device-arrival; then in-APK lift/compile stage.
-
-Keep milestones distinct: shell clear/present (D3, done) is not a
-game frame; D3D11 setup is not rendering; Gate B is not boot.
+Keep milestones distinct: shell clear/present is not a game frame; D3D11
+setup is not rendering; Gate B is not boot.

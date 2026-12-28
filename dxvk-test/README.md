@@ -16,3 +16,5 @@ Pass: orange triangle on blue and `RESULT: PASS` on screen. Tap the text to copy
 `dxvk-test/test_bridge_host.sh` drives the step 4 COM bridge with guest-style
 Win64 calls against real DXVK (headless): device + swapchain, shaders, input
 layout, vertex buffer, color/depth clear, draw, Map readback, Present.
+
+Project status: [../docs/STATUS.md](../docs/STATUS.md).

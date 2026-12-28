@@ -634,3 +634,14 @@ proof pending: shader/present/title not claimed.
   `audio QI IMMEndpoint ok` / endpoint+activate counters moving,
   `wwise_term_guard field68 != 0`; audible audio still unproven,
   Term guard remains a bypass until then.
+
+## 2026-12-28 Bridge on real DXVK, APK library loading, one workflow
+
+- COM bridge run against real DXVK on the build machine: ClearDepthStencilView
+  depth and SetResourceMinLOD now read the right XMM registers.
+- `tools/build_app_lib.sh` + shell "Load libs / Run": host-tested only.
+- VMA probe cached gaps, so fresh heap pages read as unmapped
+  (shim_batch3 failed 3-8 runs in 100). Fixed.
+- `link_entry.sh` now rebuilds runtime objects when a runtime header
+  changes (it only compared .cpp times).
+- CI: one workflow, one APK. Status moved to `docs/STATUS.md`.
