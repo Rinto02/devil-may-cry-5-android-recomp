@@ -1966,6 +1966,39 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     }
   }
  generic_bridge:
+  {  // Virtual display is 1280x720 only (user 2026-12-28). Device
+     // run_0_ul51: swapchain created 1280x720, then guest config
+     // FullScreenDisplayMode=7 drove ResizeTarget(1920x1080) +
+     // SetFullscreenState, buffer stayed 1920 and every Present
+     // recreated (203x SUBOPTIMAL). Clamp every size-bearing
+     // swapchain/factory call at the bridge so host DXVK never
+     // sees a size above the virtual display.
+    auto clamp_desc = [&](uint64_t desc) {
+      if (!desc || !guest_range(c, desc, 8)) return;
+      uint32_t w = 0, h = 0;
+      guest_read(c, desc, w); guest_read(c, desc + 4, h);
+      if (w > 1280 || h > 720) {
+        std::fprintf(stderr,
+            "checkpoint dxgi clamp_size kind=%u slot=%d %ux%u->1280x720\n",
+            kind, slot, w, h);
+        guest_write(c, desc, (uint32_t)1280);
+        guest_write(c, desc + 4, (uint32_t)720);
+      }
+    };
+    if (kind == kSwapChain && slot == 14) clamp_desc(c.gpr[RDX]);
+    if (kind == kSwapChain && (slot == 13 || slot == 39)) {
+      // ResizeBuffers[1](count,w,h,...): w=r8 h=r9 (0=keep, but
+      // keep means current 1280; force explicit virtual size).
+      if ((uint32_t)c.gpr[8] > 1280) c.gpr[8] = 1280;
+      if ((uint32_t)c.gpr[9] > 720) c.gpr[9] = 720;
+    }
+    if (kind == kSwapChain && slot == 29) {  // SetSourceSize(w,h)
+      if ((uint32_t)c.gpr[RDX] > 1280) c.gpr[RDX] = 1280;
+      if ((uint32_t)c.gpr[8] > 720) c.gpr[8] = 720;
+    }
+    if (kind == kFactory && slot == 10) clamp_desc(c.gpr[8]);
+    if (kind == kFactory && slot == 15) clamp_desc(c.gpr[9]);
+  }
   MethodSig sig;
   uint32_t cslot = field32(c, self, 212);
   if (!sig_for(kind, slot, cslot, sig)) {
@@ -2155,6 +2188,30 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
             num, (unsigned long long)ga[3], hr);
       }
     }
+  }
+  if (kind == kOutput && (slot == 8 || slot == 19) &&
+      (int32_t)hr >= 0 && ga[3]) {
+    // GetDisplayModeList[1]: host DXVK enumerates panel modes;
+    // guest picks config index 7 = 1920x1080. Virtual display
+    // has one size: rewrite every returned mode (28B stride,
+    // MODE_DESC1 same w/h head) to 1280x720.
+    uint32_t num = 0;
+    if (ga[2]) guest_read(c, ga[2], num);
+    if (num > 512) num = 512;
+    for (uint32_t i = 0; i < num; i++) {
+      uint64_t m = ga[3] + (uint64_t)i * 28;
+      if (!guest_range(c, m, 8)) break;
+      guest_write(c, m, (uint32_t)1280);
+      guest_write(c, m + 4, (uint32_t)720);
+    }
+    if (num)
+      std::fprintf(stderr,
+          "checkpoint dxgi clamp_modes num=%u size=1280x720\n", num);
+  }
+  if (kind == kOutput && (slot == 9 || slot == 20) &&
+      (int32_t)hr >= 0 && ga[1] && guest_range(c, ga[1], 8)) {
+    guest_write(c, ga[1], (uint32_t)1280);      // FindClosestMatchingMode
+    guest_write(c, ga[1] + 4, (uint32_t)720);
   }
   // Blob buffer pointer must be guest-readable.
   if (kind == kBlob && slot == 3 && ret && !c.identity_mem) {

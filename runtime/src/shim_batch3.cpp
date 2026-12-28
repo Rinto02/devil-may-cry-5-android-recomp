@@ -1195,6 +1195,20 @@ void s_raise_exception(GuestCtx& c) {  // (code, flags, nargs, args)
   uint32_t n = std::min<uint32_t>((uint32_t)c.gpr[8], 4);
   for (uint32_t i = 0; i < n; i++)
     if (c.gpr[9]) guest_read(c, c.gpr[9] + i * 8, e.info[i]);
+  // MS_VC_EXCEPTION 0x406d1388 is the documented SetThreadName
+  // handshake (info={0x1000, name, threadId, 0}), not an error:
+  // a debugger consumes it and execution continues. Device
+  // 2026-12-28 run_0_ul51: naming new thread 8304 threw through
+  // the launcher and killed guest tid 8228 (the frame thread);
+  // presents froze at 180, all waiters parked. Swallow + log.
+  if (e.code == 0x406d1388u) {
+    std::fprintf(stderr,
+        "checkpoint thread_name tid=%llu name=\"%s\" swallowed=1\n",
+        (unsigned long long)e.info[2],
+        e.info[1] ? read_narrow(c, e.info[1], 128).c_str() : "");
+    c.gpr[RAX] = 0;
+    return;
+  }
   throw e;
 }
 void s_rtl_capture_context(GuestCtx& c) {
