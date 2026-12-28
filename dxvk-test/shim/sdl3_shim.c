@@ -11,7 +11,7 @@
 #endif
 #define API __attribute__((visibility("default")))
 
-static SDL_DisplayMode g_mode = { .displayID = 1, .w = 1920, .h = 1080,
+static SDL_DisplayMode g_mode = { .displayID = 1, .w = 1280, .h = 720,
     .pixel_density = 1.0f, .refresh_rate = 60.0f,
     .refresh_rate_numerator = 60, .refresh_rate_denominator = 1,
     .format = SDL_PIXELFORMAT_XRGB8888 };
@@ -33,17 +33,18 @@ API bool SDL_GetClosestFullscreenDisplayMode(SDL_DisplayID d, int w, int h, floa
     (void)d; (void)w; (void)h; (void)r; (void)hd; *out = g_mode; return true; }
 API SDL_DisplayID SDL_GetDisplayForWindow(SDL_Window *w) { (void)w; return 1; }
 API SDL_WindowFlags SDL_GetWindowFlags(SDL_Window *w) { (void)w; return 0; }
-/* Guest display is 1920x1080 (DXGI mode list, window client and
- * swapchain desc all agree); the physical surface is 2620x1215.
- * Reporting the surface size here made DXVK build its presenter
- * for 2620x1215 while the guest backbuffer stayed 1920x1080, so
+/* Guest display is 1280x720 (DXGI mode list, window client and
+ * swapchain desc all agree, clamped 2026-12-28); the physical
+ * surface is 2620x1215. This shim still defaulted to 1920x1080
+ * after the clamp, so DXVK built its presenter for 1920x1080
+ * while the guest backbuffer stayed 1280x720 and
  * every vkQueuePresentKHR returned VK_SUBOPTIMAL_KHR and DXVK
  * recreated the swapchain on every Present (123 recreations in
  * the 2026-12-28 presents=120 device log). Track the guest size,
  * report that, and pin the native buffers to it so the surface
  * currentExtent matches the swapchain extent; the compositor
  * scales to the panel. */
-static int g_win_w = 1920, g_win_h = 1080;
+static int g_win_w = 1280, g_win_h = 720;
 API bool SDL_GetWindowSizeInPixels(SDL_Window *w, int *cx, int *cy) {
     (void)w;
     if (cx) *cx = g_win_w;

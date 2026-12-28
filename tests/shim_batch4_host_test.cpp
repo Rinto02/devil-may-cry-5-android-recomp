@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
+#include <chrono>
 using namespace dmc5rt;
 static GuestCtx ctx;
 static int checks = 0, fails = 0;
@@ -669,6 +671,26 @@ int main() {
   CHECK(com_call(master,19,PP)==0);  // GetChannelMask
   { uint32_t mask=0; guest_read(ctx,PP,mask); CHECK(mask==0x3); }
   CHECK(com_call(source,18)==0);  // DestroyVoice (no Release on voices)
+  // Engine callback pump (run_1_lq7q: RegisterForCallbacks stored
+  // the cb, nothing fired it, Wwise sink recreated 43x, no Submit):
+  // OnProcessingPassStart/End must fire periodically until
+  // UnregisterForCallbacks.
+  {
+    static uint32_t passes = 0;
+    register_guest_fn(0x140009200ull, [](GuestCtx& c){ (void)c; passes++; });
+    uint64_t cbobj = 0x9000, cbvt = 0x9100;
+    guest_write(ctx, cbobj, cbvt);
+    guest_write(ctx, cbvt, (uint64_t)0x140009200ull);      // OnProcessingPassStart
+    guest_write(ctx, cbvt + 8, (uint64_t)0x140009200ull);  // OnProcessingPassEnd
+    CHECK(com_call(xa,3,cbobj)==0);  // RegisterForCallbacks
+    std::this_thread::sleep_for(std::chrono::milliseconds(65));
+    CHECK(passes >= 4);
+    CHECK(com_call(xa,4,cbobj)==0);  // UnregisterForCallbacks
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    uint32_t stopped = passes;
+    std::this_thread::sleep_for(std::chrono::milliseconds(35));
+    CHECK(passes == stopped);
+  }
   // Deeper audio-init category (same Term fault after WASAPI batch):
   // Activate IAudioClient3, real property-store values, DirectSound8
   // CoCreate + buffer, avrt MMCSS.

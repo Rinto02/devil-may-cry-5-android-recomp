@@ -2828,6 +2828,46 @@ void audio_pump_stop(uint64_t obj) {
   auto it = audio_pumps().find(obj);
   if (it != audio_pumps().end()) { it->second->store(false); audio_pumps().erase(it); }
 }
+// XAudio2 engine processing pump: RegisterForCallbacks only stored
+// the IXAudio2EngineCallback and nothing ever fired it, so the
+// Wwise sink never got OnProcessingPassStart, never submitted a
+// buffer, and its watchdog tore the sink down and recreated it
+// every ~360 presents (43 cycles in run_1_lq7q, presents=14760,
+// draw=1, reads frozen). Real XAudio2 fires the pass callbacks on
+// its audio thread every processing quantum (480 frames @48k =
+// 10ms); do the same. recomp_call_guest_proc gives the callback a
+// fresh guest stack, so the copied ctx is only for guest memory.
+std::map<uint64_t, std::shared_ptr<std::atomic<bool>>>& xaudio_pumps() {
+  static std::map<uint64_t, std::shared_ptr<std::atomic<bool>>> m;
+  return m;
+}
+void xaudio_pump_stop(uint64_t obj) {
+  std::lock_guard<std::mutex> l(g_mu);
+  auto it = xaudio_pumps().find(obj);
+  if (it != xaudio_pumps().end()) { it->second->store(false); xaudio_pumps().erase(it); }
+}
+void xaudio_pump_start(GuestCtx& c, uint64_t obj, uint64_t cb) {
+  if (!cb) return;
+  std::lock_guard<std::mutex> l(g_mu);
+  if (xaudio_pumps().count(obj)) return;
+  auto run = std::make_shared<std::atomic<bool>>(true);
+  xaudio_pumps()[obj] = run;
+  GuestCtx pc = c;
+  std::thread([run, pc, cb]() mutable {
+    uint64_t passes = 0;
+    while (run->load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      if (!run->load()) break;
+      call_guest_com(pc, cb, 0, 0, 0, 0, "xaudio2_engine");  // OnProcessingPassStart
+      call_guest_com(pc, cb, 1, 0, 0, 0, "xaudio2_engine");  // OnProcessingPassEnd
+      if (++passes == 1 || passes % 600 == 0)
+        std::fprintf(stderr, "checkpoint xaudio2 engine_pump passes=%llu cb=0x%llx\n",
+                     (unsigned long long)passes, (unsigned long long)cb);
+    }
+  }).detach();
+  std::fprintf(stderr, "checkpoint xaudio2 engine_pump start obj=0x%llx cb=0x%llx period_ms=10\n",
+               (unsigned long long)obj, (unsigned long long)cb);
+}
 // ---- WMI helpers ----
 std::string upper_of(std::string s) {
   for (auto& ch : s) if (ch >= 'a' && ch <= 'z') ch -= 32;
@@ -2930,9 +2970,12 @@ bool call_guest_com(GuestCtx& c, uint64_t obj, int slot,
                  tag, (unsigned long long)obj, slot);
     return false;
   }
-  std::fprintf(stderr, "checkpoint %s sink call obj=0x%llx slot=%d fn=0x%llx a2=0x%llx a3=0x%llx\n",
-               tag, (unsigned long long)obj, slot, (unsigned long long)fn,
-               (unsigned long long)a2, (unsigned long long)a3);
+  { static std::atomic<int> engine_logs{0};
+    if (std::strcmp(tag, "xaudio2_engine") != 0 ||
+        engine_logs.fetch_add(1) < 4)
+      std::fprintf(stderr, "checkpoint %s sink call obj=0x%llx slot=%d fn=0x%llx a2=0x%llx a3=0x%llx\n",
+                   tag, (unsigned long long)obj, slot, (unsigned long long)fn,
+                   (unsigned long long)a2, (unsigned long long)a3); }
   uint64_t saved[8], rsp = c.gpr[RSP];
   static const int kSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
   for (int i = 0; i < 8; i++) saved[i] = c.gpr[kSaved[i]];
@@ -3669,9 +3712,12 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
         guest_write(c, self + 80, c.gpr[RDX]);
         std::fprintf(stderr, "checkpoint xaudio2 RegisterForCallbacks cb=0x%llx\n",
                      (unsigned long long)c.gpr[RDX]);
+        xaudio_pump_start(c, self, c.gpr[RDX]);
         ret(c, 0); return;
       }
-      if (slot == 4) { guest_write(c, self + 80, (uint64_t)0); ret(c, 0); return; }
+      if (slot == 4) {  // UnregisterForCallbacks(pCallback)
+        xaudio_pump_stop(self);
+        guest_write(c, self + 80, (uint64_t)0); ret(c, 0); return; }
       if (slot == 5) {  // CreateSourceVoice(pp, fmt, flags, ratio, cb, sends, fx)
         uint32_t ch, rate, bits; bool fl;
         if (!c.gpr[8] || !parse_wave_format(c, c.gpr[8], ch, rate, bits, fl)) {
@@ -3688,8 +3734,9 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
         // never stored before, so OnBufferEnd never fired and a
         // refill-on-callback producer parked forever.
         guest_write(c, o + 80, sarg(c, 1));
-        std::fprintf(stderr, "checkpoint xaudio2 CreateSourceVoice ch=%u rate=%u bits=%u float=%u\n",
-                     afield(c, o, 16), afield(c, o, 20), afield(c, o, 24), afield(c, o, 28));
+        std::fprintf(stderr, "checkpoint xaudio2 CreateSourceVoice ch=%u rate=%u bits=%u float=%u cb=0x%llx\n",
+                     afield(c, o, 16), afield(c, o, 20), afield(c, o, 24), afield(c, o, 28),
+                     (unsigned long long)sarg(c, 1));
         awrite_out(c, c.gpr[RDX], o, "CreateSourceVoice pp");
         ret(c, 0); return;
       }
@@ -3734,6 +3781,9 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
       }
       if (slot == 8 || slot == 9 || slot == 10 || slot == 12) {
         // StartEngine/StopEngine/CommitChanges/SetDebugConfiguration
+        if (slot == 8) { uint64_t cb = 0; guest_read(c, self + 80, cb);
+                         xaudio_pump_start(c, self, cb); }
+        if (slot == 9) xaudio_pump_stop(self);
         std::fprintf(stderr, "checkpoint xaudio2 engine slot=%d\n", slot);
         char d[64]; std::snprintf(d, sizeof d, "engine slot=%d", slot);
         wwise_gate("xaudio2", d, 0);
@@ -3790,6 +3840,10 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
           guest_read(c, buf + 40, ctx);  // pContext
           uint32_t block = afield(c, self, 16) * (afield(c, self, 24) / 8);
           uint32_t frames = block ? bytes / block : 0;
+          { static std::atomic<int> submit_logs{0};
+            if (submit_logs.fetch_add(1) < 4)
+              std::fprintf(stderr, "checkpoint xaudio2 SubmitSourceBuffer bytes=%u frames=%u ctx=0x%llx\n",
+                           bytes, frames, (unsigned long long)ctx); }
           audio_submit_pcm(c, data, frames, afield(c, self, 16),
                            afield(c, self, 24), afield(c, self, 28) != 0);
           uint64_t cb = 0; guest_read(c, self + 80, cb);
