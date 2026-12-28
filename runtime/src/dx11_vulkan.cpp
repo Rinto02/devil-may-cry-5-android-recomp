@@ -1890,13 +1890,21 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
      // retry loop looked like a waiter stall (2026-12-28 APK).
      // Name the first call per kind+slot and the first failures.
     static std::map<uint32_t, int> seen, seen_fail;
+    static std::mutex seen_m;
     uint32_t key = ((uint32_t)kind << 16) | (uint32_t)slot;
     bool fail_hr = !sig.ret64 && (int32_t)hr < 0;
-    if (++seen[key] <= 1 || (fail_hr && ++seen_fail[key] <= 2))
+    int n_seen, n_fail = 0;
+    { std::lock_guard<std::mutex> g(seen_m);
+      n_seen = ++seen[key];
+      if (fail_hr) n_fail = ++seen_fail[key]; }
+    // First call + first failures + every 10000th repeat: a repeated
+    // COM poll (GetData/Map/Present) was invisible after call 1.
+    if (n_seen <= 1 || n_seen % 10000 == 0 ||
+        (fail_hr && n_fail <= 2))
       std::fprintf(stderr,
           "checkpoint bridge_com kind=%u slot=%d name=%s hr=0x%x "
-          "rdx=0x%llx r8=0x%llx r9=0x%llx\n",
-          kind, slot, com_slot_name(kind, slot), hr,
+          "count=%d rdx=0x%llx r8=0x%llx r9=0x%llx\n",
+          kind, slot, com_slot_name(kind, slot), hr, n_seen,
           (unsigned long long)c.gpr[RDX],
           (unsigned long long)c.gpr[8],
           (unsigned long long)c.gpr[9]);

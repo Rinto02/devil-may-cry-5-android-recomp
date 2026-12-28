@@ -461,6 +461,20 @@ int main() {
   CHECK(call(K32, "PulseEvent", pev) == 1);
   CHECK(pulse_waiter.get() == 0);
   CHECK(call(K32, "WaitForSingleObject", pev, 0) == 0x102);
+  // Pulse before the wait (lost-wakeup guard): one pending token
+  // wakes the next wait once, then the event is nonsignaled again.
+  CHECK(call(K32, "PulseEvent", pev) == 1);
+  CHECK(call(K32, "WaitForSingleObject", pev, 0) == 0);
+  CHECK(call(K32, "WaitForSingleObject", pev, 0) == 0x102);
+  // Wake before SleepConditionVariableCS: pending token, one wake.
+  const uint64_t CV4 = 0x7400, CS3 = 0x7500;
+  call(K32, "InitializeConditionVariable", CV4);
+  call(K32, "InitializeCriticalSection", CS3);
+  call(K32, "WakeConditionVariable", CV4);
+  call(K32, "EnterCriticalSection", CS3);
+  CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 1);
+  CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 0);
+  call(K32, "LeaveCriticalSection", CS3);
   // APC: queued to current thread runs in alertable SleepEx.
   static std::atomic<uint64_t> apc_got{0};
   register_guest_fn(0x777000, [](GuestCtx& c) { apc_got = c.gpr[RCX]; });

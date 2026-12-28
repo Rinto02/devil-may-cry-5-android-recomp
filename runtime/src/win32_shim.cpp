@@ -120,8 +120,21 @@ static void s_sleep(GuestCtx& c) {
     // Sleep(0) spin loops (main trace: Sleep/0x1425824b0) can starve the
     // task that would wake them on 8 cores; yield, and briefly park every
     // 256 spins so init/Term ordering is not pure scheduler luck.
-    static thread_local uint32_t spins = 0;
-    if ((++spins & 255) == 0)
+    static thread_local uint64_t spins = 0;
+    ++spins;
+    // Present=3 stall (2026-12-28): ~1M Sleep(0)/10s polling a guest
+    // flag, waiters parked, reads frozen. Name the spin site (ret +
+    // guest tid) rate-limited so the next log identifies the loop
+    // instead of just "Sleep". Park 1ms every 64 spins (was 256) so
+    // the worker that sets the flag gets CPU on 8 cores.
+    if (spins == 1 || spins % 1000000 == 0) {
+      uint64_t ret = 0; guest_read(c, c.gpr[RSP], ret);
+      std::fprintf(stderr,
+          "checkpoint sleep_spin count=%llu tid=%u ret=0x%llx\n",
+          (unsigned long long)spins, guest_current_tid(),
+          (unsigned long long)ret);
+    }
+    if ((spins & 63) == 0)
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     else
       std::this_thread::yield();
@@ -444,9 +457,11 @@ bool signal_event_impl(uint64_t handle) {
     o->signaled = true; }
   o->cv.notify_all();
   diag_wait_event("SetEvent", handle, "signaled");
-  if (g_signal_log.fetch_add(1) < 64)
-    std::fprintf(stderr, "checkpoint signal_event handle=0x%llx\n",
-                 (unsigned long long)handle);
+  { int n = g_signal_log.fetch_add(1) + 1;
+    if (n <= 64 || n % 10000 == 0)
+      std::fprintf(stderr,
+          "checkpoint signal_event handle=0x%llx count=%d\n",
+          (unsigned long long)handle, n); }
   return true;
 }
 static void s_set_event(GuestCtx& c) {
@@ -468,9 +483,14 @@ static void s_pulse_event(GuestCtx& c) {
   bool ok = false;
   if (o) { std::lock_guard<std::mutex> g(o->m);
     if (o->kind == kEvent || o->kind == kGeneric) {
-      // Wake current waiters only: all for manual-reset, one for auto.
-      o->pulse_tokens = o->manual_reset ? o->waiters
-                                        : (o->waiters ? 1 : 0);
+      // Wake current waiters: all for manual-reset, one for auto.
+      // Keep one pending token when nobody is waiting yet: our
+      // scheduler timing lets Pulse land between the guest's queue
+      // check and its Wait (lost wakeup -> Sleep(0) spin, presents=3
+      // stall 2026-12-28). A stale token only causes one spurious
+      // wake; the guest rechecks its queue.
+      o->pulse_tokens = o->manual_reset
+          ? (o->waiters ? o->waiters : 1) : 1;
       ok = true; } }
   if (o) o->cv.notify_all();
   if (!ok) set_last_error(kErrInvalidHandle);
@@ -723,13 +743,23 @@ static void cs_acquire(const std::shared_ptr<SyncObj>& o, int recursion) {
 }
 static void s_cs_enter(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX]);
+  bool contended = false;
   {
     std::lock_guard<std::mutex> g(o->cs_m);
     if (o->cs_owned && o->cs_owner == std::this_thread::get_id()) {
       o->cs_recursion++; c.gpr[RAX] = 0; return;
     }
+    contended = o->cs_owned;
   }
-  cs_acquire(o, 1); c.gpr[RAX] = 0;
+  // Contended CS waits were invisible in heartbeat (only 3 waiters
+  // shown while 28 threads existed, presents=3 stall): register so
+  // heartbeat names the CS address + guest ret of blocked threads.
+  uint64_t tok = contended ? diag_wait_begin("EnterCriticalSection",
+                                             c.gpr[RCX], 0xffffffffu,
+                                             guest_ret(c)) : 0;
+  cs_acquire(o, 1);
+  if (tok) diag_wait_end(tok, "acquired");
+  c.gpr[RAX] = 0;
 }
 static void s_cs_leave(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX], false);
@@ -1447,7 +1477,9 @@ static void s_condvar_wake(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX]);
   {
     std::lock_guard<std::mutex> g(o->m);
-    if (o->cv_tokens < o->cv_waiters) o->cv_tokens++;  // lost if no waiter
+    // One pending token even with no waiter yet (lost-wakeup guard,
+    // same presents=3 stall reasoning as PulseEvent above).
+    if (o->cv_tokens < (o->cv_waiters ? o->cv_waiters : 1)) o->cv_tokens++;
   }
   o->cv.notify_one();
   diag_wait_event("WakeConditionVariable", c.gpr[RCX], "wake");
@@ -1457,7 +1489,7 @@ static void s_condvar_wake_all(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX]);
   {
     std::lock_guard<std::mutex> g(o->m);
-    o->cv_tokens = o->cv_waiters;
+    o->cv_tokens = o->cv_waiters ? o->cv_waiters : 1;
   }
   o->cv.notify_all();
   diag_wait_event("WakeAllConditionVariable", c.gpr[RCX], "wake_all");
