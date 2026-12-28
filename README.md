@@ -6,15 +6,15 @@ the game's x86_64 code is translated ahead of time, on the player's own
 machine, from the player's own legally owned copy, into native ARM64 code.
 No emulation, no JIT, no shader Prepare step.
 
-> **Status (2026-12-26): lift + compile complete, game init running on
-> device to D3D11 swapchain/backbuffer; blocked at the Wwise audio
-> init/Term gate. The game does not boot yet** — no shader, no first
-> Present, no title screen. Full proven/remaining list below.
+> **Status (2026-12-28): lift + compile complete, game init running on
+> device past the Wwise Term gate to shader creation, clear and first
+> Present (3). The game does not boot yet** — no draw, no real
+> D3D11→Vulkan frame, no title screen. Full proven/remaining list below.
 > This repository contains no game code, no generated code, no game files,
 > no keys, and no assets. Generated code is produced locally by each player
 > from their own copy and must never be committed here.
 
-## Status update (2026-12-26)
+## Status update (2026-12-28)
 
 Device-proven so far (owner phone, REDMI Turbo 4 Pro / Adreno 825):
 
@@ -36,30 +36,17 @@ Device-proven so far (owner phone, REDMI Turbo 4 Pro / Adreno 825):
 - ✅ Android shell D1/D3: APK launches, Vulkan clear/present loop
   presents on device (shell only, **not** a game frame).
 
-Current gate — ⏳ **Wwise audio init/Term**:
-
-- Audio shutdown (AK Term destructors) runs while the audio-device
-  object was never created: fault `rip=0x1427feb6b rcx=0`, field
-  `[this+0x68]` null. Init flag sets (`wwise_watch flag=1`) but
-  `term_field68=0`; **no WASAPI/XAudio2 attempt is ever made**
-  (`endpoint=0 activate_ok=0 init=0 xaudio2=0`). WMI, sync,
-  scheduler/config and affinity/priority are proven side paths.
-  Init and Term tasks run concurrently; main thread parks in
-  `GetMessageW`/`Sleep`, `shutdown_total=0`. Message-pump batch
-  `c42ea82` + host-fault-capture batch `a51bc69` are in; next rerun
-  captured `host_fault sig11` in thread-exit teardown
-  (`pump post=2 get=1 dispatch=1`) — teardown fix (harness waits
-  for guest threads + `_exit`, dead-owner queue/timer/window purge,
-  forensics dead-CPU guard) and printf log throttling are in this
-  batch, device verdict pending.
+Passed gate — ✅ **Wwise Term** (guard `c70ea32`, device 2026-12-27,
+`wwise_term_guard count=1`); ✅ shader creation (33), input layout
+(4), clear (33), **first Present (3)** device 2026-12-28, dispatch
+50.79M, timeout in `Sleep`. Wwise sink init still never attempted.
 
 Still remaining — ⬜:
 
 - ⬜ Wwise init completion / WASAPI-XAudio2 device creation, audible
   audio output (AAudio).
-- ⬜ Shader creation (`shader=0`), input layout / OM render targets /
-  viewport / draw / clear / flush (all 0), **first Present**
-  (`presents=0`), real D3D11→Vulkan rendering (dxvk-native is the
+- ⬜ Draw (`draw=0`), OM render targets / viewport / IA set (all 0 in
+  that run), real D3D11→Vulkan rendering (dxvk-native is the
   candidate, not integrated), first game frame.
 - ⬜ Title screen (D5), save/load, gameplay (D6), stability (D7).
 - ⬜ APK integration: on-phone Prepare from the player's own folder

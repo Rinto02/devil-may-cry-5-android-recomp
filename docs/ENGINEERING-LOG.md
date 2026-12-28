@@ -533,3 +533,22 @@ open/audio dumps capped at 48, and link_entry's terminal summary
 ends with an extracted gate/steam section so one 1-round tail is
 enough. Host: shim_batch2 198, shim_batch4 439 checks. Device
 proof pending: shader/present/title not claimed.
+
+## 2026-12-28 Wwise Term gate passed; shader/clear/first Present; draw batch
+
+- ✅ Wwise Term gate: guard `c70ea32`, device 2026-12-27
+  `wwise_term_guard count=1`, run continued past old Term fault;
+  supplement auto-closure defined 364239→364241, then batch closure
+  (vtable/const targets) + stale-chunk quarantine (`58b53f5`).
+- ✅ Device 2026-12-28: link rc=0, dispatch 50.79M, timeout in
+  `Sleep`; `shader=33 shader_bytes=91924 input_layout=4 clear=33
+  presents=3 rtv=34 dsv=128 buffer=115 texture=17 view=803 state=30
+  create_fail=0 draw=0 om_rt=0 viewport=0 ia_layout=0`.
+- Draw batch: context state store + getters writing stored values
+  (OM/IA/RS/per-stage shader/SRV/sampler/CB/UAV, blend/depth,
+  predication, SO), all Draw/Dispatch variants counted, ClearUAV
+  counted, Flush slot 111 / FinishCommandList 114 corrected
+  (109/112 were CSGetConstantBuffers/GetType), periodic milestone
+  every 10 presents. Host shim_batch3 485 checks.
+- ⬜ Draw, OM/viewport/IA set, real D3D11→Vulkan rendering, title
+  D5, audible audio. No boot/frame claim.

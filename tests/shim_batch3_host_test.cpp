@@ -688,12 +688,47 @@ int main() {
   std::memcpy(ctx.mem+G+8,&vw,4); std::memcpy(ctx.mem+G+12,&vh,4);
   CHECK(com_call(context,44,1,G)==0);        // RSSetViewports
   CHECK(com_call(context,17,0)==0);          // IASetInputLayout(null ok)
-  CHECK(com_call(context,109)==0);           // Flush
+  CHECK(com_call(context,111)==0);           // Flush
   std::memset(ctx.mem+G,0xff,16);
   CHECK(com_call(context,29,buffer,G,16)==0);  // GetData zero-fills
   CHECK(ctx.mem[G]==0 && ctx.mem[G+15]==0);
-  CHECK(com_call(context,112,0,F)==0);       // FinishCommandList pp
+  CHECK(com_call(context,114,0,F)==0);       // FinishCommandList pp
   uint64_t cmdlist=0; guest_read(ctx,F,cmdlist); CHECK(cmdlist!=0);
+  // Context state round-trips (draw batch): OM/IA/RS/VS/PS getters
+  // must write stored state, not S_OK over uninitialized memory.
+  guest_write(ctx,E,(uint64_t)0); guest_write(ctx,F,(uint64_t)0);
+  CHECK(com_call(context,89,1,E,F)==0);      // OMGetRenderTargets
+  uint64_t got=0; guest_read(ctx,E,got); CHECK(got==rtvbb);
+  guest_write(ctx,G,(uint32_t)1);            // capacity in
+  std::memset(ctx.mem+H,0,24);
+  CHECK(com_call(context,95,G,H)==0);        // RSGetViewports
+  uint32_t nvp=0; guest_read(ctx,G,nvp); CHECK(nvp==1);
+  float gw=0; std::memcpy(&gw,ctx.mem+H+8,4); CHECK(gw==1280.0f);
+  CHECK(com_call(context,11,rtvbb,0,0)==0);  // VSSetShader (any obj)
+  guest_write(ctx,E,(uint64_t)0);
+  CHECK(com_call(context,76,E,0,0)==0);      // VSGetShader
+  guest_read(ctx,E,got); CHECK(got==rtvbb);
+  guest_write(ctx,E,srv);
+  CHECK(com_call(context,8,0,1,E)==0);       // PSSetShaderResources
+  guest_write(ctx,F,(uint64_t)0);
+  CHECK(com_call(context,73,0,1,F)==0);      // PSGetShaderResources
+  guest_read(ctx,F,got); CHECK(got==srv);
+  CHECK(com_call(context,17,rtvbb)==0);      // IASetInputLayout
+  guest_write(ctx,E,(uint64_t)0);
+  CHECK(com_call(context,78,E)==0);          // IAGetInputLayout
+  guest_read(ctx,E,got); CHECK(got==rtvbb);
+  CHECK(com_call(context,112)==0);           // GetType immediate
+  // Draw variants all counted (instanced/indirect/dispatch too)
+  CHECK(com_call(context,20,3,1,0,0)==0);    // DrawIndexedInstanced
+  CHECK(com_call(context,41,1,1,1)==0);      // Dispatch
+  CHECK(com_call(context,51,srv,G)==0);      // ClearUAVUint counted
+  CHECK(com_call(context,110)==0);           // ClearState resets
+  guest_write(ctx,E,(uint64_t)1);
+  CHECK(com_call(context,89,1,E,F)==0);
+  guest_read(ctx,E,got); CHECK(got==0);
+  guest_write(ctx,G,(uint32_t)1);
+  CHECK(com_call(context,95,G,H)==0);
+  guest_read(ctx,G,nvp); CHECK(nvp==0);
   // QI IDXGIDevice -> wrapper -> GetAdapter (device fault path)
   const uint8_t dxdevd4[8]={0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c};
   put_guid(A,0x54ec77fa,0x1377,0x44e6,dxdevd4);

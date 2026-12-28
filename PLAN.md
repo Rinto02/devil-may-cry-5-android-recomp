@@ -2,15 +2,16 @@
 
 **Document purpose:** the working, end-to-end plan from the current repository state to a tested Android build that can attempt to start the player's own Devil May Cry 5 installation.
 
-**Reality check (2026-12-26):** not a bootable port yet, but far past
+**Reality check (2026-12-28):** not a bootable port yet, but far past
 skeleton. Whole-image lift + ARM64 compile are complete on the owner's
 phone (Gate B PASS), entry/init runs on device through window, pak
-load and D3D11 device/swapchain/backbuffer creation, dispatch past
-13.19M. Current gate: Wwise audio init/Term (audio shutdown runs,
-audio-device object never created, no WASAPI/XAudio2 attempt). Shader
-creation, first Present, real D3D11→Vulkan rendering, title (D5),
-gameplay (D6) and APK game integration are all still ⬜. No boot date
-is promised; rendering is the hardest remaining category.
+load, D3D11 device/swapchain/backbuffer, Steam offline init and the
+Wwise Term gate (guard `c70ea32`, device 2026-12-27). ✅ Shader
+creation (33), input layout (4), clear (33) and **first Present (3)**
+device-proven 2026-12-28, dispatch 50.79M, timeout in `Sleep`.
+Draw, OM/viewport/IA set, real D3D11→Vulkan rendering, title (D5),
+gameplay (D6), audible audio and APK game integration are still ⬜.
+No boot date is promised; rendering is the hardest remaining category.
 
 No game executable, game assets, generated game code, shader cache, Steam credentials, or signing key may be committed. All executable analysis and code generation remain local to the player's legally owned copy. Do not unpack, patch, defeat, or bypass protection. If the clean-room workflow cannot analyze or execute the required code without circumvention, stop and document the blocker.
 
@@ -255,18 +256,15 @@ batches, CI green each; detail in `docs/ENGINEERING-LOG.md`):
 - ✅ Takedown-risk cleanup: game-derived disassembly/address maps
   purged from tree and history; stripped metadata re-added; clean
   tree checks block re-adding them.
-- ⏳ **Wwise audio gate (current):** Term destructors run, audio
-  device object `[this+0x68]` null, fault `rip=0x1427feb6b rcx=0`;
-  init flag sets but no WASAPI/XAudio2 attempt ever happens; WMI /
-  sync / scheduler / config / affinity proven side paths; init and
-  Term tasks concurrent, main parked `GetMessageW`, `shutdown=0`.
-  Message-pump (`c42ea82`) + host-fault-capture (`a51bc69`) batches
-  in; next rerun captured `host_fault sig11` in thread-exit
-  teardown — teardown + printf-throttle fix in, verdict pending.
-- ⬜ Shader creation (`shader=0`), input layout/OM/viewport/draw/
-  clear/flush, first Present (`presents=0`), real D3D11→Vulkan
-  rendering, first frame, audible audio, title D5, save, gameplay
-  D6, APK Prepare integration, touch/HUD, FPS/heat.
+- ✅ **Wwise Term gate passed** (guard `c70ea32`, device 2026-12-27:
+  `wwise_term_guard count=1`, run continued past the old Term fault).
+  Wwise sink init still never attempted; audible audio ⬜.
+- ✅ Shader creation (`shader=33`, bytes 91924), input layout (4),
+  clear (33), **first Present (`presents=3`)** — device 2026-12-28,
+  dispatch 50.79M, timeout in `Sleep`, `create_fail=0`.
+- ⬜ Draw (`draw=0`), OM/viewport/IA set (all 0 in that run), real
+  D3D11→Vulkan rendering, first frame, audible audio, title D5, save,
+  gameplay D6, APK Prepare integration, touch/HUD, FPS/heat.
 
 ## 3. Work sequence and gates
 

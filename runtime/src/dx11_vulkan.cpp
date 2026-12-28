@@ -118,6 +118,7 @@ void gate_dump(const char* why) {
   if (recomp_dump_audio_attempts) recomp_dump_audio_attempts();
   std::fflush(stderr);
 }
+void milestone_print(const char* why);
 void milestone_note(const char* why){
   std::string w=why?why:"";
   if(w.rfind("swapchain",0)==0)g_swapchains++; else if(w.rfind("device",0)==0)g_devices++;
@@ -133,6 +134,9 @@ void milestone_note(const char* why){
   else if(w=="input_layout")g_input_layout++; else if(w=="om_rt")g_om_rt++;
   else if(w=="viewport")g_viewport++; else if(w=="ia_layout")g_ia_layout++;
   else if(w=="flush")g_flush++;
+  milestone_print(why);
+}
+void milestone_print(const char* why){
   std::fprintf(stderr,"checkpoint milestone_summary why=%s devices=%llu swapchains=%llu presents=%llu getbuffer=%llu rtv=%llu dsv=%llu shader=%llu buffer=%llu texture=%llu view=%llu state=%llu create_fail=%llu draw=%llu clear=%llu rtv_bb=%llu compile_dxbc=%llu compile_fail=%llu shader_bytes=%llu input_layout=%llu om_rt=%llu viewport=%llu ia_layout=%llu flush=%llu post_rtv=%llu fatals=%llu quits=%llu destroys=%llu exits=%llu\n",why,
    (unsigned long long)g_devices.load(),(unsigned long long)g_swapchains.load(),(unsigned long long)g_presents.load(),
    (unsigned long long)g_getbuffer.load(),(unsigned long long)g_rtv.load(),(unsigned long long)g_dsv.load(),
@@ -445,6 +449,131 @@ uint32_t get_parent(GuestCtx& c, Kind kind) {
                kind, (unsigned long long)obj);
   return kSOk;
 }
+
+// Context state store (draw batch 2026-12-28): device proof
+// shader=33 clear=33 presents=3 draw=0 om_rt=0 viewport=0 --
+// setters were silent S_OK and getters returned S_OK without
+// writing outputs, so guest read uninitialized state. Store all
+// bound state per context; getters write stored values + AddRef.
+struct CtxState {
+  uint64_t shader[6]{}; uint64_t srv[6][128]{}; uint64_t sampler[6][16]{};
+  uint64_t cb[6][14]{}; uint64_t uav[64]{}; uint32_t uav_count[64]{};
+  uint64_t rtv[8]{}; uint64_t dsv=0; uint64_t blend=0; float blend_factor[4]{1,1,1,1};
+  uint32_t sample_mask=0xFFFFFFFFu; uint64_t depth_stencil=0; uint32_t stencil_ref=0;
+  uint64_t so[4]{}; uint64_t rs_state=0; uint32_t num_viewports=0;
+  float viewports[16][6]{}; uint32_t num_scissors=0; int32_t scissors[16][4]{};
+  uint64_t ia_layout=0; uint64_t vb[32]{}; uint32_t vb_stride[32]{}; uint32_t vb_offset[32]{};
+  uint64_t ib=0; uint32_t ib_format=0; uint32_t ib_offset=0; uint32_t topology=0;
+  uint64_t predication=0; uint32_t predication_value=0;
+};
+static std::mutex g_ctx_m; static std::map<uint64_t,CtxState> g_ctx;
+static CtxState& ctx_state(uint64_t self){ return g_ctx[self]; }
+static uint64_t ctx_stack(GuestCtx& c,int i){ uint64_t v=0; guest_read(c,c.gpr[RSP]+0x28+(uint64_t)i*8,v); return v; }
+static void ctx_addref(GuestCtx& c,uint64_t o){ if(o&&guest_range(c,o,16)&&field32(c,o,12)) add_ref(c,o); }
+static void ctx_set_arr(GuestCtx& c,uint64_t* dst,uint32_t cap,uint32_t start,uint32_t num,uint64_t pp){
+  for(uint32_t i=0;i<num&&start+i<cap;i++){ uint64_t v=0; if(pp) guest_read(c,pp+(uint64_t)i*8,v); dst[start+i]=v; } }
+static void ctx_get_arr(GuestCtx& c,uint64_t* src,uint32_t cap,uint32_t start,uint32_t num,uint64_t pp){
+  if(!pp) return; for(uint32_t i=0;i<num;i++){ uint64_t v=(start+i<cap)?src[start+i]:0;
+    guest_write(c,pp+(uint64_t)i*8,v); ctx_addref(c,v); } }
+static int ctx_stage(int slot){
+  switch(slot){case 7:case 11:case 25:case 26:case 72:case 76:case 84:case 85:return 0; // VS
+  case 8:case 9:case 10:case 16:case 73:case 74:case 75:case 77:return 1; // PS
+  case 22:case 23:case 31:case 32:case 81:case 82:case 87:case 88:return 2; // GS
+  case 59:case 60:case 61:case 62:case 97:case 98:case 99:case 100:return 3; // HS
+  case 63:case 64:case 65:case 66:case 101:case 102:case 103:case 104:return 4; // DS
+  default:return 5;} } // CS
+bool handle_context_state(GuestCtx& c,uint64_t self,int slot){
+  std::lock_guard<std::mutex> lk(g_ctx_m); CtxState& st=ctx_state(self);
+  int stage=ctx_stage(slot);
+  auto set_shader=[&](){ st.shader[stage]=c.gpr[RDX]; };
+  auto get_shader=[&](){ if(c.gpr[RDX]){guest_write(c,c.gpr[RDX],st.shader[stage]);ctx_addref(c,st.shader[stage]);}
+    if(c.gpr[8]) guest_write(c,c.gpr[8],(uint64_t)0); if(c.gpr[9]) guest_write(c,c.gpr[9],(uint32_t)0); };
+  switch(slot){
+   case 7:case 16:case 22:case 62:case 66:case 71:
+     ctx_set_arr(c,st.cb[stage],14,(uint32_t)c.gpr[RDX],(uint32_t)c.gpr[8],c.gpr[9]); return true;
+   case 8:case 25:case 31:case 59:case 63:case 67:
+     ctx_set_arr(c,st.srv[stage],128,(uint32_t)c.gpr[RDX],(uint32_t)c.gpr[8],c.gpr[9]); return true;
+   case 10:case 26:case 32:case 61:case 65:case 70:
+     ctx_set_arr(c,st.sampler[stage],16,(uint32_t)c.gpr[RDX],(uint32_t)c.gpr[8],c.gpr[9]); return true;
+   case 9:case 11:case 23:case 60:case 64:case 69: set_shader(); return true;
+   case 72:case 77:case 81:case 100:case 104:case 109:
+     ctx_get_arr(c,st.cb[stage],14,(uint32_t)c.gpr[RDX],(uint32_t)c.gpr[8],c.gpr[9]); return true;
+   case 73:case 84:case 87:case 97:case 101:case 105:
+     ctx_get_arr(c,st.srv[stage],128,(uint32_t)c.gpr[RDX],(uint32_t)c.gpr[8],c.gpr[9]); return true;
+   case 75:case 85:case 88:case 99:case 103:case 108:
+     ctx_get_arr(c,st.sampler[stage],16,(uint32_t)c.gpr[RDX],(uint32_t)c.gpr[8],c.gpr[9]); return true;
+   case 74:case 76:case 82:case 98:case 102:case 107: get_shader(); return true;
+   case 68: { uint32_t start=(uint32_t)c.gpr[RDX],num=(uint32_t)c.gpr[8];
+     ctx_set_arr(c,st.uav,64,start,num,c.gpr[9]); uint64_t pc=ctx_stack(c,0);
+     for(uint32_t i=0;i<num&&start+i<64;i++){uint32_t v=0xFFFFFFFFu; if(pc)guest_read(c,pc+i*4,v); st.uav_count[start+i]=v;}
+     return true; }
+   case 106: ctx_get_arr(c,st.uav,64,(uint32_t)c.gpr[RDX],(uint32_t)c.gpr[8],c.gpr[9]); return true;
+   case 17: st.ia_layout=c.gpr[RDX];
+     if(!g_ia_layout.load()) milestone_note("ia_layout"); else g_ia_layout++; return true;
+   case 78: if(c.gpr[RDX]){guest_write(c,c.gpr[RDX],st.ia_layout);ctx_addref(c,st.ia_layout);} return true;
+   case 18: { uint32_t start=(uint32_t)c.gpr[RDX],num=(uint32_t)c.gpr[8];
+     ctx_set_arr(c,st.vb,32,start,num,c.gpr[9]);
+     uint64_t ps=ctx_stack(c,0),po=ctx_stack(c,1);
+     for(uint32_t i=0;i<num&&start+i<32;i++){uint32_t v=0;if(ps)guest_read(c,ps+i*4,v);st.vb_stride[start+i]=v;
+       v=0;if(po)guest_read(c,po+i*4,v);st.vb_offset[start+i]=v;} return true; }
+   case 79: { uint32_t start=(uint32_t)c.gpr[RDX],num=(uint32_t)c.gpr[8];
+     ctx_get_arr(c,st.vb,32,start,num,c.gpr[9]); uint64_t ps=ctx_stack(c,0),po=ctx_stack(c,1);
+     for(uint32_t i=0;i<num&&start+i<32;i++){if(ps)guest_write(c,ps+i*4,st.vb_stride[start+i]);
+       if(po)guest_write(c,po+i*4,st.vb_offset[start+i]);} return true; }
+   case 19: st.ib=c.gpr[RDX]; st.ib_format=(uint32_t)c.gpr[8]; st.ib_offset=(uint32_t)c.gpr[9]; return true;
+   case 80: if(c.gpr[RDX]){guest_write(c,c.gpr[RDX],st.ib);ctx_addref(c,st.ib);}
+     if(c.gpr[8])guest_write(c,c.gpr[8],st.ib_format); if(c.gpr[9])guest_write(c,c.gpr[9],st.ib_offset); return true;
+   case 24: st.topology=(uint32_t)c.gpr[RDX]; return true;
+   case 83: if(c.gpr[RDX])guest_write(c,c.gpr[RDX],st.topology); return true;
+   case 30: st.predication=c.gpr[RDX]; st.predication_value=c.gpr[8]?1:0; return true;
+   case 86: if(c.gpr[RDX]){guest_write(c,c.gpr[RDX],st.predication);ctx_addref(c,st.predication);}
+     if(c.gpr[8])guest_write(c,c.gpr[8],st.predication_value); return true;
+   case 33: case 34: {
+     uint32_t num=(uint32_t)c.gpr[RDX]; if(num>8)num=8;
+     for(int i=0;i<8;i++)st.rtv[i]=0;
+     ctx_set_arr(c,st.rtv,8,0,num,c.gpr[8]); st.dsv=c.gpr[9];
+     if(slot==34){ uint32_t us=(uint32_t)ctx_stack(c,0),un=(uint32_t)ctx_stack(c,1);
+       ctx_set_arr(c,st.uav,64,us,un,ctx_stack(c,2)); }
+     if(!g_om_rt.load()) milestone_note("om_rt"); else g_om_rt++;
+     std::fprintf(stderr,"checkpoint d3d11 OMSetRenderTargets num=%u rtv0=0x%llx dsv=0x%llx\n",
+       num,(unsigned long long)st.rtv[0],(unsigned long long)st.dsv); return true; }
+   case 89: case 90: {
+     uint32_t num=(uint32_t)c.gpr[RDX]; ctx_get_arr(c,st.rtv,8,0,num,c.gpr[8]);
+     if(c.gpr[9]){guest_write(c,c.gpr[9],st.dsv);ctx_addref(c,st.dsv);}
+     if(slot==90){ uint32_t us=(uint32_t)ctx_stack(c,0),un=(uint32_t)ctx_stack(c,1);
+       ctx_get_arr(c,st.uav,64,us,un,ctx_stack(c,2)); } return true; }
+   case 35: st.blend=c.gpr[RDX];
+     if(c.gpr[8]&&guest_range(c,c.gpr[8],16)) std::memcpy(st.blend_factor,guest_ptr(c,c.gpr[8]),16);
+     st.sample_mask=(uint32_t)c.gpr[9]; return true;
+   case 91: if(c.gpr[RDX]){guest_write(c,c.gpr[RDX],st.blend);ctx_addref(c,st.blend);}
+     if(c.gpr[8]&&guest_range(c,c.gpr[8],16)) std::memcpy(guest_ptr(c,c.gpr[8]),st.blend_factor,16);
+     if(c.gpr[9])guest_write(c,c.gpr[9],st.sample_mask); return true;
+   case 36: st.depth_stencil=c.gpr[RDX]; st.stencil_ref=(uint32_t)c.gpr[8]; return true;
+   case 92: if(c.gpr[RDX]){guest_write(c,c.gpr[RDX],st.depth_stencil);ctx_addref(c,st.depth_stencil);}
+     if(c.gpr[8])guest_write(c,c.gpr[8],st.stencil_ref); return true;
+   case 37: for(int i=0;i<4;i++)st.so[i]=0;
+     ctx_set_arr(c,st.so,4,0,(uint32_t)c.gpr[RDX],c.gpr[8]); return true;
+   case 93: ctx_get_arr(c,st.so,4,0,(uint32_t)c.gpr[RDX],c.gpr[8]); return true;
+   case 43: st.rs_state=c.gpr[RDX]; return true;
+   case 94: if(c.gpr[RDX]){guest_write(c,c.gpr[RDX],st.rs_state);ctx_addref(c,st.rs_state);} return true;
+   case 44: { uint32_t num=(uint32_t)c.gpr[RDX]; if(num>16)num=16; st.num_viewports=num;
+     if(c.gpr[8]&&guest_range(c,c.gpr[8],num*24)) std::memcpy(st.viewports,guest_ptr(c,c.gpr[8]),num*24);
+     if(!g_viewport.load()) milestone_note("viewport"); else g_viewport++;
+     std::fprintf(stderr,"checkpoint d3d11 RSSetViewports num=%u w=%.0f h=%.0f\n",num,
+       num?(double)st.viewports[0][2]:0,num?(double)st.viewports[0][3]:0); return true; }
+   case 45: { uint32_t num=(uint32_t)c.gpr[RDX]; if(num>16)num=16; st.num_scissors=num;
+     if(c.gpr[8]&&guest_range(c,c.gpr[8],num*16)) std::memcpy(st.scissors,guest_ptr(c,c.gpr[8]),num*16);
+     return true; }
+   case 95: case 96: { bool vp=slot==95; uint32_t have=vp?st.num_viewports:st.num_scissors;
+     uint32_t cap=0; if(c.gpr[RDX])guest_read(c,c.gpr[RDX],cap);
+     uint32_t n=cap<have?cap:have;
+     if(c.gpr[8]&&n){ if(vp)std::memcpy(guest_ptr(c,c.gpr[8]),st.viewports,n*24);
+       else std::memcpy(guest_ptr(c,c.gpr[8]),st.scissors,n*16); }
+     if(c.gpr[RDX])guest_write(c,c.gpr[RDX],have); return true; }
+   case 110: st=CtxState{}; return true; // ClearState
+   default: return false;
+  }
+}
 void com_dispatch_inner(GuestCtx& c, int slot) {
   uint64_t self = c.gpr[RCX];
   if (!guest_range(c, self, 160)) {
@@ -716,7 +845,7 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
       }
       if (slot == 8 || slot == 22) {  // Present / Present1
         if (!g_init) dx11_init(nullptr);
-        dx11_present(); if(dx11_present_count()<=3) milestone_note("present");
+        dx11_present(); if(dx11_present_count()<=3||dx11_present_count()%10==0) milestone_print("present");
         if (dx11_present_count() <= 3 || dx11_present_count() % 60 == 0)
           std::fprintf(stderr, "checkpoint dxgi Present count=%llu\n",
                        (unsigned long long)dx11_present_count());
@@ -1245,35 +1374,19 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
                        pitch);
         c.gpr[RAX] = kSOk; return;
       }
-      if (slot == 33 || slot == 34) {  // OMSetRenderTargets[AndUAV]
-        if (!g_om_rt.load()) milestone_note("om_rt"); else g_om_rt++;
-        std::fprintf(stderr,"checkpoint d3d11 OMSetRenderTargets num=%llu ppRTV=0x%llx dsv=0x%llx\n",
-          (unsigned long long)c.gpr[RDX],(unsigned long long)c.gpr[8],(unsigned long long)c.gpr[9]);
-        c.gpr[RAX]=kSOk; return;
-      }
-      if (slot == 44) {  // RSSetViewports(num, pViewports)
-        if (!g_viewport.load()) milestone_note("viewport"); else g_viewport++;
-        float vw=0,vh=0;
-        if (c.gpr[8] && guest_range(c,c.gpr[8],24)) {
-          guest_read(c,c.gpr[8]+8,vw); guest_read(c,c.gpr[8]+12,vh); }
-        std::fprintf(stderr,"checkpoint d3d11 RSSetViewports num=%llu w=%.0f h=%.0f\n",
-          (unsigned long long)c.gpr[RDX],(double)vw,(double)vh);
-        c.gpr[RAX]=kSOk; return;
-      }
-      if (slot == 17) {  // IASetInputLayout
-        if (!g_ia_layout.load()) milestone_note("ia_layout"); else g_ia_layout++;
-        c.gpr[RAX]=kSOk; return;
-      }
-      if (slot == 109) {  // Flush
-        if (!g_flush.load()) milestone_note("flush"); else g_flush++;
-        c.gpr[RAX]=kSOk; return;
-      }
       if (slot == 29) {  // GetData(async,pData,size,flags): done, zeroed
         if (c.gpr[8] && c.gpr[9] && guest_range(c,c.gpr[8],c.gpr[9]))
           std::memset(guest_ptr(c,c.gpr[8]),0,(size_t)c.gpr[9]);
         c.gpr[RAX]=kSOk; return;
       }
-      if (slot == 112) {  // FinishCommandList(restore, ppCommandList)
+      if (handle_context_state(c, self, slot)) { c.gpr[RAX]=kSOk; return; }
+      if (slot == 111) {  // Flush (was 109=CSGetConstantBuffers)
+        if (!g_flush.load()) milestone_note("flush"); else g_flush++;
+        c.gpr[RAX]=kSOk; return;
+      }
+      if (slot == 112) { c.gpr[RAX]=0; return; }  // GetType immediate
+      if (slot == 113) { c.gpr[RAX]=0; return; }  // GetContextFlags
+      if (slot == 114) {  // FinishCommandList(restore, ppCommandList)
         if (!c.gpr[8]) { c.gpr[RAX]=kEInvalidArg; return; }
         uint64_t cl=make_object(c,kChild);
         if (!cl) { c.gpr[RAX]=kEFail; return; }
@@ -1282,10 +1395,20 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
           c.gpr[RAX]=kEInvalidArg; return; }
         c.gpr[RAX]=kSOk; return;
       }
-      if (slot == 12 || slot == 13 || slot == 38) {  // Draw*
-        if (!g_draw.load()) milestone_note("draw"); else g_draw++;
+      if (slot==12||slot==13||slot==20||slot==21||slot==38||slot==39||
+          slot==40||slot==41||slot==42) {  // all Draw*/Dispatch variants
+        uint64_t d=g_draw.load();
+        if (!d) { milestone_note("draw");
+          std::lock_guard<std::mutex> lk(g_ctx_m); CtxState& st=ctx_state(self);
+          std::fprintf(stderr,"checkpoint d3d11 first_draw slot=%d rdx=0x%llx r8=0x%llx r9=0x%llx om_rtv0=0x%llx dsv=0x%llx viewports=%u ia_layout=0x%llx vs=0x%llx ps=0x%llx topology=%u\n",
+            slot,(unsigned long long)c.gpr[RDX],(unsigned long long)c.gpr[8],
+            (unsigned long long)c.gpr[9],(unsigned long long)st.rtv[0],
+            (unsigned long long)st.dsv,st.num_viewports,
+            (unsigned long long)st.ia_layout,(unsigned long long)st.shader[0],
+            (unsigned long long)st.shader[1],st.topology);
+        } else { g_draw++; if((d+1)%1000==0) milestone_print("draw"); }
       }
-      if (slot == 50 || slot == 53) {  // ClearRenderTarget/DepthStencilView
+      if (slot>=50 && slot<=53) {  // Clear RTV/UAVUint/UAVFloat/DSV
         if (!g_clear.load()) milestone_note("clear"); else g_clear++;
       }
       // Remaining context methods: void state/draw, accept no-op
