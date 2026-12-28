@@ -74,17 +74,18 @@ inline bool guest_page_access(uint64_t a, bool writable) {
   // ~3k/s, vsprintf seq 65k in 60s): the old single-range TLS cache
   // thrashed whenever a shim alternated buffers (fmt on stack, out on
   // heap, va args on stack), re-opening and sscanf-parsing all of
-  // /proc/self/maps per switch. Negative gaps are cached too, so a
-  // repeated probe of an unmapped page does not re-parse either.
+  // /proc/self/maps per switch. Only a "yes" is trusted from the cache:
+  // a "no" (gap or missing permission) is re-read every time, because
+  // the heap grows into gaps and mprotect changes permissions.
   struct VmaSlot { uint64_t lo = 0, hi = 0; int perms = 0; bool valid = false; };
   thread_local VmaSlot cache[64];
   VmaSlot& slot = cache[(addr >> 12) & 63];
-  if (!slot.valid || addr < slot.lo || addr >= slot.hi) {
+  const int need = writable ? 2 : 1;
+  if (!slot.valid || addr < slot.lo || addr >= slot.hi || !(slot.perms & need)) {
     uint64_t lo = 0, hi = ~0ull; int perms = 0; bool found = false;
     std::FILE* f = std::fopen("/proc/self/maps", "r");
     if (!f) return false;
     char line[512];
-    uint64_t prev_end = 0;
     while (std::fgets(line, sizeof line, f)) {
       // Manual hex parse: sscanf per line dominated the miss cost.
       char* p = line; uint64_t s = 0, e = 0;
@@ -99,14 +100,13 @@ inline bool guest_page_access(uint64_t a, bool writable) {
         perms = (p[0] == 'r' ? 1 : 0) | (p[1] == 'w' ? 2 : 0);
         break;
       }
-      if (s > addr) { lo = prev_end; hi = s; break; }  // gap (negative)
-      prev_end = e;
+      if (s > addr) break;  // sorted: addr is in a gap
     }
     std::fclose(f);
     slot.lo = lo; slot.hi = hi; slot.perms = found ? perms : 0;
-    slot.valid = true;
+    slot.valid = found;
   }
-  return writable ? (slot.perms & 2) != 0 : (slot.perms & 1) != 0;
+  return (slot.perms & need) != 0;
 #else
   (void)a; (void)writable; return true;
 #endif

@@ -58,7 +58,7 @@ jobs:
             -Lbuild -ldmc5rt -o build/com_bridge_host_test
           ./build/com_bridge_host_test
           python3 tools/audit_com_bridge.py
-          for t in shim_batch shim_batch2 shim_batch3 shim_batch4 vulkan_clear gen_loader audio_save prepare; do
+          for t in shim_batch shim_batch2 shim_batch3 shim_batch4 vulkan_clear gen_loader audio_save prepare guest_vma; do
             g++ -std=c++17 -Wall -Wextra -Iruntime/include tests/${t}_host_test.cpp \
               -Lbuild -ldmc5rt -o build/${t}_host_test
             ./build/${t}_host_test
