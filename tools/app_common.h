@@ -19,6 +19,11 @@ static inline int app_prepare(const Dmc5AppParams *p) {
             setvbuf(stderr, nullptr, _IOLBF, 0);
         }
     }
+    fprintf(stderr,
+            "checkpoint app start game_dir=%s files_dir=%s log=%s\n",
+            p->game_dir ? p->game_dir : "(none)", p->files_dir,
+            p->log_path ? p->log_path : "(none)");
+    fflush(stderr);
     std::string files = p->files_dir;
     mkdir((files + "/guest_fs").c_str(), 0700);
     mkdir((files + "/saves").c_str(), 0700);

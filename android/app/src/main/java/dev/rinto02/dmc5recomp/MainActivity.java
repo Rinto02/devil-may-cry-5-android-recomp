@@ -88,6 +88,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final int REQ_EXPORT = 42;
     private static final int REQ_IMPORT = 43;
     private static final int REQ_LIBS = 44;
+    private static final int REQ_EXPORT_LOG = 45;
     // Libraries built in Termux by tools/build_app_lib.sh.
     private static final String GAME_LIB = "libdmc5game.so";
     private static final String GEN_LIB = "libdmc5gen.so"; // alias on import
@@ -99,7 +100,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private TextView statusView;
     private LinearLayout actionBar, libBar;
+    private Button logButton;
     private boolean gameStarted = false;
+    private boolean libStarted = false;
+    private volatile long lastMirrorSize = -1;
+    private volatile long lastMirrorAt = 0;
+    private volatile boolean mirrorRunning = false;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private int padButtons = 0;
     private float padLx, padLy, padRx, padRy;
@@ -108,9 +114,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         @Override public void run() {
             if (statusView != null) {
                 String nativeStatus = nativeLoaded ? nativeStatus() : "native library NOT loaded";
-                statusView.setText(gameStarted ? "DMC5  " + nativeStatus
-                        : getString(R.string.shell_status) + "\n" + nativeStatus);
+                String milestone = milestoneStatus();
+                statusView.setText(libStarted
+                        ? "DMC5  " + nativeStatus + "\n" + milestone
+                        : getString(R.string.shell_status) + "\n" + nativeStatus
+                                + (milestone.isEmpty() ? "" : "\n" + milestone));
             }
+            mirrorLogMaybe();
             handler.postDelayed(this, 1000);
         }
     };
@@ -174,13 +184,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         statusView.setTextColor(0xFFFFFFFF);
         statusView.setTextSize(13);
         statusView.setPadding(24, 16, 24, 16);
-        root.addView(statusView, new FrameLayout.LayoutParams(
+        statusView.setBackgroundColor(0x66000000);
+        FrameLayout.LayoutParams statusLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT));
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        statusLp.setMargins(0, 0, 190, 0); // keep clear of the LOG button
+        root.addView(statusView, statusLp);
         actionBar = buildActionBar(); root.addView(actionBar);
         libBar = buildLibBar(); root.addView(libBar);
         root.addView(buildTouchCluster(true));
         root.addView(buildTouchCluster(false));
+        // Added last so it stays on top: START hides the bars, never this.
+        logButton = buildLogButton(); root.addView(logButton);
         setContentView(root);
         surfaceView.requestFocus();
     }
@@ -420,12 +435,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         String gameDir = getSharedPreferences("dmc5", MODE_PRIVATE)
                 .getString("game_dir", GAME_DIR);
         File cxx = new File(libDir(), CXX_LIB);
-        if (needsGame) { gameStarted = true;
-            if (actionBar != null) actionBar.setVisibility(android.view.View.GONE);
-            if (libBar != null) libBar.setVisibility(android.view.View.GONE); }
-        showStatus("[app-lib] " + name + ": " + nativeRunApp(lib.getAbsolutePath(),
+        String result = nativeRunApp(lib.getAbsolutePath(),
                 cxx.isFile() ? cxx.getAbsolutePath() : "",
-                needsGame ? gameDir : "", runLog().getAbsolutePath()));
+                needsGame ? gameDir : "", runLog().getAbsolutePath());
+        if ("started".equals(result)) {
+            libStarted = true;
+            if (needsGame) {
+                gameStarted = true;
+                if (actionBar != null) actionBar.setVisibility(android.view.View.GONE);
+                if (libBar != null) libBar.setVisibility(android.view.View.GONE);
+            }
+            if (logButton != null) {
+                logButton.setVisibility(android.view.View.VISIBLE);
+                logButton.bringToFront();
+            }
+        }
+        showStatus("[app-lib] " + name + ": " + result
+                + " (LOG button top-right)");
     }
 
     private void importLibs(List<Uri> uris) {
@@ -462,19 +488,176 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         showStatus("[app-lib] " + done);
     }
 
-    // Last 64 KB of the library's output, selectable and copyable. It
-    // survives a crash: reopen the app and press Log.
-    private void showRunLog() {
-        String text = "(no run log yet)";
-        try (RandomAccessFile f = new RandomAccessFile(runLog(), "r")) {
-            long start = Math.max(0, f.length() - 65536);
-            byte[] data = new byte[(int) (f.length() - start)];
-            f.seek(start);
-            f.readFully(data);
-            text = new String(data, StandardCharsets.UTF_8);
+
+    // Always visible, even after START hides the action/lib bars: the
+    // run log must stay reachable while the screen is still black.
+    private Button buildLogButton() {
+        Button b = new Button(this);
+        b.setText("LOG");
+        b.setTextSize(12);
+        b.setAlpha(0.85f);
+        b.setOnClickListener(v -> showRunLog());
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.TOP | Gravity.END;
+        lp.setMargins(0, 8, 8, 0);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private static String readTail(File f, int maxBytes) {
+        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+            long start = Math.max(0, raf.length() - maxBytes);
+            byte[] data = new byte[(int) (raf.length() - start)];
+            raf.seek(start);
+            raf.readFully(data);
+            return new String(data, StandardCharsets.UTF_8);
         } catch (IOException e) {
-            Log.i(TAG, "[app-lib] log: " + e);
+            return "";
         }
+    }
+
+    private static long fieldValue(String line, String key) {
+        int at = line.indexOf(" " + key + "=");
+        if (at < 0) return -1;
+        int i = at + key.length() + 2;
+        long v = 0;
+        boolean any = false;
+        while (i < line.length() && Character.isDigit(line.charAt(i))) {
+            v = v * 10 + (line.charAt(i) - '0');
+            i++; any = true;
+        }
+        return any ? v : -1;
+    }
+
+    // Live milestone for the status line, parsed from the library's own
+    // run.log (the game library has its own runtime copy, so the shell's
+    // native counters cannot see it). Black screen + this line says how
+    // far init actually got: presents/shader/draw, or the fault line.
+    private String milestoneStatus() {
+        File f = runLog();
+        if (!f.isFile()) return libStarted ? "log: waiting for first write"
+                : "";
+        long size = f.length();
+        String tail = readTail(f, 131072);
+        String milestone = null, alert = null, lastCheckpoint = null;
+        long bridgePresents = -1;
+        for (String line : tail.split("\n")) {
+            if (line.contains("milestone_summary")) milestone = line;
+            if (line.contains("dxvk_bridge Present count="))
+                bridgePresents = fieldValue(line, "count");
+            if (line.contains("checkpoint")) lastCheckpoint = line;
+            if (line.contains("app_fault") || line.contains("guest_exit")
+                    || line.contains("apptest RESULT")
+                    || line.contains("unresolved")
+                    || line.contains("FATAL"))
+                alert = line;
+        }
+        StringBuilder out = new StringBuilder();
+        if (milestone != null) {
+            long presents = Math.max(fieldValue(milestone, "presents"),
+                    bridgePresents);
+            out.append("presents=").append(presents)
+               .append(" shader=").append(fieldValue(milestone, "shader"))
+               .append(" draw=").append(fieldValue(milestone, "draw"))
+               .append(" clear=").append(fieldValue(milestone, "clear"))
+               .append(" om_rt=").append(fieldValue(milestone, "om_rt"))
+               .append(" viewport=").append(fieldValue(milestone, "viewport"));
+        } else if (bridgePresents >= 0) {
+            out.append("presents=").append(bridgePresents);
+        } else {
+            out.append("waiting for first milestone");
+            if (lastCheckpoint != null)
+                out.append("; last: ").append(truncate(lastCheckpoint, 110));
+        }
+        out.append("  log=").append(size / 1024).append("KB");
+        if (alert != null) out.append("\n").append(truncate(alert, 140));
+        return out.toString();
+    }
+
+    private static String truncate(String text, int max) {
+        String t = text.trim();
+        return t.length() <= max ? t : t.substring(0, max) + "...";
+    }
+
+    private File mirrorLogFile() {
+        return new File(Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS), "dmc5-app/run.log");
+    }
+
+    // Mirror run.log to Download/dmc5-app/run.log (same folder the
+    // Termux-built libs come from) so it can be grepped in Termux
+    // without opening the app. Needs the All-files access START asks
+    // for; silently skipped until then. Throttled, off the UI thread.
+    private void mirrorLogMaybe() {
+        if (mirrorRunning) return;
+        if (Build.VERSION.SDK_INT >= 30
+                && !Environment.isExternalStorageManager()) return;
+        File src = runLog();
+        if (!src.isFile()) return;
+        long size = src.length();
+        long now = System.currentTimeMillis();
+        if (size == lastMirrorSize || now - lastMirrorAt < 5000) return;
+        mirrorRunning = true;
+        lastMirrorAt = now;
+        new Thread(() -> {
+            try {
+                File dst = mirrorLogFile();
+                dst.getParentFile().mkdirs();
+                File tmp = new File(dst.getParentFile(), "run.log.tmp");
+                copyFile(src, tmp);
+                if (tmp.renameTo(dst)) lastMirrorSize = size;
+                else tmp.delete();
+            } catch (IOException | RuntimeException e) {
+                Log.i(TAG, "[app-lib] log mirror: " + e);
+            } finally {
+                mirrorRunning = false;
+            }
+        }, "log-mirror").start();
+    }
+
+    private static void copyFile(File src, File dst) throws IOException {
+        try (InputStream in = new FileInputStream(src);
+             OutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[1 << 16];
+            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+        }
+    }
+
+    private void startExportLog() {
+        if (!runLog().isFile()) {
+            showStatus("[app-lib] no run log yet to export");
+            return;
+        }
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.setType("text/plain");
+        i.putExtra(Intent.EXTRA_TITLE, "dmc5-run.log");
+        startActivityForResult(i, REQ_EXPORT_LOG);
+    }
+
+    private void exportRunLog(Uri uri) {
+        try (InputStream in = new FileInputStream(runLog());
+             OutputStream out = getContentResolver().openOutputStream(uri)) {
+            byte[] buf = new byte[1 << 16];
+            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            showStatus("[app-lib] run log exported ("
+                    + runLog().length() / 1024 + "KB)");
+        } catch (Exception e) {
+            showStatus("[app-lib] log export FAILED: " + e);
+        }
+    }
+
+    // Last 64 KB of the library's output, selectable and copyable. It
+    // survives a crash: reopen the app and press LOG (top-right, always
+    // visible). Export writes the full log to a file you pick; a copy
+    // is also mirrored to Download/dmc5-app/run.log once All-files
+    // access is granted.
+    private void showRunLog() {
+        File f = runLog();
+        String text = f.isFile() ? readTail(f, 65536)
+                : "(no run log yet: Load libs, then Run test or START)";
+        if (text.isEmpty()) text = "(run log is empty)";
         final String shown = text;
         TextView view = new TextView(this);
         view.setText(shown);
@@ -483,12 +666,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         view.setPadding(24, 16, 24, 16);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(view);
+        scroll.post(() -> scroll.fullScroll(android.view.View.FOCUS_DOWN));
         new AlertDialog.Builder(this)
-                .setTitle("Run log")
+                .setTitle("Run log (" + (f.isFile() ? f.length() / 1024 : 0)
+                        + "KB, tail shown)")
                 .setView(scroll)
                 .setPositiveButton("Copy all", (d, w) ->
                         ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
                                 .setPrimaryClip(ClipData.newPlainText("dmc5 log", shown)))
+                .setNeutralButton("Export", (d, w) -> startExportLog())
                 .setNegativeButton("Close", null)
                 .show();
     }
@@ -572,6 +758,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 uris.add(data.getData());
             }
             new Thread(() -> importLibs(uris), "lib-import").start();
+            return;
+        }
+        if (request == REQ_EXPORT_LOG) {
+            if (result == RESULT_OK && data != null && data.getData() != null)
+                new Thread(() -> exportRunLog(data.getData()),
+                        "log-export").start();
             return;
         }
         if (result != RESULT_OK || data == null || data.getData() == null) {

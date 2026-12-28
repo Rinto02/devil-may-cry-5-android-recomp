@@ -116,8 +116,10 @@ On surface creation `dxvk_shell_setup()` sets the host window +
 `DXVK_WSI_DRIVER=SDL3`/`DXVK_LOG_PATH=filesDir`, probes the backend,
 and the clear loop does not take the surface. Status/log proof:
 `[dxvk-shell-v1] mode=-1 enabled=1 libs=1 window=1 backend=1
-clear_loop=0 reason=ready` + on-screen "DXVK bridge ready ... game
-code not integrated yet, no frame". Absent/broken libs or no
+clear_loop=0 reason=ready` + on-screen "DXVK bridge ready ...
+Load libs + START, no frame yet". After START the status line shows
+the live milestone parsed from the run log (presents/shader/draw)
+and the LOG button stays top-right; see `docs/APP-LIB.md`. Absent/broken libs or no
 window: `enabled=0 reason=libs_absent_forced|backend_load_failed|
 no_host_window` + on-screen DXVK FAIL (honest fail, no fake frame).
 Force/off: `adb shell am start -n dev.rinto02.dmc5recomp/.MainActivity

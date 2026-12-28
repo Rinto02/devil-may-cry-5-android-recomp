@@ -587,12 +587,14 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceCreated(JNIEnv* env,
   }
   if (!setup.run_clear_loop) {
     // DXVK owns the surface; clear loop must not fight its
-    // swapchain. Game code is not integrated into the APK yet:
-    // ready/fail status only, no frame claim.
+    // swapchain. Game code runs from the Termux-built library
+    // (Load libs + START); until it presents a drawn frame the
+    // screen is black and the status milestone line + LOG say
+    // how far init got. No frame claim.
     g_dxvk_window = window;  // released on surfaceDestroyed
     if (setup.enabled) {
       set_status("DXVK bridge ready (libs+window+backend ok); "
-                 "game code not integrated yet, no frame");
+                 "Load libs + START, no frame yet");
     } else {
       set_status(fmt("DXVK FAIL reason=%s libs=%d backend=%d dir=%s "
                      "(honest fail, no fake frame)",
@@ -652,9 +654,9 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeRunApp(
     Dmc5AppParams p = {DMC5_APP_ABI, window, dxvk.c_str(), files.c_str(),
                        game.empty() ? nullptr : game.c_str(), log.c_str()};
     int rc = run(&p);
-    set_status(fmt("library finished rc=%d (see Log)", rc));
+    set_status(fmt("library finished rc=%d (LOG top-right)", rc));
   }).detach();
-  set_status("library running (see Log)");
+  set_status("library running (LOG top-right)");
   return reply("started");
 }
 
