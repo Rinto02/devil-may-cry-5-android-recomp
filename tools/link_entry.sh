@@ -97,6 +97,41 @@ if [ "${SKIP_POSTPROCESS:-0}" != "1" ] && [ -d "$GEN" ]; then
     fi
   fi
 fi
+# Duplicate-symbol guard (device 2026-12-28): stale crash-batch
+# supp objects beside new hashed ones killed ld.lld. Quarantine
+# (never delete) any supp .o duplicating a kept object's L_ symbol,
+# hashed/newest first, so link proceeds even if supplement failed.
+python3 - "$OUT" <<'PYEOF'
+import glob, os, re, shutil, subprocess, sys
+out = sys.argv[1]; obj = os.path.join(out, 'obj')
+quar = os.path.join(out, 'quarantine'); os.makedirs(quar, exist_ok=True)
+import json
+try:
+    _objs = json.load(open(os.path.join(out, 'supp-scan-cache.json'))).get('objs', {})
+except (OSError, ValueError):
+    _objs = {}
+def syms(of):
+    st = os.stat(of); ent = _objs.get(os.path.basename(of))
+    if ent and ent[0] == st.st_size and ent[1] == st.st_mtime_ns:
+        return {'L_%012x' % v for v in ent[2]}
+    nm = subprocess.run(['nm', '-g', '--defined-only', of],
+                        capture_output=True, text=True)
+    return set(re.findall(r'\b(L_[0-9a-fA-F]{12})\b', nm.stdout))
+claimed = set()
+for of in sorted(glob.glob(os.path.join(obj, 'chunk-*.o'))):
+    claimed |= syms(of)
+def prio(of):
+    name = os.path.basename(of)
+    hashed = 1 if re.search(r'-r\d+-\d{4}-[0-9a-f]{8}(-p\d+)?\.o$', name) else 0
+    return (-hashed, -os.path.getmtime(of), name)
+for of in sorted(glob.glob(os.path.join(obj, 'supp-*.o')), key=prio):
+    ss = syms(of)
+    if ss & claimed:
+        print('checkpoint quarantine stale duplicate object %s' % os.path.basename(of))
+        shutil.move(of, os.path.join(quar, os.path.basename(of)))
+    else:
+        claimed |= ss
+PYEOF
 ls "$OBJ"/chunk-*.o >/dev/null 2>&1 || { echo "FAIL: no objects in $OBJ (compile first)"; exit 1; }
 shopt -s nullglob
 OBJ_ARR=("$OBJ"/chunk-*.o "$OBJ"/supp-*.o)

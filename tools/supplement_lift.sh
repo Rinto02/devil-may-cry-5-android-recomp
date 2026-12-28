@@ -74,11 +74,12 @@ s['stop_reason'] = reason
 json.dump(s, open(os.path.join(out, 'supp-summary.json'), 'w'), indent=2)
 print('='*60)
 print('VERDICT supplement stop=%s missing=%d defined=%d rounds=%d/%d mid_function=%d' % (
-    s['stop_reason'], s['missing'], s['defined'],
-    s['rounds_run'], s['max_rounds'], len(s.get('mid_function') or [])))
+    s.get('stop_reason', reason), s.get('missing', 0), s.get('defined', 0),
+    s.get('rounds_run', 0), s.get('max_rounds', 16),
+    len(s.get('mid_function') or [])))
 for m in (s.get('mid_function') or [])[:20]:
     print('  mid %s inside %s' % (m['target'], m['inside']))
-if s['missing']:
+if s.get('missing'):
     print('  missing_sample: ' + ' '.join(s.get('missing_sample') or []))
 print('='*60)
 PY
@@ -87,6 +88,68 @@ PY
 LIFT=$(find "$PC" -name 'lift64_cpu.py' | head -1)
 [ -n "$LIFT" ] || { echo "FAIL: lift64_cpu.py not found under $PC"; exit 1; }
 [ -s "$OUT/funcs.txt" ] || { echo "FAIL: $OUT/funcs.txt missing (run lift_pipeline first)"; exit 1; }
+
+# Stale-chunk quarantine (device 2026-12-28): crash-batch chunks
+# supp-r1-0213/0214.c (214k mid-function labels, unhashed) stayed in
+# generated/, got compiled+linked beside the new hashed chunks and
+# ld.lld died on duplicate L_ symbols. Any supp chunk whose defined
+# L_ symbols duplicate a kept chunk (main chunk-*.c first, then
+# hashed supp, then newest) is moved to quarantine/ with its .o --
+# never deleted, never compiled/linked again. Orphan supp .o with
+# no .c likewise. Unique symbols in a quarantined chunk reappear
+# as missing in the next scan and lift properly if actually needed.
+quarantine_stale_supp() {
+  python3 - "$OUT" <<'PYEOF'
+import glob, os, re, shutil, sys
+out = sys.argv[1]
+gen, obj, quar = (os.path.join(out, d) for d in ('generated', 'obj', 'quarantine'))
+os.makedirs(quar, exist_ok=True)
+import json
+_cache_p = os.path.join(out, 'supp-quarantine-cache.json')
+try: _cache = json.load(open(_cache_p))
+except (OSError, ValueError): _cache = {}
+def syms(path):
+    st = os.stat(path); key = os.path.basename(path)
+    ent = _cache.get(key)
+    if ent and ent[0] == st.st_size and ent[1] == st.st_mtime_ns:
+        return set(ent[2])
+    ss = set(re.findall(r'(?m)^[A-Za-z_][\w \*]*\b(L_[0-9a-fA-F]{12})\s*\(',
+                        open(path, errors='ignore').read()))
+    _cache[key] = [st.st_size, st.st_mtime_ns, sorted(ss)]
+    return ss
+claimed = set()
+for cf in sorted(glob.glob(os.path.join(gen, 'chunk-*.c'))):
+    claimed |= syms(cf)
+def prio(cf):
+    name = os.path.basename(cf)
+    hashed = 1 if re.search(r'-r\d+-\d{4}-[0-9a-f]{8}(-p\d+)?\.c$', name) else 0
+    return (-hashed, -os.path.getmtime(cf), name)
+moved = 0
+for cf in sorted(glob.glob(os.path.join(gen, 'supp-*.c')), key=prio):
+    ss = syms(cf)
+    if ss & claimed:
+        base = os.path.basename(cf)[:-2]
+        for src in (cf, os.path.join(obj, base + '.o'),
+                    os.path.join(obj, base + '.o.flags')):
+            if os.path.exists(src):
+                shutil.move(src, os.path.join(quar, os.path.basename(src)))
+        print('supp quarantine stale duplicate %s (%d dup symbols)' %
+              (base, len(ss & claimed)))
+        moved += 1
+    else:
+        claimed |= ss
+for of in glob.glob(os.path.join(obj, 'supp-*.o')):
+    base = os.path.basename(of)[:-2]
+    if not os.path.exists(os.path.join(gen, base + '.c')):
+        shutil.move(of, os.path.join(quar, os.path.basename(of)))
+        print('supp quarantine orphan object %s' % base)
+        moved += 1
+try: json.dump(_cache, open(_cache_p, 'w'))
+except OSError: pass
+if moved:
+    print('supp quarantine total=%d (in %s, not deleted)' % (moved, quar))
+PYEOF
+}
 
 run_scan() {
   # Missing = literal dispatch targets in generated C with no L_ symbol.
@@ -294,7 +357,7 @@ print('supp scan: targets=%d defined=%d missing=%d mid_function=%d exact_144494c
        'defined' if 0x144494c50 in defined else 'MISSING'))
 PY
 }
-export OUT EXE LIFT INCLUDES FLAGS_SIG CC SUPP_EXISTING_ONLY
+export OUT EXE LIFT INCLUDES FLAGS_SIG CC SUPP_EXISTING_ONLY ROOT
 compile_supp() {  # $1=glob under generated (default all supp)
 SUPP_GLOB="${1:-supp-*.c}"; export SUPP_GLOB
 # Same RECOMP_TODO postprocess as compile_generated.sh (bnd jcc,
@@ -313,18 +376,40 @@ if ! ls "$GEN"/$SUPP_GLOB | xargs -P "$WORKERS" -I{} bash -c '
      [ "$(cat "$OUT/obj/$base.o.flags" 2>/dev/null)" = "$FLAGS_SIG" ]; then
     exit 0
   fi
-  # shellcheck disable=SC2086
-  "$CC" -c ${OPT:--O0} -fPIC -g0 -w -ferror-limit=20 $INCLUDES \
-    "$cf" -o "$OUT/obj/$base.o.tmp" > "$OUT/logs/$base-compile.log" 2>&1
-  rc=$?
-  if [ $rc -ne 0 ] || [ ! -s "$OUT/obj/$base.o.tmp" ]; then
-    rm -f "$OUT/obj/$base.o.tmp"
-    echo "FAIL compile $base rc=$rc (see logs/$base-compile.log)"
-    exit 1
-  fi
-  mv "$OUT/obj/$base.o.tmp" "$OUT/obj/$base.o"
-  printf "%s\n" "$FLAGS_SIG" > "$OUT/obj/$base.o.flags"
-  echo "compiled $base"
+  compile_one() {  # $1=c file $2=base; abort -> split into parts
+    # shellcheck disable=SC2086
+    "$CC" -c ${OPT:--O0} -fPIC -g0 -w -ferror-limit=20 $INCLUDES \
+      "$1" -o "$OUT/obj/$2.o.tmp" > "$OUT/logs/$2-compile.log" 2>&1
+    rc=$?
+    if [ $rc -ge 128 ]; then
+      # Compiler killed (OOM rc=134 on device): same TU will abort
+      # again. Split at L_ boundaries into 4 smaller TUs, compile
+      # serially, quarantine the original so it never retries.
+      parts=$(python3 "$ROOT/tools/split_supp_chunk.py" "$1" 4) || parts=""
+      if [ -n "$parts" ]; then
+        echo "compile abort $2 rc=$rc; split into $(echo "$parts" | wc -l) parts"
+        mkdir -p "$OUT/quarantine"
+        mv "$1" "$OUT/quarantine/" 2>/dev/null || true
+        rm -f "$OUT/obj/$2.o.tmp"
+        ok=1
+        for pf in $parts; do
+          pb=$(basename "$pf" .c)
+          compile_one "$pf" "$pb" || ok=0
+        done
+        [ $ok -eq 1 ] && return 0
+        return 1
+      fi
+    fi
+    if [ $rc -ne 0 ] || [ ! -s "$OUT/obj/$2.o.tmp" ]; then
+      rm -f "$OUT/obj/$2.o.tmp"
+      echo "FAIL compile $2 rc=$rc (see logs/$2-compile.log)"
+      return 1
+    fi
+    mv "$OUT/obj/$2.o.tmp" "$OUT/obj/$2.o"
+    printf "%s\n" "$FLAGS_SIG" > "$OUT/obj/$2.o.flags"
+    echo "compiled $2"
+  }
+  compile_one "$cf" "$base" || exit 1
 ' _ {}; then
   echo "FAIL: supplement compile round $round"
   for lf in "$LOG"/supp-*-compile.log; do
@@ -338,6 +423,7 @@ fi
 # Existing supp chunks may carry postprocessable TODOs even when
 # missing=0 already (closure done): postprocess+compile them too,
 # only stamp-invalidated (changed) ones actually rebuild.
+quarantine_stale_supp
 if ls "$GEN"/supp-*.c >/dev/null 2>&1; then SUPP_EXISTING_ONLY=1 compile_supp; fi
 PREV_MISSING=-1; PREV_DEFINED=-1; ROUNDS_RUN=0; NO_PROGRESS=0
 for round in $(seq 1 "$MAX_ROUNDS"); do
@@ -413,6 +499,7 @@ for round in $(seq 1 "$MAX_ROUNDS"); do
     write_fail_summary lift_fail 'supp-*.log'
     exit 1
   fi
+  quarantine_stale_supp
   SUPP_EXISTING_ONLY=0 compile_supp "supp-r$round*.c"
 done
 # Final rescan: summary must reflect post-lift state, not the
@@ -431,10 +518,11 @@ json.dump(s, open(os.path.join(out, 'supp-summary.json'), 'w'), indent=2)
 print('='*60)
 print('VERDICT supplement stop=%s missing=%d defined=%d rounds=%d/%d mid_function=%d' % (
     s['stop_reason'], s['missing'], s['defined'],
-    s['rounds_run'], s['max_rounds'], len(s.get('mid_function') or [])))
+    s['rounds_run'], s['max_rounds'],
+    len(s.get('mid_function') or [])))
 for m in (s.get('mid_function') or [])[:20]:
     print('  mid %s inside %s' % (m['target'], m['inside']))
-if s['missing']:
+if s.get('missing'):
     print('  missing_sample: ' + ' '.join(s.get('missing_sample') or []))
 print('='*60)
 PY

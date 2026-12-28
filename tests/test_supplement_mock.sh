@@ -178,3 +178,53 @@ s = json.load(open(sys.argv[1]))
 assert s['missing'] == 0 and s['stop_reason'] == 'complete', s
 print('supplement batch-target mock OK', s)
 PY
+
+# Stale duplicate + compile-abort split (device 2026-12-28):
+# crash-batch supp-r1-0213.c duplicates hashed chunk symbols ->
+# quarantine, not duplicate-symbol link death. A supp chunk whose
+# compile aborts (rc=134 OOM) splits into parts that compile.
+TMP5=$(mktemp -d); trap 'rm -rf "$TMP" "$TMP2" "$TMP3" "$TMP4" "$TMP5"' EXIT
+mkdir -p "$TMP5/obj" "$TMP5/generated" "$TMP5/pcrecomp/tools/lift" \
+  "$TMP5/pcrecomp/runtime/recomp64_cpu"
+cp "$TMP/pcrecomp/runtime/recomp64_cpu/cpu64.h" \
+   "$TMP5/pcrecomp/runtime/recomp64_cpu/"
+cp "$TMP/pcrecomp/tools/lift/lift64_cpu.py" "$TMP5/pcrecomp/tools/lift/"
+cp "$TMP/generated/chunk-0000.c" "$TMP5/generated/"
+cp "$TMP/obj/chunk-0000.o" "$TMP5/obj/"
+cp "$TMP/funcs.txt" "$TMP/fake.exe" "$TMP5/"
+# Hashed chunk: 8 functions incl. the dispatched target.
+python3 - "$TMP5/generated/supp-r1-0000-aaaaaaaa.c" <<'PY'
+import sys
+with open(sys.argv[1], 'w') as f:
+    f.write('#include "cpu64.h"\n')
+    f.write('void L_000144494c50(void *cpu) { (void)cpu; }\n')
+    for i in range(7):
+        f.write('void L_000140001%03x(void *cpu) { (void)cpu; }\n' % (0x100 + i))
+PY
+# Stale crash chunk duplicating one symbol.
+printf 'void L_000144494c50(void *cpu) { (void)cpu; }\n' \
+  > "$TMP5/generated/supp-r1-0213.c"
+# Fake compiler: abort (OOM) on TUs with >2 L_ functions.
+cat > "$TMP5/fakecc" <<'EOF2'
+#!/usr/bin/env bash
+for a in "$@"; do case "$a" in *.c)
+  n=$(grep -c '^void L_' "$a")
+  [ "$n" -gt 2 ] && { echo Aborted >&2; exit 134; }
+;; esac; done
+args=(); for a in "$@"; do case "$a" in -ferror-limit=*) ;; *) args+=("$a");; esac; done; exec cc "${args[@]}"
+EOF2
+chmod +x "$TMP5/fakecc"
+LIFT_OUT="$TMP5" PCRECOMP_DIR="$TMP5/pcrecomp" CC="$TMP5/fakecc" \
+  bash tools/supplement_lift.sh "$TMP5/fake.exe" > "$TMP5/out.txt" 2>&1 || \
+  { cat "$TMP5/out.txt"; exit 1; }
+grep -q 'quarantine stale duplicate supp-r1-0213' "$TMP5/out.txt"
+grep -q 'compile abort supp-r1-0000-aaaaaaaa rc=134; split' "$TMP5/out.txt"
+test -f "$TMP5/quarantine/supp-r1-0213.c"
+ls "$TMP5"/obj/supp-r1-0000-aaaaaaaa-p*.o >/dev/null
+grep -qi L_000144494c50 <<< "$(nm -g --defined-only "$TMP5"/obj/supp-*.o)"
+python3 - "$TMP5/supp-summary.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s['missing'] == 0 and s['stop_reason'] == 'complete', s
+print('supplement stale-duplicate+abort-split mock OK', s)
+PY
