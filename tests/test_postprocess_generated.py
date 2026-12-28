@@ -250,7 +250,37 @@ PLAIN = 'int g(void){return 7;}\n'
 
 
 
+ATOMIC_IN = """\
+    { uint64_t _t = rd32((c->rcx + 0x3Cull)); wr32((c->rcx + 0x3Cull), (uint32_t)(R32(c->rax))); SET32(c->rax, _t); } /* 000140001000: xchg dword ptr [rcx + 0x3c], eax */
+    wr32((c->rbx + c->rax*8), (uint32_t)(flags_incs(c, rd32((c->rbx + c->rax*8)), 4))); /* 000140001007: lock inc dword ptr [rbx + rax*8] */
+    wr32((c->rbx), (uint32_t)(flags_incs(c, rd32((c->rbx)), 4))); /* 00014000100B: inc dword ptr [rbx] */
+"""
+
+
+def check_atomics():
+    with tempfile.TemporaryDirectory() as tmp:
+        gen, obj = os.path.join(tmp, 'gen'), os.path.join(tmp, 'obj')
+        os.makedirs(gen)
+        os.makedirs(obj)
+        path = os.path.join(gen, 'chunk-0000.c')
+        with open(path, 'w') as f:
+            f.write(ATOMIC_IN)
+        cmd = [sys.executable, os.path.join(os.path.dirname(__file__), '..',
+               'tools', 'postprocess_generated.py'), gen, obj]
+        out = subprocess.check_output(cmd, text=True)
+        assert 'atomic_xchg=1 atomic_lock=1 atomic_left=0' in out, out
+        text = open(path).read()
+        assert '__atomic_exchange_n' in text
+        assert 'flags_incs(c, _o, 4)' in text
+        # the unlocked inc stays a plain store
+        assert '\n    wr32((c->rbx), (uint32_t)(flags_incs' in text
+        os.remove(os.path.join(obj, 'chunk-0000.ppstamp'))
+        subprocess.check_output(cmd, text=True)
+        assert open(path).read() == text, 'atomics rewrite not idempotent'
+
+
 def main():
+    check_atomics()
     with tempfile.TemporaryDirectory() as t:
         gen, obj = os.path.join(t, 'generated'), os.path.join(t, 'obj')
         os.makedirs(gen); os.makedirs(obj)

@@ -7,6 +7,8 @@ The one place for current status. Other documents link here.
 Latest APK run (2026-12-28 evening): real DXVK device and swapchain,
 Presents reached, then loading stops (`reads=232`, `draw=0`). The old
 "Wwise" crash was DirectInput and is fixed on the build machine.
+Guest `xchg`/`lock` instructions were not atomic; fixed by
+postprocess (needs a phone rebuild), a likely cause of the stall.
 
 ## Proven on the phone (REDMI Turbo 4 Pro, Adreno 825)
 

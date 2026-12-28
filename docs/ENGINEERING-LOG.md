@@ -659,3 +659,16 @@ proof pending: shader/present/title not claimed.
   same loading stall as Termux (`reads=232` frozen, `draw=0`). This fix
   is not claimed to solve the stall.
 
+## 2026-12-28 Guest XCHG and LOCK were not atomic (loading stall)
+
+- pcrecomp 8988811 emits XCHG mem and LOCK inc/dec/add/sub/and/or/
+  xor/bts as a plain load then store; only XADD/CMPXCHG are atomic.
+- Device log: one worker spins in the job-system spinlock
+  (`[sched+0x3c]`, xchg at 0x1424b074e/0762) with `reads=232` frozen.
+  A lost XCHG leaves that lock set with no owner. This matches; the
+  stall being fixed is not proven until a phone rerun.
+- `postprocess_generated.py` (pp3) rewrites them with `__atomic`.
+  8-thread host test on a lifted function: 5.08M of 12M updates
+  survived before, 12M after.
+- Still open: plain loads/stores keep ARM ordering, weaker than x86.
+

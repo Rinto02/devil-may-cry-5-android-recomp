@@ -53,7 +53,7 @@ import sys
 # rounds skip the 179 huge chunk files entirely instead of running
 # every regex over all of them each round (device 2026-12-27:
 # Ctrl+C inside fix_tail TAIL_RE on a round that changed nothing).
-PP_VERSION = 'pp2-stamp-gates-linetail'
+PP_VERSION = 'pp3-atomics'
 
 CONDS = {
     'je': 'c->zf', 'jz': 'c->zf', 'jne': '!c->zf', 'jnz': '!c->zf',
@@ -476,12 +476,74 @@ def fix_tail(text, counts):
     return '\n'.join(out)
 
 
+# x86 XCHG with memory is always locked, and LOCK-prefixed
+# read-modify-write is atomic. pcrecomp 8988811 emits both as a plain
+# load then store (only XADD/CMPXCHG use atomics), so guest spinlocks,
+# job counters and refcounts break on multi-core: device 2026-12-28
+# loading stall, one thread spinning forever on a lock nobody held.
+# A misaligned operand keeps the old statement (ARM64 atomics fault).
+_CM = r'(?P<cm>[ \t]*/\* [0-9A-Fa-f]+: '
+XCHG_RE = re.compile(
+    r'^(?P<ind>[ \t]*)(?P<old>\{ uint64_t _t = rd(?P<w>8|16|32|64)'
+    r'\((?P<a>[^;]+?)\); wr(?P=w)\((?P=a), \(uint(?P=w)_t\)'
+    r'\((?P<reg>[^;]+)\)\); (?P<back>[^;]+;) \})'
+    + _CM + r'xchg .*?\*/)$', re.M)
+LOCK_RE = re.compile(
+    r'^(?P<ind>[ \t]*)(?P<old>wr(?P<w>8|16|32|64)\((?P<a>[^;]+?), '
+    r'\(uint(?P=w)_t\)\((?P<expr>[^;]+)\)\);)'
+    + _CM + r'lock (?!xadd|cmpxchg).*?\*/)$', re.M)
+# A locked instruction still in the plain-store shape after rewriting.
+LEFT_RE = re.compile(
+    r'^[ \t]*(?:wr(?:8|16|32|64)\(|\{ uint64_t _t = )[^\n]*/\* '
+    r'[0-9A-Fa-f]+: (?:lock (?!xadd|cmpxchg)|xchg [^\n]*ptr \[)', re.M)
+
+
+def fix_atomics(text, counts):
+    def xchg(m):
+        counts['atomic_xchg'] += 1
+        ind, w = m.group('ind'), m.group('w')
+        return (
+            '%s{ uint64_t _a = (uint64_t)(%s);%s\n'
+            '%s  if (!(_a & %du)) { uint64_t _t = __atomic_exchange_n('
+            '(uint%s_t *)(uintptr_t)_a, (uint%s_t)(%s), __ATOMIC_SEQ_CST); '
+            '%s }\n'
+            '%s  else %s }'
+            % (ind, m.group('a'), m.group('cm'),
+               ind, int(w) // 8 - 1, w, w, m.group('reg'), m.group('back'),
+               ind, m.group('old')))
+
+    def lock(m):
+        ind, w, expr = m.group('ind'), m.group('w'), m.group('expr')
+        load = 'rd%s(%s)' % (w, m.group('a'))
+        if load not in expr:
+            return m.group(0)
+        counts['atomic_lock'] += 1
+        return (
+            '%s{ uint64_t _a = (uint64_t)(%s);%s\n'
+            '%s  if (!(_a & %du)) { uint%s_t *_p = (uint%s_t *)(uintptr_t)_a, '
+            '_o = __atomic_load_n(_p, __ATOMIC_SEQ_CST), _n;\n'
+            '%s    uint64_t _f = eflags_pack(c);\n'
+            '%s    do { eflags_unpack(c, _f); _n = (uint%s_t)(%s); }\n'
+            '%s    while (!__atomic_compare_exchange_n(_p, &_o, _n, 0, '
+            '__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)); }\n'
+            '%s  else %s }'
+            % (ind, m.group('a'), m.group('cm'),
+               ind, int(w) // 8 - 1, w, w,
+               ind,
+               ind, w, expr.replace(load, '_o'),
+               ind,
+               ind, m.group('old')))
+
+    return LOCK_RE.sub(lock, XCHG_RE.sub(xchg, text))
+
+
 def _process_file(args):
     cf, obj = args
     counts = {'bnd_jcc': 0, 'bnd_ret': 0, 'bnd_jmp': 0,
               'bnd_call': 0, 'div128': 0, 'idiv128': 0,
               'div_narrow': 0, 'idiv_narrow': 0,
-              'pmulld': 0, 'pmulld_mem': 0, 'tail_jmp': 0}
+              'pmulld': 0, 'pmulld_mem': 0, 'tail_jmp': 0,
+              'atomic_xchg': 0, 'atomic_lock': 0, 'atomic_left': 0}
     base = os.path.basename(cf)
     stamp_path = os.path.join(obj, base[:-2] + '.ppstamp')
     st = os.stat(cf)
@@ -509,6 +571,10 @@ def _process_file(args):
     if '/_d' in new:
         new = fix_narrow(new, counts)
     new = fix_tail(new, counts)
+    # Rewritten lines no longer match, so reruns are no-ops.
+    if 'xchg ' in new or ': lock ' in new:
+        new = fix_atomics(new, counts)
+        counts['atomic_left'] += len(LEFT_RE.findall(new))
     changed = new != text
     if changed:
         with open(cf, 'w') as f:
@@ -537,7 +603,8 @@ def main():
     counts = {'bnd_jcc': 0, 'bnd_ret': 0, 'bnd_jmp': 0,
               'bnd_call': 0, 'div128': 0, 'idiv128': 0,
               'div_narrow': 0, 'idiv_narrow': 0,
-              'pmulld': 0, 'pmulld_mem': 0, 'tail_jmp': 0}
+              'pmulld': 0, 'pmulld_mem': 0, 'tail_jmp': 0,
+              'atomic_xchg': 0, 'atomic_lock': 0, 'atomic_left': 0}
     files = sorted(glob.glob(os.path.join(gen, pattern)))
     jobs = [(cf, obj) for cf in files]
     results = None
@@ -562,12 +629,15 @@ def main():
             skipped += 1
     print('postprocess: bnd_jcc=%d bnd_ret=%d bnd_jmp=%d bnd_call=%d '
           'div128=%d idiv128=%d div_narrow=%d idiv_narrow=%d '
-          'pmulld=%d pmulld_mem=%d tail_jmp=%d changed_files=%d '
+          'pmulld=%d pmulld_mem=%d tail_jmp=%d atomic_xchg=%d '
+          'atomic_lock=%d atomic_left=%d changed_files=%d '
           'skipped_files=%d%s' % (
               counts['bnd_jcc'], counts['bnd_ret'], counts['bnd_jmp'],
               counts['bnd_call'], counts['div128'], counts['idiv128'],
               counts['div_narrow'], counts['idiv_narrow'],
               counts['pmulld'], counts['pmulld_mem'], counts['tail_jmp'],
+              counts['atomic_xchg'], counts['atomic_lock'],
+              counts['atomic_left'],
               len(changed), skipped,
               (' (' + ' '.join(changed[:20]) + ')') if changed else ''))
     return 0
