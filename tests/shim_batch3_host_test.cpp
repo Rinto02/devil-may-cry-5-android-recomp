@@ -1164,6 +1164,33 @@ int main() {
     CHECK(hd == ui + 12);
     ctx.image_base = 0x140000000ull;
   }
+  {
+    // Producer batch 2026-12-28: DuplicateHandle pseudo-thread,
+    // named Local\\ identity, condvar re-init waiter accounting.
+    stack(0,0); stack(1,0); stack(2,0);
+    CHECK(call(K,"DuplicateHandle",~0ull,~1ull,~0ull,F)==1);
+    uint64_t th=0; guest_read(ctx,F,th); CHECK(th!=0);
+    CHECK(call(K,"GetExitCodeThread",th,G)==1);
+    uint32_t ec=0; guest_read(ctx,G,ec); CHECK(ec==259);
+    CHECK(call(K,"GetExitCodeThread",~1ull,G)==1);
+    // Named event: Local\\x == x, close original, dup keeps identity.
+    auto put_w=[&](uint64_t at,const char* v){
+      for(size_t i=0;;i++){ guest_write(ctx,at+i*2,(uint16_t)(uint8_t)v[i]);
+        if(!v[i]) break; } };
+    put_w(A,"Local\\dmc5testev");
+    uint64_t nev=call(K,"CreateEventW",0,1,0,A); CHECK(nev!=0);
+    put_w(B,"dmc5testev");
+    uint64_t nev2=call(K,"CreateEventW",0,1,0,B);
+    CHECK(nev2==nev);  // same object, ERROR_ALREADY_EXISTS path
+    stack(0,0); stack(1,0); stack(2,0);
+    CHECK(call(K,"DuplicateHandle",~0ull,nev,~0ull,F)==1);
+    uint64_t ndup=0; guest_read(ctx,F,ndup); CHECK(ndup!=0);
+    CHECK(call(K,"CloseHandle",nev)==1);
+    uint64_t nev3=call(K,"CreateEventW",0,1,0,B);
+    CHECK(nev3==ndup);  // identity survived original close
+    CHECK(call(K,"SetEvent",ndup)==1);
+    CHECK(call(K,"WaitForSingleObject",nev3,0)==0);
+  }
   std::printf("[shim-batch3] %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }

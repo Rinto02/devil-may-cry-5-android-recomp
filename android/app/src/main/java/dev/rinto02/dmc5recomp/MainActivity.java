@@ -102,6 +102,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private LinearLayout actionBar, libBar;
     private Button logButton;
     private boolean gameStarted = false;
+    private boolean surfaceLostAfterStart = false;
     private boolean libStarted = false;
     private volatile long lastMirrorSize = -1;
     private volatile long lastMirrorAt = 0;
@@ -259,6 +260,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     public void surfaceCreated(SurfaceHolder holder) {
         lifecycle("surfaceCreated");
         if (nativeLoaded) nativeSurfaceCreated(holder.getSurface());
+        if (libStarted && surfaceLostAfterStart) {
+            // Game library holds the old ANativeWindow (two runtime
+            // copies, no surface callback yet): returning showed
+            // black screen + "ready" + START blocked. Restart the
+            // process honestly instead of a dead surface.
+            Log.i(TAG, "[shell-v1] surface recreated after start+destroy:"
+                    + " restarting process");
+            Intent i = getPackageManager()
+                    .getLaunchIntentForPackage(getPackageName());
+            if (i != null) {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                startActivity(i);
+            }
+            finish();
+            Runtime.getRuntime().exit(0);
+        }
     }
 
     @Override
@@ -270,6 +288,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         lifecycle("surfaceDestroyed");
+        if (libStarted) surfaceLostAfterStart = true;
         if (nativeLoaded) nativeSurfaceDestroyed();
     }
 

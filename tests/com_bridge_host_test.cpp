@@ -98,6 +98,7 @@ static uint64_t h_getdata(void*, void*, void*, uint64_t, uint64_t) {
 }
 static uint64_t h_flush(void*) { g_flush_calls++; return 0; }
 static int g_present_calls = 0;
+static uint64_t g_present_hr = 0;
 static uint64_t h_qi(void* self, void* riid, void** ppv) {
   (void)riid; *ppv = self; ((HostObj*)self)->refs++; return 0;
 }
@@ -135,7 +136,7 @@ static uint64_t h_output_desc(void*, uint8_t* d) {
   return 0;
 }
 static uint64_t h_present(void*, uint64_t, uint64_t) {
-  g_present_calls++; return 0;
+  g_present_calls++; return g_present_hr;
 }
 // GetFullscreenState(pFullscreen, ppTarget): both optional.
 static uint64_t h_fullscreen(void*, uint32_t* fs, void** pp) {
@@ -576,6 +577,42 @@ int main() {
   const char* xa = "XAudio2_9.dll";
   std::memcpy(ctx.mem+A, xa, std::strlen(xa)+1);
   CHECK(call("kernel32.dll","LoadLibraryA",A)!=0);
+  {
+    // Producer batch 2026-12-28: bridge wrapper state, SetSourceSize
+    // producer, SetMaximumFrameLatency store, occlusion on Present
+    // failure releases latency + signals registered event.
+    uint32_t w32v=0; guest_read(ctx,cswap+48,w32v); CHECK(w32v==1920);
+    guest_read(ctx,cswap+52,w32v); CHECK(w32v==1080);
+    // SetSourceSize/SetMaximumFrameLatency need host slots: generic
+    // mock returns 0; bridge_milestone stores + posts.
+    g_vts[5][29]=(void*)&h_generic; g_vts[5][31]=(void*)&h_generic;
+    g_vts[5][33]=(void*)&h_generic;
+    CHECK(com_call(cswap,29,1280,720)==0);
+    guest_read(ctx,cswap+48,w32v); CHECK(w32v==1280);
+    guest_read(ctx,cswap+52,w32v); CHECK(w32v==720);
+    CHECK(com_call(cswap,31,3)==0);
+    guest_read(ctx,cswap+216,w32v); CHECK(w32v==3);
+    uint64_t lat_ev=com_call(cswap,33);
+    CHECK(lat_ev!=0);
+    // Drain 3 latency tokens, 4th wait times out.
+    CHECK(call("kernel32.dll","WaitForSingleObject",lat_ev,0)==0);
+    CHECK(call("kernel32.dll","WaitForSingleObject",lat_ev,0)==0);
+    CHECK(call("kernel32.dll","WaitForSingleObject",lat_ev,0)==0);
+    CHECK(call("kernel32.dll","WaitForSingleObject",lat_ev,0)==0x102);
+    // Register occlusion event, Present fails: event signals and
+    // latency releases (waiter must not park INFINITE).
+    uint64_t oev=call("kernel32.dll","CreateEventW",0,1,0,0);
+    CHECK(oev!=0);
+    guest_write(ctx,G,(uint32_t)0);
+    CHECK(com_call(factory,22,oev,G)==0);
+    uint32_t cookie=0; guest_read(ctx,G,cookie); CHECK(cookie!=0);
+    g_present_hr=0x887A0005u;  // DXGI_ERROR_DEVICE_REMOVED
+    CHECK(com_call(cswap,8,1,0)==0x887A0005u);
+    g_present_hr=0;
+    CHECK(call("kernel32.dll","WaitForSingleObject",oev,0)==0);
+    CHECK(call("kernel32.dll","WaitForSingleObject",lat_ev,0)==0);
+    CHECK(com_call(factory,23,cookie)==0);  // unregister
+  }
   com_bridge_set_backend_for_test(nullptr);
   std::printf("com_bridge checks=%d fails=%d\n", checks, fails);
   return fails ? 1 : 0;

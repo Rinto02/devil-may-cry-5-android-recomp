@@ -396,6 +396,10 @@ struct SyncObj {
   // exclusive and ReleaseSRWLockShared unlocked a mutex it might not
   // own -- UB; SRW release may also come from another thread).
   int srw_readers = 0; bool srw_writer = false; int srw_writer_waiters = 0;
+  // SRW ownership for thread-exit release (was: writer owned by an
+  // exiting thread leaked forever, every later acquire parked).
+  std::thread::id srw_writer_owner{};
+  std::unordered_map<std::thread::id, int> srw_reader_owners;
   // CriticalSection ownership (recursive, unlike SRW): guarded by cs_m.
   std::mutex cs_m; std::condition_variable cs_cv;
   bool cs_owned = false; std::thread::id cs_owner{}; int cs_recursion = 0;
@@ -405,7 +409,7 @@ struct SyncObj {
   // how often it was signaled, so a heartbeat waiter line can be
   // matched to its creation site + last producer in the same log.
   uint64_t created_ret = 0; uint32_t created_tid = 0;
-  uint64_t signal_count = 0;
+  uint64_t signal_count = 0; uint64_t consume_count = 0;
 };
 static std::unordered_map<uint64_t, std::shared_ptr<SyncObj>>& syncs() {
   static std::unordered_map<uint64_t, std::shared_ptr<SyncObj>> m; return m;
@@ -431,8 +435,17 @@ static uint64_t next_handle() {
 // Named kernel objects: same name+kind returns the existing object
 // with ERROR_ALREADY_EXISTS, Open* finds it. Names were ignored, so a
 // second Create/Open pair silently got a different event/semaphore.
-static std::unordered_map<std::string, uint64_t>& named_objs() {
-  static std::unordered_map<std::string, uint64_t> m; return m;
+static std::unordered_map<std::string, std::shared_ptr<SyncObj>>& named_objs() {
+  static std::unordered_map<std::string, std::shared_ptr<SyncObj>> m; return m;
+}
+static std::string named_key_normalize(const std::string& key) {
+  // "Local\name" and bare "name" are the same session object; the
+  // split minted two events and producer/consumer never met.
+  size_t colon = key.find(':');
+  if (colon == std::string::npos) return key;
+  std::string name = key.substr(colon + 1);
+  if (name.rfind("local\\", 0) == 0) name = name.substr(6);
+  return key.substr(0, colon + 1) + name;
 }
 template <typename Unit>
 static std::string guest_name(GuestCtx& c, uint64_t at) {
@@ -445,16 +458,28 @@ static std::string guest_name(GuestCtx& c, uint64_t at) {
   }
   return n;
 }
-static uint64_t named_lookup(const std::string& key, bool* existed) {
+static uint64_t named_lookup(const std::string& key_in, bool* existed) {
+  std::string key = named_key_normalize(key_in);
   std::lock_guard<std::mutex> g(syncs_m());
   auto it = named_objs().find(key);
-  *existed = it != named_objs().end() && syncs().count(it->second);
-  return *existed ? it->second : 0;
+  *existed = false;
+  if (it == named_objs().end()) return 0;
+  // Identity is the object, not the first handle: closing the
+  // original while a dup stays live used to erase the name, and a
+  // re-Create minted a second object (producer/consumer split).
+  for (auto& kv : syncs())
+    if (kv.second == it->second && live_handles().count(kv.first)) {
+      *existed = true; return kv.first;
+    }
+  named_objs().erase(it);  // all handles closed: name dies with it
+  return 0;
 }
-static void named_store(const std::string& key, uint64_t h) {
-  if (key.empty()) return;
+static void named_store(const std::string& key_in, uint64_t h) {
+  if (key_in.empty()) return;
   std::lock_guard<std::mutex> g(syncs_m());
-  named_objs()[key] = h;
+  auto it = syncs().find(h);
+  if (it != syncs().end())
+    named_objs()[named_key_normalize(key_in)] = it->second;
 }
 static bool run_pending_apcs(GuestCtx& c);  // defined with QueueUserAPC
 // Guest return address of the current shim call ([rsp] at entry):
@@ -479,9 +504,10 @@ static void create_event_impl(GuestCtx& c, bool manual, bool initial,
   }
   std::fprintf(stderr,
       "checkpoint sync_create kind=event handle=0x%llx manual=%d "
-      "initial=%d ret=0x%llx tid=%u\n",
+      "initial=%d ret=0x%llx tid=%u name=%s\n",
       (unsigned long long)h, manual ? 1 : 0, initial ? 1 : 0,
-      (unsigned long long)o->created_ret, o->created_tid);
+      (unsigned long long)o->created_ret, o->created_tid,
+      name.empty() ? "-" : name.c_str());
   named_store(key, h);
   diag_wait_event(manual ? "CreateEventManual" : "CreateEventAuto", h,
                   initial ? "signaled" : "nonsignaled");
@@ -586,6 +612,7 @@ static bool sync_ready(SyncObj& o) {  // o.m held
   }
 }
 static uint32_t sync_consume(SyncObj& o) {  // o.m held, ready
+  o.consume_count++;
   switch (o.kind) {
     case kSemaphore: o.count--; return 0;
     case kMutex: {
@@ -604,6 +631,22 @@ static void wait_single_impl(GuestCtx& c, bool alertable) {
   auto o = sync_at(c.gpr[RCX], false);
   if (!o) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0xffffffffull; return; }
   uint32_t ms = (uint32_t)c.gpr[RDX];
+  { // Discriminator (trio 195/195/195, run_3): state+signals+consumed
+    // at wait entry separates lost-latch from producer-stopped.
+    static std::atomic<int> entry_logs{0};
+    if (entry_logs.fetch_add(1) < 4096) {
+      std::lock_guard<std::mutex> g(o->m);
+      std::fprintf(stderr,
+          "checkpoint wait_entry handle=0x%llx kind=%d state=%d "
+          "manual=%d count=%ld signals=%llu consumed=%llu ms=%u "
+          "tid=%u ret=0x%llx\n",
+          (unsigned long long)c.gpr[RCX], o->kind,
+          sync_ready(*o) ? 1 : 0, o->manual_reset ? 1 : 0, o->count,
+          (unsigned long long)o->signal_count,
+          (unsigned long long)o->consume_count, ms,
+          guest_current_tid(), (unsigned long long)guest_ret(c));
+    } }
+  if (alertable && run_pending_apcs(c)) { c.gpr[RAX] = 0xc0; return; }
   uint64_t tok = diag_wait_begin(alertable ? "WaitForSingleObjectEx"
                                            : "WaitForSingleObject",
                                  c.gpr[RCX], ms, guest_ret(c));
@@ -657,9 +700,10 @@ static void create_sem_impl(GuestCtx& c, long initial, long maximum,
     o->created_ret = guest_ret(c); o->created_tid = guest_current_tid(); }
   std::fprintf(stderr,
       "checkpoint sync_create kind=semaphore handle=0x%llx initial=%ld "
-      "max=%ld ret=0x%llx tid=%u\n",
+      "max=%ld ret=0x%llx tid=%u name=%s\n",
       (unsigned long long)h, initial, maximum,
-      (unsigned long long)o->created_ret, o->created_tid);
+      (unsigned long long)o->created_ret, o->created_tid,
+      name.empty() ? "-" : name.c_str());
   named_store(key, h);
   diag_wait_event("CreateSemaphore", h, "created");
   c.gpr[RAX] = h;
@@ -767,7 +811,8 @@ static void s_release_sem(GuestCtx& c) {  // (handle, release_count, prev_out)
 static void s_srw_init(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX]);
   { std::lock_guard<std::mutex> g(o->m);
-    o->srw_readers = 0; o->srw_writer = false; o->srw_writer_waiters = 0; }
+    o->srw_readers = 0; o->srw_writer = false; o->srw_writer_waiters = 0;
+    o->srw_writer_owner = {}; o->srw_reader_owners.clear(); }
   o->cv.notify_all();  // re-init of a live SRW must wake its waiters
   c.gpr[RAX] = 0;
 }
@@ -793,7 +838,10 @@ static bool srw_acquire(const std::shared_ptr<SyncObj>& o, bool shared,
     o->cv.wait(lk, can);
     o->srw_writer_waiters--;
   } else if (!can()) o->cv.wait(lk, can);
-  if (shared) o->srw_readers++; else o->srw_writer = true;
+  if (shared) { o->srw_readers++;
+                o->srw_reader_owners[std::this_thread::get_id()]++; }
+  else { o->srw_writer = true;
+         o->srw_writer_owner = std::this_thread::get_id(); }
   lk.unlock();
   if (tok) diag_wait_end(tok, "acquired");
   return true;
@@ -801,8 +849,11 @@ static bool srw_acquire(const std::shared_ptr<SyncObj>& o, bool shared,
 static void srw_release(const std::shared_ptr<SyncObj>& o, bool shared,
                         uint64_t addr) {
   { std::lock_guard<std::mutex> g(o->m);
-    if (shared) { if (o->srw_readers > 0) o->srw_readers--; }
-    else o->srw_writer = false; }
+    if (shared) { if (o->srw_readers > 0) o->srw_readers--;
+      auto it = o->srw_reader_owners.find(std::this_thread::get_id());
+      if (it != o->srw_reader_owners.end() && --it->second <= 0)
+        o->srw_reader_owners.erase(it); }
+    else { o->srw_writer = false; o->srw_writer_owner = {}; } }
   o->cv.notify_all();
   diag_wait_event(shared ? "ReleaseSRWLockShared" : "ReleaseSRWLockExclusive",
                   addr, "released");
@@ -857,12 +908,22 @@ static void s_cs_enter(GuestCtx& c) {
 }
 static void s_cs_leave(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX], false);
+  bool non_owner = false;
   if (o) {
     std::lock_guard<std::mutex> g(o->cs_m);
-    if (o->cs_owned && o->cs_owner == std::this_thread::get_id() &&
-        --o->cs_recursion <= 0) {
+    if (o->cs_owned && o->cs_owner != std::this_thread::get_id())
+      non_owner = true;  // silent no-op hid a stuck CS owner
+    else if (o->cs_owned && --o->cs_recursion <= 0) {
       o->cs_owned = false; o->cs_recursion = 0; o->cs_cv.notify_all();
     }
+  }
+  if (non_owner) {
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1) < 64)
+      std::fprintf(stderr,
+          "checkpoint cs_leave_non_owner cs=0x%llx tid=%u ret=0x%llx\n",
+          (unsigned long long)c.gpr[RCX], guest_current_tid(),
+          (unsigned long long)guest_ret(c));
   }
   c.gpr[RAX] = 0;
 }
@@ -1572,7 +1633,10 @@ static void s_module_handle_a(GuestCtx& c) { module_handle<uint8_t>(c); }
 static void s_condvar_init(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX]);
   { std::lock_guard<std::mutex> g(o->m);
-    o->cv_waiters = 0; o->cv_tokens = 0; }
+    // Never reset cv_waiters: sleepers parked on the old incarnation
+    // decrement it later, it went negative, and the wake cap then
+    // never granted a token again (condvar permanently dead).
+    o->cv_tokens = 0; }
   o->cv.notify_all();
   c.gpr[RAX] = 0;
 }
@@ -1598,8 +1662,13 @@ static void s_condvar_wake(GuestCtx& c) {
     // was unchanged by accumulation, so it was not the root).
     // A guest checking its queue under the CS before sleeping
     // needs only the one pending token to recheck.
-    if (o->cv_tokens < (o->cv_waiters ? o->cv_waiters : 1))
-      o->cv_tokens++;
+    // Win32: wake with no waiter is LOST. Pending token here was
+    // pure spurious: SleepConditionVariableCS releases the CS and
+    // registers the waiter under cv->m, wake takes cv->m, so there
+    // is no check->sleep gap for a pending token to cover. Leftover
+    // token made the next sleep return at once (host flake :395)
+    // and accumulation never changed the device stall.
+    if (o->cv_tokens < o->cv_waiters) o->cv_tokens++;
     tokens = o->cv_tokens; waiters = o->cv_waiters;
   }
   o->cv.notify_one();
@@ -1621,8 +1690,7 @@ static void s_condvar_wake_all(GuestCtx& c) {
     std::lock_guard<std::mutex> g(o->m);
     // Accumulate, never overwrite: WakeAll used to reset tokens to
     // the current waiter count, discarding pending job wakes.
-    int want = o->cv_waiters ? o->cv_waiters : 1;
-    if (o->cv_tokens < want) o->cv_tokens = want;
+    if (o->cv_tokens < o->cv_waiters) o->cv_tokens = o->cv_waiters;
     tokens = o->cv_tokens; waiters = o->cv_waiters;
   }
   o->cv.notify_all();
@@ -1851,7 +1919,15 @@ static void launch_thread(uint64_t h) {
               o->mutex_owner == me) {
             o->mutex_recursion = 0; o->mutex_abandoned = true; wake = true;
           }
-          if (o->srw_writer) { /* owner unknown: leave */ }
+          if (o->srw_writer && o->srw_writer_owner == me) {
+            o->srw_writer = false; o->srw_writer_owner = {}; wake = true;
+          }
+          auto rit = o->srw_reader_owners.find(me);
+          if (rit != o->srw_reader_owners.end()) {
+            o->srw_readers -= rit->second;
+            if (o->srw_readers < 0) o->srw_readers = 0;
+            o->srw_reader_owners.erase(rit); wake = true;
+          }
         }
         { std::lock_guard<std::mutex> g(o->cs_m);
           if (o->cs_owned && o->cs_owner == me) {
@@ -1979,8 +2055,12 @@ static void s_exit_thread(GuestCtx& c) {
   throw GuestExit{(int)(uint32_t)c.gpr[RCX]};
 }
 static void s_exit_code_thread(GuestCtx& c) {
+  if (c.gpr[RCX] == ~1ull) {  // current thread: STILL_ACTIVE
+    if (!c.gpr[RDX]) { set_last_error(kErrInvalidHandle); c.gpr[RAX]=0; return; }
+    guest_write(c, c.gpr[RDX], (uint32_t)259); c.gpr[RAX] = 1; return;
+  }
   std::lock_guard<std::mutex> g(syncs_m());
-  auto it = thread_infos().find(c.gpr[RCX]);
+  auto it = thread_infos().find(canon_thread(c.gpr[RCX]));
   if (it == thread_infos().end() || !c.gpr[RDX]) {
     set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return;
   }
@@ -2017,6 +2097,7 @@ static void wait_multiple_impl(GuestCtx& c, bool ex) {
     handles.push_back(h); objs.push_back(o);
   }
   bool wait_all = c.gpr[8] != 0;
+  if (alertable && run_pending_apcs(c)) { c.gpr[RAX] = 0xc0; return; }
   for (auto& o : objs) { std::lock_guard<std::mutex> g(o->m); o->waiters++; }
   uint64_t tok = diag_wait_begin(wait_all ? "WaitMultipleAll" : "WaitMultipleAny",
                                  handles[0], timeout, guest_ret(c));
@@ -2100,7 +2181,7 @@ static void s_queue_user_apc(GuestCtx& c) {  // (fn, threadHandle, data)
   if (c.gpr[RDX] == ~1ull) tid = tls_guest_tid ? tls_guest_tid : 0x1000;
   else {
     std::lock_guard<std::mutex> g(syncs_m());
-    auto it = thread_infos().find(c.gpr[RDX]);
+    auto it = thread_infos().find(canon_thread(c.gpr[RDX]));
     if (it != thread_infos().end()) tid = it->second.tid;
   }
   if (!tid || !c.gpr[RCX]) {
@@ -2115,8 +2196,40 @@ static void s_duplicate_handle(GuestCtx& c) {
   // (srcProc, srcHandle, tgtProc, outHandle, access, inherit, options)
   uint64_t out = c.gpr[9];  // 4th arg; stack holds access/inherit/options
   uint32_t options = 0; guest_read(c, c.gpr[RSP] + 0x38, options);
-  auto o = sync_at(c.gpr[RDX], false);
-  if (!o || !out) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return; }
+  uint64_t src = c.gpr[RDX];
+  // Pseudo-handles: DuplicateHandle(GetCurrentProcess(),
+  // GetCurrentThread(),...) is THE standard real-handle pattern and
+  // failed silently (sync_at(~1) null), diverting any registration
+  // built on the dup. Materialize a ThreadInfo alias for current.
+  if (src == ~1ull || src == ~0ull) {
+    if (!out) { set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return; }
+    uint64_t h = next_handle();
+    auto o = sync_at(h);
+    { std::lock_guard<std::mutex> g(o->m);
+      o->kind = kThread; o->manual_reset = true; o->signaled = false; }
+    if (src == ~1ull) {
+      ThreadInfo info;
+      info.tid = tls_guest_tid ? tls_guest_tid : 0x1000;
+      info.host_tid = self_host_tid();
+      info.started = true;
+      std::lock_guard<std::mutex> g(syncs_m());
+      thread_infos()[h] = info;
+    }
+    guest_write(c, out, h);
+    std::fprintf(stderr,
+        "checkpoint duplicate_handle src=0x%llx pseudo=1 out=0x%llx "
+        "tid=%u ret=0x%llx\n",
+        (unsigned long long)src, (unsigned long long)h,
+        guest_current_tid(), (unsigned long long)guest_ret(c));
+    c.gpr[RAX] = 1; return;
+  }
+  auto o = sync_at(src, false);
+  if (!o || !out) {
+    std::fprintf(stderr,
+        "checkpoint duplicate_handle src=0x%llx FAIL tid=%u ret=0x%llx\n",
+        (unsigned long long)src, guest_current_tid(),
+        (unsigned long long)guest_ret(c));
+    set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0; return; }
   uint64_t h = next_handle();
   {
     std::lock_guard<std::mutex> g(syncs_m());
@@ -2125,6 +2238,12 @@ static void s_duplicate_handle(GuestCtx& c) {
       thread_alias()[h] = canon_thread(c.gpr[RDX]);
   }
   guest_write(c, out, h);
+  { static std::atomic<int> logs{0};
+    if (logs.fetch_add(1) < 256)
+      std::fprintf(stderr,
+          "checkpoint duplicate_handle src=0x%llx out=0x%llx tid=%u\n",
+          (unsigned long long)src, (unsigned long long)h,
+          guest_current_tid()); }
   if (options & 1) {  // DUPLICATE_CLOSE_SOURCE
     std::lock_guard<std::mutex> g(syncs_m());
     live_handles().erase(c.gpr[RDX]); syncs().erase(c.gpr[RDX]);

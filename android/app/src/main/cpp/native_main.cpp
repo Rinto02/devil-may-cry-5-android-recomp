@@ -92,6 +92,7 @@ std::string g_private_dir;          // app-private files dir (saves/prepare)
 std::atomic<uint32_t> g_touch_buttons{0};
 // A player-built library (tools/build_app_lib.sh) runs once per process.
 std::atomic<bool> g_app_started{false};
+std::atomic<bool> g_surface_lost_after_start{false};
 
 struct Renderer {
   VkInstance instance = VK_NULL_HANDLE;
@@ -592,7 +593,16 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceCreated(JNIEnv* env,
     // screen is black and the status milestone line + LOG say
     // how far init got. No frame claim.
     g_dxvk_window = window;  // released on surfaceDestroyed
-    if (setup.enabled) {
+    if (g_app_started && g_surface_lost_after_start) {
+      // Two runtime copies: game lib still holds the OLD window;
+      // shell "ready" here was a lie (black screen, START blocked
+      // "already started"). Java restarts the process on this
+      // transition; status says so honestly until then.
+      set_status("surface lost after START: restarting app "
+                 "(game window cannot move to new surface yet)");
+      shell_log("[shell-v1] surface recreated after start+destroy: "
+                "restart required, not ready");
+    } else if (setup.enabled) {
       set_status("DXVK bridge ready (libs+window+backend ok); "
                  "Load libs + START, no frame yet");
     } else {
@@ -633,6 +643,9 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeRunApp(
               game = read(game_dir), log = read(log_path);
   if (!g_dxvk_window)
     return reply("FAIL no DXVK window (needs the DXVK APK, surface visible)");
+  if (g_app_started && g_surface_lost_after_start)
+    return reply("surface lost after START: app restarting, "
+                 "press START again after restart");
   if (g_app_started) return reply("already started; close the app to run again");
   if (!cxx.empty() && !dlopen(cxx.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
     const char* e = dlerror();
@@ -667,13 +680,17 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceChanged(JNIEnv*, jobject,
   g_desired_w = width > 0 ? (uint32_t)width : 0;
   g_desired_h = height > 0 ? (uint32_t)height : 0;
   g_recreate = true;
-  shell_log(fmt("[shell-v1] surface changed %dx%d (swapchain recreate queued)",
-                (int)width, (int)height));
+  shell_log(fmt("[shell-v1] surface changed %dx%d (%s)",
+                (int)width, (int)height,
+                g_dxvk_window ? "DXVK mode: guest size unchanged, "
+                                "no recreate queued"
+                              : "swapchain recreate queued"));
 }
 
 JNIEXPORT void JNICALL
 Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceDestroyed(JNIEnv*, jobject) {
   shell_log("[shell-v1] surface destroyed; joining Vulkan clear thread");
+  if (g_app_started) g_surface_lost_after_start = true;
   dx11_set_host_window(nullptr);
   stop_render_thread();
   release_dxvk_window();

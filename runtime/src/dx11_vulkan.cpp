@@ -1187,6 +1187,40 @@ uint64_t guest_arg(GuestCtx& c, int i) {
 // thread parked -- main in GetMessage (msgq=0), workers on condvar,
 // IO on events. Our transition posted nothing, so a frame loop
 // gated on the resize message never submitted the next frame.
+// Occlusion/stereo status registrations (factory slots 18/19/21/22):
+// stored, never forwarded to host (guest hwnd/msg/event are not host
+// values). Signaled on Present OCCLUDED/failure -- was: event never
+// signaled, window form forwarded to DXVK/SDL which cannot post into
+// the guest queue, so an occlusion waiter parked INFINITE.
+struct StatusReg { uint64_t hwnd = 0; uint32_t msg = 0; uint64_t event = 0; };
+std::mutex g_status_m;
+std::map<uint32_t, StatusReg> g_status_regs;  // cookie -> reg
+uint32_t g_next_status_cookie = 1;
+void signal_status_regs(const char* why) {
+  std::vector<StatusReg> regs;
+  { std::lock_guard<std::mutex> lk(g_status_m);
+    for (auto& kv : g_status_regs) regs.push_back(kv.second); }
+  for (auto& r : regs) {
+    if (r.event) signal_event_handle(r.event);
+    if (r.hwnd && r.msg) post_virtual_message(r.hwnd, r.msg, 1, 0);
+  }
+  if (!regs.empty())
+    std::fprintf(stderr,
+        "checkpoint dxgi status_signal why=%s regs=%zu\n", why, regs.size());
+}
+// Bridge swapchain wrapper state: fake path stored hwnd+desc at
+// +40/+48, bridge path left them zero, so window-message producer
+// fell back to global last hwnd + 1920x1080 guesses (coincidentally
+// right in run_3, wrong for any other window/size).
+void store_swapchain_state(GuestCtx& c, uint64_t wrap, uint64_t hwnd,
+                           uint32_t w, uint32_t h, uint32_t fmt,
+                           uint32_t cnt) {
+  if (hwnd) guest_write(c, wrap + 40, hwnd);
+  if (w) guest_write(c, wrap + 48, w);
+  if (h) guest_write(c, wrap + 52, h);
+  if (fmt) guest_write(c, wrap + 64, fmt);   // desc format @+48+16
+  if (cnt) guest_write(c, wrap + 88, cnt);   // desc count @+48+40
+}
 void post_swapchain_window_message(GuestCtx* c, uint64_t self,
                                    const char* why,
                                    uint32_t arg_w = 0, uint32_t arg_h = 0) {
@@ -1211,7 +1245,39 @@ void post_swapchain_window_message(GuestCtx* c, uint64_t self,
 }
 void bridge_milestone(Kind kind, int slot, uint32_t hr,
                       GuestCtx* c = nullptr, uint64_t self = 0) {
+  if (kind == kSwapChain && (slot == 8 || slot == 22) &&
+      ((int32_t)hr < 0 || hr == 0x087a0001u /*DXGI_STATUS_OCCLUDED*/)) {
+    // Present failure/occlusion is still a producer completion:
+    // release frame-latency waitable + signal occlusion regs, do
+    // not count a present that never reached the screen. Was:
+    // early-return, latency waiter parked INFINITE after
+    // surface-lost/device-removed.
+    if (c && self) { uint64_t ev = 0; guest_read(*c, self + 224, ev);
+      if (ev && !release_semaphore_handle(ev)) signal_event_handle(ev); }
+    signal_status_regs(hr == 0x087a0001u ? "present_occluded"
+                                         : "present_failed");
+    std::fprintf(stderr,
+        "checkpoint dxvk_bridge Present hr=0x%x occluded=%d "
+        "latency_released=1 count_unchanged=%llu\n",
+        hr, hr == 0x087a0001u ? 1 : 0,
+        (unsigned long long)dx11_present_count());
+    return;
+  }
   if ((int32_t)hr < 0) return;
+  if (kind == kSwapChain && slot == 29) {  // SetSourceSize (bridge)
+    if (c && self) {
+      store_swapchain_state(*c, self, 0, (uint32_t)c->gpr[RDX],
+                            (uint32_t)c->gpr[8], 0, 0);
+      post_swapchain_window_message(c, self, "SetSourceSize",
+                                    (uint32_t)c->gpr[RDX],
+                                    (uint32_t)c->gpr[8]);
+    }
+    return;
+  }
+  if (kind == kSwapChain && slot == 31) {  // SetMaximumFrameLatency
+    if (c && self) set_field32(*c, self, 216, (uint32_t)c->gpr[RDX]);
+    return;
+  }
   if (kind == kSwapChain && (slot == 8 || slot == 22)) {
     if (!g_init) dx11_init(nullptr);
     dx11_present();
@@ -1236,6 +1302,10 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
       aw = (uint32_t)c->gpr[8]; ah = (uint32_t)c->gpr[9];
     } else if (c && slot == 14 && c->gpr[RDX]) {
       guest_read(*c, c->gpr[RDX], aw); guest_read(*c, c->gpr[RDX] + 4, ah);
+    }
+    if (c && self) {  // wrapper state tracks guest size/fullscreen
+      if (aw || ah) store_swapchain_state(*c, self, 0, aw, ah, 0, 0);
+      if (slot == 10) set_field32(*c, self, 32, c->gpr[RDX] ? 1 : 0);
     }
     post_swapchain_window_message(c, self,
         slot == 10 ? "SetFullscreenState" :
@@ -1733,6 +1803,8 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     if ((int32_t)hr >= 0 && out) {
       uint64_t wrap = wrap_host(c, kSwapChain, out, 0, 0);
       if (!wrap) { c.gpr[RAX] = kEFail; return true; }
+      store_swapchain_state(c, wrap, g_last_guest_hwnd.load(),
+                            dw, dh, dfmt, dcnt);
       if (!write_out(c, pp, wrap, "composition pp")) {
         c.gpr[RAX] = kEInvalidArg; return true;
       }
@@ -1767,15 +1839,39 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   if ((kind == kDevice && slot == 65) ||
       (kind == kFactory && (slot == 19 || slot == 22 || slot == 30)) ||
       (kind == kAdapter && (slot == 12 || slot == 16))) {
-    // Register*StatusEvent / RegisterDeviceRemovedEvent(event,
-    // cookie*): never forward the guest handle to the host. The
-    // event simply never signals (no device removal / occlusion
-    // change in this runtime), which is the honest state.
-    if (c.gpr[8]) guest_write(c, c.gpr[8], (uint32_t)1);
+    // Register*StatusEvent(event, cookie*): store guest event,
+    // signal on Present occlusion/failure (signal_status_regs).
+    uint32_t cookie;
+    { std::lock_guard<std::mutex> lk(g_status_m);
+      cookie = g_next_status_cookie++;
+      g_status_regs[cookie] = StatusReg{0, 0, c.gpr[RDX]}; }
+    if (c.gpr[8]) guest_write(c, c.gpr[8], cookie);
     std::fprintf(stderr,
         "checkpoint dxvk_bridge RegisterStatusEvent kind=%u slot=%d "
-        "event=0x%llx stored=1\n",
-        kind, slot, (unsigned long long)c.gpr[RDX]);
+        "event=0x%llx cookie=%u stored=1\n",
+        kind, slot, (unsigned long long)c.gpr[RDX], cookie);
+    c.gpr[RAX] = kSOk; return true;
+  }
+  if (kind == kFactory && (slot == 18 || slot == 21)) {
+    // RegisterStereo/OcclusionStatusWindow(hwnd,msg,cookie*): guest
+    // hwnd+msg stored; generic translation forwarded ANativeWindow
+    // + guest msg id to DXVK, which can never post into guest queue.
+    uint32_t cookie;
+    { std::lock_guard<std::mutex> lk(g_status_m);
+      cookie = g_next_status_cookie++;
+      g_status_regs[cookie] = StatusReg{c.gpr[RDX],
+                                        (uint32_t)c.gpr[8], 0}; }
+    if (c.gpr[9]) guest_write(c, c.gpr[9], cookie);
+    std::fprintf(stderr,
+        "checkpoint dxvk_bridge RegisterStatusWindow slot=%d "
+        "hwnd=0x%llx msg=0x%llx cookie=%u stored=1\n",
+        slot, (unsigned long long)c.gpr[RDX],
+        (unsigned long long)c.gpr[8], cookie);
+    c.gpr[RAX] = kSOk; return true;
+  }
+  if (kind == kFactory && (slot == 20 || slot == 23 || slot == 31)) {
+    std::lock_guard<std::mutex> lk(g_status_m);
+    g_status_regs.erase((uint32_t)c.gpr[RDX]);
     c.gpr[RAX] = kSOk; return true;
   }
   if (kind == kSwapChain && slot == 33) {
@@ -2081,6 +2177,21 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
       if (kind == kSwapChain && slot == 9) cs = 5;  // backbuffer Tex2D
       uint64_t wrap = wrap_host(c, wk, out_host, cs, owner);
       if (!wrap) return fail(kEFail, "wrap alloc");
+      if (wk == kSwapChain && kind == kFactory) {
+        // Creation desc -> wrapper hwnd/size (see store_... above).
+        if (slot == 10 && ga[1] && guest_range(c, ga[1], 72)) {
+          uint32_t w=0,h=0,fmt=0,cnt=0; uint64_t gh=0;
+          guest_read(c, ga[1], w); guest_read(c, ga[1]+4, h);
+          guest_read(c, ga[1]+16, fmt); guest_read(c, ga[1]+40, cnt);
+          guest_read(c, ga[1]+48, gh);
+          store_swapchain_state(c, wrap, gh, w, h, fmt, cnt);
+        } else if (slot == 15 && ga[2] && guest_range(c, ga[2], 36)) {
+          uint32_t w=0,h=0,fmt=0,cnt=0;
+          guest_read(c, ga[2], w); guest_read(c, ga[2]+4, h);
+          guest_read(c, ga[2]+8, fmt); guest_read(c, ga[2]+28, cnt);
+          store_swapchain_state(c, wrap, ga[1], w, h, fmt, cnt);
+        }
+      }
       if (kind == kSwapChain && slot == 9)
         set_field32(c, wrap, 224, 1);  // backbuffer mark (RTV check)
       if (wk == kContext) guest_write(c, wrap + 16, self);

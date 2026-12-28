@@ -468,28 +468,19 @@ int main() {
   CHECK(call(K32, "PulseEvent", pev) == 1);
   CHECK(call(K32, "WaitForSingleObject", pev, 0) == 0);
   CHECK(call(K32, "WaitForSingleObject", pev, 0) == 0x102);
-  // Wake before SleepConditionVariableCS: pending token, one wake.
+  // Wake before SleepConditionVariableCS is LOST (Win32): sleep
+  // releases CS + registers waiter atomically under cv lock, so a
+  // pending token only manufactured spurious wakes (flake :395).
   const uint64_t CV4 = 0x7400, CS3 = 0x7500;
   call(K32, "InitializeConditionVariable", CV4);
   call(K32, "InitializeCriticalSection", CS3);
   call(K32, "WakeConditionVariable", CV4);
   call(K32, "EnterCriticalSection", CS3);
-  CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 1);
   CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 0);
   call(K32, "LeaveCriticalSection", CS3);
-  // Pending tokens cap at max(waiters,1): unbounded accumulation
-  // left a token after a double Wake with one waiter, so the next
-  // sleep returned at once instead of timing out (this file:395),
-  // and the device stall was unchanged by accumulation.
   for (int i = 0; i < 5; i++) call(K32, "WakeConditionVariable", CV4);
-  call(K32, "EnterCriticalSection", CS3);
-  CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 1);
-  CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 0);
-  call(K32, "LeaveCriticalSection", CS3);
-  call(K32, "WakeConditionVariable", CV4);
   call(K32, "WakeAllConditionVariable", CV4);
   call(K32, "EnterCriticalSection", CS3);
-  CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 1);
   CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 0);
   call(K32, "LeaveCriticalSection", CS3);
   // PulseEvent tokens accumulate the same way.

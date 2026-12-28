@@ -2919,7 +2919,7 @@ void s_set_app_type(GuestCtx& c) { g_app_type = (int)c.gpr[RCX]; c.gpr[RAX] = 0;
 
 // ---- CONCRT concurrent_queue base ----
 struct ConcQueue {
-  uint64_t elem_size = 8;
+  uint64_t elem_size = 8; uint64_t pushes = 0, pops = 0;
   std::deque<std::vector<uint8_t>> items;
   std::mutex m;
 };
@@ -2953,16 +2953,40 @@ void s_conc_push(GuestCtx& c) {  // (this, const void* item)
   if (guest_range(c, c.gpr[RDX], item.size()))
     std::memcpy(item.data(), c.mem + c.gpr[RDX], item.size());
   q->items.push_back(std::move(item));
+  // Discriminator: job queue depth/push/pop identity was invisible
+  // in the waiter26 stall (scheduler stopped posting vs queue lost).
+  if (++q->pushes <= 64 || q->pushes % 1000 == 0)
+    std::fprintf(stderr,
+        "checkpoint conc_queue push this=0x%llx elem=%llu depth=%zu "
+        "pushes=%llu tid=%u\n",
+        (unsigned long long)c.gpr[RCX],
+        (unsigned long long)q->elem_size, q->items.size(),
+        (unsigned long long)q->pushes, guest_current_tid());
   c.gpr[RAX] = 0;
 }
 void s_conc_pop(GuestCtx& c) {  // (this, void* out) -> bool
   auto q = conc_at(c.gpr[RCX]);
   std::lock_guard<std::mutex> g(q->m);
-  if (q->items.empty()) { c.gpr[RAX] = 0; return; }
+  if (q->items.empty()) {
+    static std::atomic<int> empty_logs{0};
+    if (empty_logs.fetch_add(1) < 64)
+      std::fprintf(stderr,
+          "checkpoint conc_queue pop_empty this=0x%llx pushes=%llu "
+          "pops=%llu tid=%u\n",
+          (unsigned long long)c.gpr[RCX],
+          (unsigned long long)q->pushes,
+          (unsigned long long)q->pops, guest_current_tid());
+    c.gpr[RAX] = 0; return; }
   auto item = q->items.front();
   q->items.pop_front();
   if (guest_range(c, c.gpr[RDX], item.size()))
     std::memcpy(c.mem + c.gpr[RDX], item.data(), item.size());
+  if (++q->pops <= 64 || q->pops % 1000 == 0)
+    std::fprintf(stderr,
+        "checkpoint conc_queue pop this=0x%llx depth=%zu pops=%llu "
+        "tid=%u\n",
+        (unsigned long long)c.gpr[RCX], q->items.size(),
+        (unsigned long long)q->pops, guest_current_tid());
   c.gpr[RAX] = 1;
 }
 void s_conc_empty(GuestCtx& c) {
@@ -2973,6 +2997,12 @@ void s_conc_empty(GuestCtx& c) {
 void s_conc_finish_clear(GuestCtx& c) {
   auto q = conc_at(c.gpr[RCX]);
   std::lock_guard<std::mutex> g(q->m);
+  std::fprintf(stderr,
+      "checkpoint conc_queue finish_clear this=0x%llx depth=%zu "
+      "pushes=%llu pops=%llu tid=%u\n",
+      (unsigned long long)c.gpr[RCX], q->items.size(),
+      (unsigned long long)q->pushes, (unsigned long long)q->pops,
+      guest_current_tid());
   q->items.clear();
   c.gpr[RAX] = 0;
 }

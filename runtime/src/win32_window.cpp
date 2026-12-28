@@ -82,7 +82,7 @@ std::map<std::pair<uint64_t,uint64_t>, TimerInfo> g_timers;  // (hwnd,id)
 // execution inverted the deadlock: WndProc ran on the worker and
 // blocked on a producer only main could run, while main parked in
 // GetMessage for a message that never entered any queue (msgq=0).
-struct SentMessage { VirtualMessage m; uint64_t result = 0; bool done = false; };
+struct SentMessage { VirtualMessage m; uint64_t result = 0; bool done = false; bool failed = false; };
 std::unordered_map<uint32_t, std::deque<std::shared_ptr<SentMessage>>> g_sent;
 uint64_t g_timer_gen = 0, g_next_timer_id = 0x10000;
 std::atomic<uint64_t> g_pump_post{0}, g_pump_get{0}, g_pump_dispatch{0},
@@ -98,7 +98,7 @@ int32_t g_cursor_show = 0;
 uint64_t g_capture = 0, g_active = 0, g_foreground = 0;
 bool g_clip = false; int32_t g_clip_rect[4] = {0,0,0,0};
 uint8_t g_key_down[256] = {}; uint8_t g_key_toggled[256] = {};
-struct Hook { uint64_t proc = 0; int32_t id = 0; };
+struct Hook { uint64_t proc = 0; int32_t id = 0; uint32_t thread = 0; };
 std::unordered_map<uint64_t, Hook> g_hooks;
 uint64_t g_next_hook = 0x71000000ull;
 constexpr uint64_t kDesktop = 0x7000ffffull;
@@ -296,7 +296,32 @@ uint64_t call_window_proc(GuestCtx& c, uint64_t proc, const VirtualMessage& m) {
   c.gpr[RAX] = result;
   return result;
 }
-bool enqueue_to(uint32_t tid, const VirtualMessage& m) {
+// WH_GETMESSAGE (3) hooks are a producer: the guest installs one and
+// its callback can post/signal the next stage. Stored-but-never-called
+// hooks (audit 2026-12-28) silently removed that producer. Called on
+// every Get/Peek retrieval, HC_ACTION, wParam=PM_REMOVE/NOREMOVE.
+void dispatch_getmessage_hooks(GuestCtx& c, uint64_t msg_ptr, bool remove) {
+  std::vector<uint64_t> procs;
+  { std::lock_guard<std::mutex> lock(g_mutex);
+    for (auto& kv : g_hooks)
+      if (kv.second.id == 3 &&
+          (!kv.second.thread || kv.second.thread == guest_current_tid()))
+        procs.push_back(kv.second.proc); }
+  for (uint64_t proc : procs) {
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1) < 16)
+      std::fprintf(stderr,
+          "checkpoint hook_dispatch id=3 proc=0x%llx tid=%u remove=%d\n",
+          (unsigned long long)proc, guest_current_tid(), remove ? 1 : 0);
+    call_window_proc(c, proc,
+                     VirtualMessage{0, 0, remove ? 1ull : 0ull, msg_ptr});
+  }
+}
+bool enqueue_to(uint32_t tid, const VirtualMessage& m_in) {
+  VirtualMessage m = m_in;
+  if (!m.time)  // MSG.time was always 0: guest frame pacing reads it
+    m.time = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     auto& q = g_queues[tid];
@@ -693,6 +718,9 @@ void s_post_message(GuestCtx& c) {
 void s_post_thread_message(GuestCtx& c) {
   uint32_t tid = (uint32_t)c.gpr[RCX];
   if (!tid || !guest_tid_known(tid)) {
+    std::fprintf(stderr,
+        "checkpoint pump post_thread_fail tid=%u msg=0x%x caller=%u\n",
+        tid, (uint32_t)c.gpr[RDX], guest_current_tid());
     set_last_error(1444); c.gpr[RAX] = 0; return; }
   if (!enqueue_to(tid, VirtualMessage{0, static_cast<uint32_t>(c.gpr[RDX]), c.gpr[8], c.gpr[9]})) {
     set_last_error(1816); c.gpr[RAX] = 0; return; }
@@ -729,6 +757,8 @@ void s_peek_message(GuestCtx& c) {
     }
   }  // guest_write probes/maps + may log: never under g_mutex
   c.gpr[RAX] = write_message(c, c.gpr[RCX], message) ? 1 : 0;
+  if (c.gpr[RAX]) { dispatch_getmessage_hooks(c, c.gpr[RCX], (flags & PM_REMOVE) != 0);
+                    c.gpr[RAX] = 1; }  // hook result must not clobber BOOL
 }
 void s_get_message(GuestCtx& c) {
   const uint64_t min_value = c.gpr[8];
@@ -785,13 +815,35 @@ void s_get_message(GuestCtx& c) {
     c.gpr[RAX] = static_cast<uint64_t>(-1);
   } else {
     c.gpr[RAX] = message.message == WM_QUIT ? 0 : 1;
+    { uint64_t keep = c.gpr[RAX];
+      dispatch_getmessage_hooks(c, c.gpr[RCX], true);
+      c.gpr[RAX] = keep; }
   }
 }
 void s_post_quit_message(GuestCtx& c) { milestone_note("quit_post"); shutdown_trace("PostQuitMessage","",(int64_t)c.gpr[RCX]);
   enqueue_to(guest_current_tid(), VirtualMessage{0, WM_QUIT, c.gpr[RCX], 0});
   c.gpr[RAX] = 0;
 }
-void s_translate_message(GuestCtx& c) { c.gpr[RAX] = 1; }
+void s_translate_message(GuestCtx& c) {
+  // WM_KEYDOWN -> WM_CHAR for printable VKs (was: always 1, no char
+  // ever produced; a text/console wait gated on WM_CHAR parked).
+  VirtualMessage m;
+  c.gpr[RAX] = 1;
+  if (!read_message(c, c.gpr[RCX], m)) { c.gpr[RAX] = 0; return; }
+  if (m.message == WM_KEYDOWN) {
+    uint64_t vk = m.wparam;
+    bool printable = (vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9') ||
+                     vk == 0x20 || vk == 0x0d || vk == 0x08 || vk == 0x09;
+    if (printable) {
+      bool shift = false;
+      { std::lock_guard<std::mutex> lock(g_mutex);
+        shift = g_key_down[0x10] != 0; }
+      uint64_t ch = vk;
+      if (vk >= 'A' && vk <= 'Z' && !shift) ch = vk + 32;
+      enqueue(VirtualMessage{m.hwnd, 0x0102 /*WM_CHAR*/, ch, m.lparam});
+    }
+  }
+}
 void s_dispatch_message(GuestCtx& c) {
   VirtualMessage message;
   if (!read_message(c, c.gpr[RCX], message)) { c.gpr[RAX] = 0; return; }
@@ -933,12 +985,15 @@ void s_get_update_rect(GuestCtx& c) {  // (hwnd,rect,erase)
 }
 void s_wait_message(GuestCtx& c) {
   const uint32_t tid=guest_current_tid();
+  uint64_t tok = diag_wait_begin("WaitMessage", 0, 0xffffffffu,
+                                 guest_ret_addr(c));
   { std::unique_lock<std::mutex> lock(g_mutex);
     g_message_cv.wait(lock,[&]{
       VirtualMessage synth;
       return sent_pending_locked(tid) || queue_has(tid,0,0,0) ||
              synth_paint_locked(tid,0,0,0,synth); }); }
   process_sent_messages(c);
+  diag_wait_end(tok, "message");
   c.gpr[RAX]=1;
 }
 void s_msg_wait(GuestCtx& c) {  // (count,handles,waitAll,timeout,mask)
@@ -1027,8 +1082,20 @@ void s_send_message(GuestCtx& c) {
     { std::lock_guard<std::mutex> lock(g_mutex);
       g_sent[owner].push_back(sm); }
     g_message_cv.notify_all();
-    std::unique_lock<std::mutex> lock(g_mutex);
-    g_message_cv.wait(lock, [&] { return sm->done; });
+    // Sender must pump sent messages addressed to itself while
+    // waiting (Win32 deadlock avoidance): two threads SendMessage-ing
+    // each other parked forever, invisibly (no diag waiter).
+    uint64_t tok = diag_wait_begin("SendMessage", c.gpr[RCX],
+                                   0xffffffffu, guest_ret_addr(c));
+    for (;;) {
+      { std::unique_lock<std::mutex> lock(g_mutex);
+        if (g_message_cv.wait_for(lock, std::chrono::milliseconds(5),
+                                  [&] { return sm->done; }))
+          break; }
+      process_sent_messages(c);
+    }
+    diag_wait_end(tok, sm->failed ? "owner_exit" : "done");
+    if (sm->failed) set_last_error(1400);
     c.gpr[RAX] = sm->result;
     return;
   }
@@ -1520,9 +1587,21 @@ void s_active(GuestCtx& c) {
   std::lock_guard<std::mutex> lock(g_mutex); c.gpr[RAX] = g_active;
 }
 void s_set_active(GuestCtx& c) {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  if (!g_windows.count(c.gpr[RCX])) { c.gpr[RAX] = 0; return; }
-  c.gpr[RAX] = g_active; g_active = g_foreground = c.gpr[RCX];
+  uint64_t prev = 0; bool known = false, was_active = false;
+  { std::lock_guard<std::mutex> lock(g_mutex);
+    known = g_windows.count(c.gpr[RCX]) != 0;
+    prev = g_active; was_active = g_active == c.gpr[RCX]; }
+  std::fprintf(stderr,
+      "checkpoint window SetActiveWindow hwnd=0x%llx prev=0x%llx "
+      "caller_tid=%u ret=0x%llx\n",
+      (unsigned long long)c.gpr[RCX], (unsigned long long)prev,
+      guest_current_tid(), (unsigned long long)guest_ret_addr(c));
+  if (!known) { c.gpr[RAX] = 0; return; }
+  c.gpr[RAX] = prev;
+  // Re-activation is a message producer (WM_ACTIVATEAPP/ACTIVATE/
+  // SETFOCUS): state-only set left a resumed engine parked in
+  // GetMessage for a message that never came.
+  if (!was_active) activate_window(c.gpr[RCX]);
 }
 void s_parent(GuestCtx& c) {
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -1577,9 +1656,17 @@ void s_message_box(GuestCtx& c) {  // no UI yet: honest failure, log text
   set_last_error(87); c.gpr[RAX] = 0;
 }
 void s_set_hook(GuestCtx& c) {  // (id,proc,instance,thread)
-  std::lock_guard<std::mutex> lock(g_mutex);
-  uint64_t h = g_next_hook += 0x10;
-  g_hooks[h] = Hook{c.gpr[RDX], (int32_t)c.gpr[RCX]};
+  uint64_t h;
+  { std::lock_guard<std::mutex> lock(g_mutex);
+    h = g_next_hook += 0x10;
+    g_hooks[h] = Hook{c.gpr[RDX], (int32_t)c.gpr[RCX],
+                      (uint32_t)c.gpr[9]}; }
+  std::fprintf(stderr,
+      "checkpoint hook_set id=%d proc=0x%llx thread=%llu caller_tid=%u "
+      "ret=0x%llx handle=0x%llx\n",
+      (int32_t)c.gpr[RCX], (unsigned long long)c.gpr[RDX],
+      (unsigned long long)c.gpr[9], guest_current_tid(),
+      (unsigned long long)guest_ret_addr(c), (unsigned long long)h);
   c.gpr[RAX] = h;
 }
 void s_unhook(GuestCtx& c) {
@@ -1704,6 +1791,13 @@ void window_thread_exit(uint32_t tid) {
       }), qq.end());
     }
     diag_msgq(queue_depth_locked());
+    // Fail sent messages waiting on this dead owner: sender parked
+    // INFINITE on sm->done with no producer left.
+    auto sit = g_sent.find(tid);
+    if (sit != g_sent.end()) {
+      for (auto& sm : sit->second) { sm->done = true; sm->failed = true; }
+      g_sent.erase(sit);
+    }
   }
   g_message_cv.notify_all();
   if (windows || timers || queued)
