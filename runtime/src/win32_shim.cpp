@@ -386,6 +386,11 @@ struct SyncObj {
   bool cs_owned = false; std::thread::id cs_owner{}; int cs_recursion = 0;
   // ConditionVariable wake tokens: a wake with no waiter is lost, as Win32.
   int cv_waiters = 0; int cv_tokens = 0;
+  // Producer identity (waiter26 stall): who created this handle and
+  // how often it was signaled, so a heartbeat waiter line can be
+  // matched to its creation site + last producer in the same log.
+  uint64_t created_ret = 0; uint32_t created_tid = 0;
+  uint64_t signal_count = 0;
 };
 static std::unordered_map<uint64_t, std::shared_ptr<SyncObj>>& syncs() {
   static std::unordered_map<uint64_t, std::shared_ptr<SyncObj>> m; return m;
@@ -455,7 +460,13 @@ static void create_event_impl(GuestCtx& c, bool manual, bool initial,
   {
     std::lock_guard<std::mutex> g(o->m);
     o->kind = kEvent; o->manual_reset = manual; o->signaled = initial;
+    o->created_ret = guest_ret(c); o->created_tid = guest_current_tid();
   }
+  std::fprintf(stderr,
+      "checkpoint sync_create kind=event handle=0x%llx manual=%d "
+      "initial=%d ret=0x%llx tid=%u\n",
+      (unsigned long long)h, manual ? 1 : 0, initial ? 1 : 0,
+      (unsigned long long)o->created_ret, o->created_tid);
   named_store(key, h);
   diag_wait_event(manual ? "CreateEventManual" : "CreateEventAuto", h,
                   initial ? "signaled" : "nonsignaled");
@@ -478,16 +489,22 @@ static std::atomic<int> g_signal_log{0};
 bool signal_event_impl(uint64_t handle) {
   auto o = sync_at(handle, false);
   if (!o) return false;
+  uint64_t handle_signals;
   { std::lock_guard<std::mutex> g(o->m);
     if (o->kind != kEvent && o->kind != kGeneric) return false;
-    o->signaled = true; }
+    o->signaled = true; handle_signals = ++o->signal_count; }
   o->cv.notify_all();
   diag_wait_event("SetEvent", handle, "signaled");
   { int n = g_signal_log.fetch_add(1) + 1;
-    if (n <= 64 || n % 10000 == 0)
+    // Cap was 64 then every 10000th: the LAST producer signal
+    // before the waiter26 stall was invisible. Per-handle count +
+    // every 1000th keeps the tail naming who signaled last.
+    if (n <= 128 || n % 1000 == 0)
       std::fprintf(stderr,
-          "checkpoint signal_event handle=0x%llx count=%d\n",
-          (unsigned long long)handle, n); }
+          "checkpoint signal_event handle=0x%llx count=%d "
+          "handle_signals=%llu\n",
+          (unsigned long long)handle, n,
+          (unsigned long long)handle_signals); }
   return true;
 }
 static void s_set_event(GuestCtx& c) {
@@ -510,13 +527,19 @@ static void s_pulse_event(GuestCtx& c) {
   if (o) { std::lock_guard<std::mutex> g(o->m);
     if (o->kind == kEvent || o->kind == kGeneric) {
       // Wake current waiters: all for manual-reset, one for auto.
-      // Keep one pending token when nobody is waiting yet: our
+      // Keep pending tokens when nobody is waiting yet: our
       // scheduler timing lets Pulse land between the guest's queue
       // check and its Wait (lost wakeup -> Sleep(0) spin, presents=3
-      // stall 2026-12-28). A stale token only causes one spurious
-      // wake; the guest rechecks its queue.
-      o->pulse_tokens = o->manual_reset
+      // stall 2026-12-28). Tokens must ACCUMULATE, not overwrite:
+      // device 2026-12-28 waiter26 run had 10 condvar workers and
+      // every producer parked -- N wakes landing before the workers
+      // slept collapsed to 1 token, so N-1 jobs had no woken worker
+      // and the completion flag the pollers waited on never set.
+      // A stale token only causes one spurious wake; the guest
+      // rechecks its queue. Cap bounds a wake storm's spurious tail.
+      o->pulse_tokens += o->manual_reset
           ? (o->waiters ? o->waiters : 1) : 1;
+      if (o->pulse_tokens > 1024) o->pulse_tokens = 1024;
       ok = true; } }
   if (o) o->cv.notify_all();
   if (!ok) set_last_error(kErrInvalidHandle);
@@ -604,7 +627,13 @@ static void create_sem_impl(GuestCtx& c, long initial, long maximum,
   }
   uint64_t h = next_handle(); auto o = sync_at(h);
   { std::lock_guard<std::mutex> g(o->m);
-    o->kind = kSemaphore; o->count = initial; o->sem_max = maximum; }
+    o->kind = kSemaphore; o->count = initial; o->sem_max = maximum;
+    o->created_ret = guest_ret(c); o->created_tid = guest_current_tid(); }
+  std::fprintf(stderr,
+      "checkpoint sync_create kind=semaphore handle=0x%llx initial=%ld "
+      "max=%ld ret=0x%llx tid=%u\n",
+      (unsigned long long)h, initial, maximum,
+      (unsigned long long)o->created_ret, o->created_tid);
   named_store(key, h);
   diag_wait_event("CreateSemaphore", h, "created");
   c.gpr[RAX] = h;
@@ -633,6 +662,7 @@ static void create_mutex_impl(GuestCtx& c, bool initial_owner,
   uint64_t h = next_handle(); auto o = sync_at(h);
   { std::lock_guard<std::mutex> g(o->m);
     o->kind = kMutex;
+    o->created_ret = guest_ret(c); o->created_tid = guest_current_tid();
     if (initial_owner) {
       o->mutex_owner = std::this_thread::get_id(); o->mutex_recursion = 1;
     } }
@@ -1509,24 +1539,50 @@ static void s_condvar_init(GuestCtx& c) {
 }
 static void s_condvar_wake(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX]);
+  int tokens, waiters;
   {
     std::lock_guard<std::mutex> g(o->m);
-    // One pending token even with no waiter yet (lost-wakeup guard,
-    // same presents=3 stall reasoning as PulseEvent above).
-    if (o->cv_tokens < (o->cv_waiters ? o->cv_waiters : 1)) o->cv_tokens++;
+    // Pending tokens accumulate even with no waiter yet
+    // (lost-wakeup guard, same presents=3 stall reasoning as
+    // PulseEvent above). The old cap -- tokens < max(waiters,1) --
+    // collapsed N job-enqueue wakes landing before the workers
+    // slept into a single token: one worker woke, took one job,
+    // the rest stayed parked with jobs queued (device 2026-12-28
+    // waiter26: 10 SleepConditionVariableCS workers parked, every
+    // producer parked, presents=3). Each wake is one job, so each
+    // wake is one token, capped only against a wake storm.
+    if (o->cv_tokens < 1024) o->cv_tokens++;
+    tokens = o->cv_tokens; waiters = o->cv_waiters;
   }
   o->cv.notify_one();
   diag_wait_event("WakeConditionVariable", c.gpr[RCX], "wake");
+  static std::atomic<int> wake_logs{0};
+  int n = wake_logs.fetch_add(1) + 1;
+  if (n <= 64 || n % 1000 == 0)
+    std::fprintf(stderr,
+        "checkpoint condvar_wake cv=0x%llx tokens=%d waiters=%d count=%d\n",
+        (unsigned long long)c.gpr[RCX], tokens, waiters, n);
   c.gpr[RAX] = 0;
 }
 static void s_condvar_wake_all(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX]);
+  int tokens, waiters;
   {
     std::lock_guard<std::mutex> g(o->m);
-    o->cv_tokens = o->cv_waiters ? o->cv_waiters : 1;
+    // Accumulate, never overwrite: WakeAll used to reset tokens to
+    // the current waiter count, discarding pending job wakes.
+    o->cv_tokens += o->cv_waiters ? o->cv_waiters : 1;
+    if (o->cv_tokens > 1024) o->cv_tokens = 1024;
+    tokens = o->cv_tokens; waiters = o->cv_waiters;
   }
   o->cv.notify_all();
   diag_wait_event("WakeAllConditionVariable", c.gpr[RCX], "wake_all");
+  static std::atomic<int> wake_all_logs{0};
+  int n = wake_all_logs.fetch_add(1) + 1;
+  if (n <= 64 || n % 1000 == 0)
+    std::fprintf(stderr,
+        "checkpoint condvar_wake_all cv=0x%llx tokens=%d waiters=%d count=%d\n",
+        (unsigned long long)c.gpr[RCX], tokens, waiters, n);
   c.gpr[RAX] = 0;
 }
 static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)

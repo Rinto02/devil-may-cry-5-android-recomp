@@ -5,6 +5,7 @@
 #include "dmc5rt/guest.h"
 #include "dmc5rt/log.h"
 #include "dmc5rt/win32_shim.h"
+#include "dmc5rt/window.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1179,6 +1180,28 @@ uint64_t guest_arg(GuestCtx& c, int i) {
   guest_read(c, c.gpr[RSP] + 0x28 + (uint64_t)(i - 3) * 8, v);
   return v;
 }
+// Fullscreen/resize transitions are window-message producers on
+// Windows: DXGI mode change delivers WM_SIZE + WM_DISPLAYCHANGE to
+// the window thread. Device 2026-12-28 waiter26: guest called
+// SetFullscreenState(1) + ResizeTarget after Present, then every
+// thread parked -- main in GetMessage (msgq=0), workers on condvar,
+// IO on events. Our transition posted nothing, so a frame loop
+// gated on the resize message never submitted the next frame.
+void post_swapchain_window_message(GuestCtx* c, uint64_t self,
+                                   const char* why) {
+  uint32_t w = 0, h = 0;
+  if (c && self) { guest_read(*c, self + 48, w); guest_read(*c, self + 52, h); }
+  if (!w) w = 1920;
+  if (!h) h = 1080;
+  uint64_t hwnd = g_last_guest_hwnd.load();
+  uint64_t lp = (uint64_t)(uint16_t)w | ((uint64_t)(uint16_t)h << 16);
+  bool a = post_virtual_message(hwnd, WM_SIZE, 0, lp);
+  bool b = post_virtual_message(hwnd, 0x007e /*WM_DISPLAYCHANGE*/, 32, lp);
+  std::fprintf(stderr,
+      "checkpoint dxgi window_message why=%s hwnd=0x%llx size=%ux%u "
+      "posted=%d\n",
+      why, (unsigned long long)hwnd, w, h, (a && b) ? 1 : 0);
+}
 void bridge_milestone(Kind kind, int slot, uint32_t hr,
                       GuestCtx* c = nullptr, uint64_t self = 0) {
   if ((int32_t)hr < 0) return;
@@ -1195,6 +1218,12 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
     if (dx11_present_count() <= 3 || dx11_present_count() % 60 == 0)
       std::fprintf(stderr, "checkpoint dxvk_bridge Present count=%llu\n",
                    (unsigned long long)dx11_present_count());
+  } else if (kind == kSwapChain &&
+             (slot == 10 || slot == 13 || slot == 14)) {
+    // SetFullscreenState / ResizeBuffers / ResizeTarget (bridge).
+    post_swapchain_window_message(c, self,
+        slot == 10 ? "SetFullscreenState" :
+        slot == 13 ? "ResizeBuffers" : "ResizeTarget");
   } else if (kind == kSwapChain && slot == 9) {
     milestone_note("getbuffer");
   } else if (kind == kFactory &&
@@ -2513,6 +2542,8 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
       }
       if (slot >= 19 && slot <= 28) { c.gpr[RAX] = kSOk; return; }
       if (slot == 10) { set_field32(c, self, 32, c.gpr[RDX] ? 1 : 0);
+                         post_swapchain_window_message(
+                             &c, self, "SetFullscreenState");
                          c.gpr[RAX] = kSOk; return; }
       if (slot == 11) {
         if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], field32(c, self, 32));
@@ -2527,9 +2558,12 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
       if (slot == 13) {  // ResizeBuffers(count,w,h,format,flags)
         if (c.gpr[8]) guest_write(c, self + 48, (uint32_t)c.gpr[8]);
         if (c.gpr[9]) guest_write(c, self + 52, (uint32_t)c.gpr[9]);
+        post_swapchain_window_message(&c, self, "ResizeBuffers");
         c.gpr[RAX] = kSOk; return;
       }
-      if (slot == 14) { c.gpr[RAX] = kSOk; return; }  // ResizeTarget
+      if (slot == 14) {  // ResizeTarget
+        post_swapchain_window_message(&c, self, "ResizeTarget");
+        c.gpr[RAX] = kSOk; return; }
       if (slot == 15) {  // GetContainingOutput: the one display
         if (!c.gpr[RDX]) { c.gpr[RAX] = kEInvalidArg; return; }
         uint64_t out = make_object(c, kOutput);

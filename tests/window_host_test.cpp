@@ -87,6 +87,20 @@ int main() {
   assert(send); send(c); assert(c.gpr[RAX] == 0x12345678);
   assert(g_seen_message == 0x000f && g_seen_wparam == 7 && g_seen_lparam == 8);
 
+  // DXGI fullscreen/resize producer: WM_SIZE posted through
+  // post_virtual_message reaches the window owner's queue
+  // (waiter26: main parked in GetMessage, msgq=0, after
+  // SetFullscreenState+ResizeTarget posted nothing).
+  assert(post_virtual_message(hwnd, WM_SIZE, 0,
+                              1920 | (1080ull << 16)));
+  c.gpr[RSP] = 0x8000; put_stack_arg(c, 0x28, PM_REMOVE);
+  c.gpr[RCX] = 0x4000; c.gpr[RDX] = hwnd; c.gpr[8] = 0; c.gpr[9] = 0;
+  peek(c); assert(c.gpr[RAX] == 1);
+  uint32_t msg_id = 0; uint64_t msg_lp = 0;
+  assert(guest_read(c, 0x4000 + 8, msg_id) && msg_id == WM_SIZE);
+  assert(guest_read(c, 0x4000 + 24, msg_lp) &&
+         msg_lp == (1920 | (1080ull << 16)));
+
   // GetMessage removes a queued WM_QUIT and returns zero.
   auto post_quit = find_shim("user32.dll", "PostQuitMessage");
   assert(post_quit); c.gpr[RCX] = 17; post_quit(c);

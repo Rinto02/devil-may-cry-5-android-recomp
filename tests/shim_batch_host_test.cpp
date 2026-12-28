@@ -477,6 +477,29 @@ int main() {
   CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 1);
   CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 0);
   call(K32, "LeaveCriticalSection", CS3);
+  // N wakes before any waiter = N pending job wakes, not 1
+  // (waiter26 stall: token cap collapsed job-enqueue wakes, one
+  // worker woke and the rest parked with jobs queued).
+  for (int i = 0; i < 5; i++) call(K32, "WakeConditionVariable", CV4);
+  call(K32, "EnterCriticalSection", CS3);
+  for (int i = 0; i < 5; i++)
+    CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 1);
+  CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 0);
+  call(K32, "LeaveCriticalSection", CS3);
+  // WakeAll must not discard pending tokens either.
+  call(K32, "WakeConditionVariable", CV4);
+  call(K32, "WakeConditionVariable", CV4);
+  call(K32, "WakeAllConditionVariable", CV4);  // +1, total 3
+  call(K32, "EnterCriticalSection", CS3);
+  for (int i = 0; i < 3; i++)
+    CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 1);
+  CHECK(call(K32, "SleepConditionVariableCS", CV4, CS3, 20) == 0);
+  call(K32, "LeaveCriticalSection", CS3);
+  // PulseEvent tokens accumulate the same way.
+  for (int i = 0; i < 3; i++) CHECK(call(K32, "PulseEvent", pev) == 1);
+  for (int i = 0; i < 3; i++)
+    CHECK(call(K32, "WaitForSingleObject", pev, 0) == 0);
+  CHECK(call(K32, "WaitForSingleObject", pev, 0) == 0x102);
   // APC: queued to current thread runs in alertable SleepEx.
   static std::atomic<uint64_t> apc_got{0};
   register_guest_fn(0x777000, [](GuestCtx& c) { apc_got = c.gpr[RCX]; });

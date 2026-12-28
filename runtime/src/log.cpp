@@ -12,6 +12,7 @@
 #include <cctype>
 #include "dmc5rt/guest.h"
 #include "dmc5rt/dx11_vulkan.h"
+#include "dmc5rt/win32_shim.h"
 #include <csignal>
 #include <unistd.h>
 #include <sys/syscall.h>
@@ -37,6 +38,7 @@ std::atomic<uint64_t> g_read_ops{0}, g_read_bytes{0}, g_write_ops{0},
 std::atomic<int> g_threads{0};
 struct Waiter { const char* what; uint64_t handle; uint32_t timeout_ms;
                 uint64_t dispatch; uint64_t tid; uint64_t tok; bool used;
+                uint32_t guest_tid;
                 uint64_t ret;  // guest return address of the wait call
                 std::chrono::steady_clock::time_point since; };
 std::mutex g_wait_m;
@@ -82,7 +84,8 @@ uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t ms,
     if (w.used) continue;
     w = {what, handle, ms,
          recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0,
-         host_tid(), tok, true, ret_addr, std::chrono::steady_clock::now()};
+         host_tid(), tok, true, guest_current_tid(), ret_addr,
+         std::chrono::steady_clock::now()};
     return tok;
   }
   g_waiters_dropped++;
@@ -534,11 +537,11 @@ void diag_start_heartbeat() {
               std::chrono::steady_clock::now() - w.since).count();
           std::fprintf(stderr,
               "checkpoint heartbeat waiter what=%s handle=0x%llx timeout=%u "
-              "age=%llds dispatch_at_wait=%llu ret=0x%llx\n",
+              "age=%llds dispatch_at_wait=%llu ret=0x%llx guest_tid=%u\n",
               w.what,
               (unsigned long long)w.handle, w.timeout_ms,
               (long long)age, (unsigned long long)w.dispatch,
-              (unsigned long long)w.ret);
+              (unsigned long long)w.ret, w.guest_tid);
         }
         for (auto& e : g_inflight) {
           if (!e.used) continue;
