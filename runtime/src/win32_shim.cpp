@@ -141,19 +141,26 @@ static void s_sleep(GuestCtx& c) {
     // Burst cap: >2048 Sleep(0) inside 50ms = flag poll, park 1ms
     // per poll (1000 polls/s is plenty for a loading flag); a poll
     // sustained >2s parks 4ms. Short bursts keep pure yield.
-    static thread_local auto win_start = std::chrono::steady_clock::now();
-    static thread_local uint64_t win_spins = 0;
+    // Window-reset bug in the first burst cap: after parking began,
+    // the 50ms window expired, win_spins reset, and the next 2048
+    // polls yielded unparked -- device still saw ~117k Sleep(0)/s
+    // per spinner. Sustained-poll state now only resets after a
+    // real >100ms gap between Sleep(0) calls, so once a flag poll
+    // is proven sustained every poll parks (1ms, 4ms after 2s).
+    static thread_local auto last_spin = std::chrono::steady_clock::now();
     static thread_local auto poll_since = std::chrono::steady_clock::now();
+    static thread_local uint64_t burst_spins = 0;
     auto now = std::chrono::steady_clock::now();
-    if (now - win_start > std::chrono::milliseconds(50)) {
-      if (win_spins <= 2048) poll_since = now;
-      win_start = now; win_spins = 0;
+    if (now - last_spin > std::chrono::milliseconds(100)) {
+      burst_spins = 0; poll_since = now;
     }
-    if (++win_spins > 2048) {
+    last_spin = now;
+    if (++burst_spins > 2048) {
       auto park = now - poll_since > std::chrono::seconds(2)
                       ? std::chrono::milliseconds(4)
                       : std::chrono::milliseconds(1);
       std::this_thread::sleep_for(park);
+      last_spin = std::chrono::steady_clock::now();
     } else {
       std::this_thread::yield();
     }
@@ -706,14 +713,22 @@ static void s_srw_init(GuestCtx& c) {
   c.gpr[RAX] = 0;
 }
 static bool srw_acquire(const std::shared_ptr<SyncObj>& o, bool shared,
-                        bool try_only, uint64_t addr) {
-  uint64_t tok = try_only ? 0 : diag_wait_begin(
-      shared ? "AcquireSRWLockShared" : "AcquireSRWLockExclusive",
-      addr, 0xffffffffu);
+                        bool try_only, uint64_t addr, uint64_t ret = 0) {
   std::unique_lock<std::mutex> lk(o->m);
   auto can = [&] { return shared ? (!o->srw_writer && !o->srw_writer_waiters)
                                  : (!o->srw_writer && !o->srw_readers); };
   if (try_only && !can()) return false;
+  // Register only when actually contended: registering every
+  // uncontended SRW acquire churned the waiter registry and evicted
+  // real long waiters (presents stall evidence bug).
+  uint64_t tok = 0;
+  if (!try_only && !can()) {
+    lk.unlock();
+    tok = diag_wait_begin(
+        shared ? "AcquireSRWLockShared" : "AcquireSRWLockExclusive",
+        addr, 0xffffffffu, ret);
+    lk.lock();
+  }
   if (!shared && !can()) {
     o->srw_writer_waiters++;
     o->cv.wait(lk, can);
@@ -734,9 +749,9 @@ static void srw_release(const std::shared_ptr<SyncObj>& o, bool shared,
                   addr, "released");
 }
 static void s_srw_acq_ex(GuestCtx& c) {
-  srw_acquire(sync_at(c.gpr[RCX]), false, false, c.gpr[RCX]); c.gpr[RAX] = 0; }
+  srw_acquire(sync_at(c.gpr[RCX]), false, false, c.gpr[RCX], guest_ret(c)); c.gpr[RAX] = 0; }
 static void s_srw_acq_sh(GuestCtx& c) {
-  srw_acquire(sync_at(c.gpr[RCX]), true, false, c.gpr[RCX]); c.gpr[RAX] = 0; }
+  srw_acquire(sync_at(c.gpr[RCX]), true, false, c.gpr[RCX], guest_ret(c)); c.gpr[RAX] = 0; }
 static void s_srw_try_ex(GuestCtx& c) {
   c.gpr[RAX] = srw_acquire(sync_at(c.gpr[RCX]), false, true, c.gpr[RCX]) ? 1 : 0; }
 static void s_srw_try_sh(GuestCtx& c) {
@@ -773,11 +788,11 @@ static void s_cs_enter(GuestCtx& c) {
   // Contended CS waits were invisible in heartbeat (only 3 waiters
   // shown while 28 threads existed, presents=3 stall): register so
   // heartbeat names the CS address + guest ret of blocked threads.
-  uint64_t tok = contended ? diag_wait_begin("EnterCriticalSection",
-                                             c.gpr[RCX], 0xffffffffu,
-                                             guest_ret(c)) : 0;
+  (void)contended;
+  uint64_t tok = diag_wait_begin("EnterCriticalSection",
+                                 c.gpr[RCX], 0xffffffffu, guest_ret(c));
   cs_acquire(o, 1);
-  if (tok) diag_wait_end(tok, "acquired");
+  diag_wait_end(tok, "acquired");
   c.gpr[RAX] = 0;
 }
 static void s_cs_leave(GuestCtx& c) {
@@ -1520,7 +1535,7 @@ static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)
   uint32_t ms = (uint32_t)c.gpr[8];
   int saved_recursion = 0;
   bool signaled;
-  uint64_t tok = diag_wait_begin("SleepConditionVariableCS", c.gpr[RCX], ms);
+  uint64_t tok = diag_wait_begin("SleepConditionVariableCS", c.gpr[RCX], ms, guest_ret(c));
   {
     std::unique_lock<std::mutex> lk(cv->m);
     {
@@ -1551,7 +1566,7 @@ static void s_condvar_sleep_srw(GuestCtx& c) {  // (condvar, srw, ms, flags)
   auto srw = sync_at(c.gpr[RDX]);
   uint32_t ms = (uint32_t)c.gpr[8];
   bool shared = (c.gpr[9] & 1) != 0;  // CONDITION_VARIABLE_LOCKMODE_SHARED
-  uint64_t tok = diag_wait_begin("SleepConditionVariableSRW", c.gpr[RCX], ms);
+  uint64_t tok = diag_wait_begin("SleepConditionVariableSRW", c.gpr[RCX], ms, guest_ret(c));
   bool signaled;
   {
     std::unique_lock<std::mutex> lk(cv->m);
@@ -1652,6 +1667,7 @@ static void launch_thread(uint64_t h) {
   // per guest frame, so guest threads run on a 64MB host stack.
   std::function<void()> body = [h, info, obj]() mutable {
     tls_guest_tid = info.tid;
+    diag_thread_begin(info.tid, info.start);
 #if defined(__unix__) || defined(__ANDROID__)
     // Per-thread alt signal stack (sigaltstack does not inherit):
     // without it a stack-overflow fault on a guest thread cannot
@@ -1713,6 +1729,7 @@ static void launch_thread(uint64_t h) {
     { std::lock_guard<std::mutex> g(obj->m); obj->signaled = true; }
     diag_wait_event("ThreadExitSignal", h, "signaled");
     obj->cv.notify_all();
+    diag_thread_end();
     diag_thread_delta(-1);
     { char d[64]; std::snprintf(d, sizeof d, "handle=0x%llx start=0x%llx",
         (unsigned long long)h, (unsigned long long)info.start);

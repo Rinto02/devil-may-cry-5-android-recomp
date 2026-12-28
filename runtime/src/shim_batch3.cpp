@@ -43,6 +43,7 @@ constexpr uint32_t kErrFileNotFound = 2, kErrPathNotFound = 3,
                    kErrInvalidHandle = 6, kErrInvalidParameter = 87,
                    kErrInsufficientBuffer = 122, kErrAlreadyExists = 183,
                    kErrModNotFound = 126, kErrProcNotFound = 127;
+uint64_t guest_ret(GuestCtx& c) { uint64_t v=0; guest_read(c,c.gpr[RSP],v); return v; }
 uint64_t stack_arg(GuestCtx& c, int idx) {
   uint64_t v = 0;
   guest_read(c, c.gpr[RSP] + 0x28 + (uint64_t)idx * 8, v);
@@ -1874,7 +1875,7 @@ void s_get_overlapped_result(GuestCtx& c) {
     return;
   }
   uint64_t tok = diag_wait_begin("GetOverlappedResult", c.gpr[RCX],
-                                 c.gpr[9] ? 0xffffffffu : 0);
+                                 c.gpr[9] ? 0xffffffffu : 0, guest_ret(c));
   bool done;
   {
     std::unique_lock<std::mutex> lk(pend->m);

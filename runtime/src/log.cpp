@@ -14,6 +14,9 @@
 #include "dmc5rt/dx11_vulkan.h"
 #include <csignal>
 #include <unistd.h>
+#include <sys/syscall.h>
+#include <fstream>
+#include <sstream>
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
@@ -40,7 +43,8 @@ std::mutex g_wait_m;
 // Fixed slots, no per-wait unordered_map node/string alloc: SRW
 // acquire/release pairs call diag_wait_begin/end every time and
 // the guest does them in spin loops (device 2026-12-27 slow run).
-Waiter g_waiters[128]{};
+Waiter g_waiters[512]{};
+uint64_t g_waiters_dropped = 0;  // guarded by g_wait_m
 std::atomic<uint64_t> g_wait_seq{0};
 struct WaitTrace { uint64_t seq, dispatch, handle, tid, waited_ms, ret;
                    uint32_t timeout_ms; char what[40]; char result[24]; };
@@ -70,11 +74,24 @@ uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t ms,
   uint64_t tok = ++g_wait_seq;
   wait_trace(what, handle, ms, "begin", 0, ret_addr);
   std::lock_guard<std::mutex> g(g_wait_m);
-  Waiter& w = g_waiters[tok % 128];
-  w = {what, handle, ms,
-       recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0,
-       host_tid(), tok, true, ret_addr, std::chrono::steady_clock::now()};
+  // Evidence bug (2026-12-28 presents stall): tok%128 overwrote a
+  // still-blocked waiter whenever 128 newer waits began (SRW churn),
+  // so heartbeat showed 3 waiters out of 28 threads and the rest
+  // looked idle. Allocate a free slot; never evict a live waiter.
+  for (auto& w : g_waiters) {
+    if (w.used) continue;
+    w = {what, handle, ms,
+         recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0,
+         host_tid(), tok, true, ret_addr, std::chrono::steady_clock::now()};
+    return tok;
+  }
+  g_waiters_dropped++;
   return tok;
+}
+size_t diag_waiter_count() {
+  std::lock_guard<std::mutex> g(g_wait_m);
+  size_t n = 0; for (auto& w : g_waiters) if (w.used) n++;
+  return n;
 }
 void diag_wait_event(const char* what, uint64_t handle, const char* result) {
   wait_trace(what, handle, 0, result, 0);
@@ -82,8 +99,10 @@ void diag_wait_event(const char* what, uint64_t handle, const char* result) {
 void diag_wait_end(uint64_t tok, const char* result) {
   Waiter w; bool found = false;
   { std::lock_guard<std::mutex> g(g_wait_m);
-    Waiter& slot = g_waiters[tok % 128];
-    if (slot.used && slot.tok == tok) { w = slot; slot.used = false; found = true; } }
+    for (auto& slot : g_waiters)
+      if (slot.used && slot.tok == tok) {
+        w = slot; slot.used = false; found = true; break;
+      } }
   if (!found) return;
   auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - w.since).count();
@@ -97,19 +116,68 @@ void diag_wait_end(uint64_t tok, const char* result) {
 }
 struct Inflight { const char* what; uint64_t tok; bool used;
                   std::chrono::steady_clock::time_point since; };
-Inflight g_inflight[64]{};
+Inflight g_inflight[256]{};
+uint64_t g_inflight_dropped = 0;  // guarded by g_wait_m
 std::atomic<uint64_t> g_inflight_seq{0};
 uint64_t diag_inflight_begin(const char* what) {
   uint64_t tok = ++g_inflight_seq;
   std::lock_guard<std::mutex> g(g_wait_m);
-  g_inflight[tok % 64] = {what, tok, true,
-                          std::chrono::steady_clock::now()};
+  // Same overwrite bug as waiters: tok%64 let frequent bridge calls
+  // evict a genuinely stuck host call before heartbeat saw it.
+  for (auto& e : g_inflight) {
+    if (e.used) continue;
+    e = {what, tok, true, std::chrono::steady_clock::now()};
+    return tok;
+  }
+  g_inflight_dropped++;
   return tok;
 }
 void diag_inflight_end(uint64_t tok) {
   std::lock_guard<std::mutex> g(g_wait_m);
-  Inflight& e = g_inflight[tok % 64];
-  if (e.used && e.tok == tok) e.used = false;
+  for (auto& e : g_inflight)
+    if (e.used && e.tok == tok) { e.used = false; break; }
+}
+size_t diag_inflight_count() {
+  std::lock_guard<std::mutex> g(g_wait_m);
+  size_t n = 0; for (auto& e : g_inflight) if (e.used) n++;
+  return n;
+}
+// Per-guest-thread registry for heartbeat: which host thread is
+// running (R), sleeping in kernel (S/D), and how much CPU it burned
+// since the last heartbeat. A producer stuck in guest atomic spin
+// shows R + CPU delta; one parked in a host mutex shows S + ~0.
+struct ThreadReg { bool used; uint32_t guest_tid; int host_tid;
+                   uint64_t start; uint64_t last_cpu_ticks;
+                   std::chrono::steady_clock::time_point since; };
+ThreadReg g_thread_regs[128]{};
+uint64_t thread_cpu_ticks(int host_tid, char* state_out) {
+  std::ifstream f("/proc/self/task/" + std::to_string(host_tid) + "/stat");
+  std::string line; if (!std::getline(f, line)) return 0;
+  auto rp = line.rfind(')'); if (rp == std::string::npos) return 0;
+  std::istringstream ss(line.substr(rp + 2));
+  char state = '?'; ss >> state;
+  if (state_out) *state_out = state;
+  uint64_t v = 0, utime = 0, stime = 0;
+  for (int i = 0; i < 10; i++) ss >> v;  // fields 4..13
+  ss >> utime >> stime;                  // fields 14,15
+  return utime + stime;
+}
+void diag_thread_begin(uint32_t guest_tid, uint64_t start) {
+  int ht = (int)syscall(SYS_gettid);
+  std::lock_guard<std::mutex> g(g_wait_m);
+  for (auto& t : g_thread_regs) {
+    if (t.used) continue;
+    char st = '?';
+    t = {true, guest_tid, ht, start, thread_cpu_ticks(ht, &st),
+         std::chrono::steady_clock::now()};
+    return;
+  }
+}
+void diag_thread_end() {
+  int ht = (int)syscall(SYS_gettid);
+  std::lock_guard<std::mutex> g(g_wait_m);
+  for (auto& t : g_thread_regs)
+    if (t.used && t.host_tid == ht) { t.used = false; break; }
 }
 void diag_fail(const char* kind, const char* name) {
   static std::mutex m; static std::unordered_set<std::string> seen;
@@ -461,7 +529,7 @@ void diag_start_heartbeat() {
         int shown = 0;
         for (auto& w : g_waiters) {
           if (!w.used) continue;
-          if (shown++ >= 8) break;
+          if (shown++ >= 40) break;
           auto age = std::chrono::duration_cast<std::chrono::seconds>(
               std::chrono::steady_clock::now() - w.since).count();
           std::fprintf(stderr,
@@ -480,6 +548,26 @@ void diag_start_heartbeat() {
             std::fprintf(stderr,
                 "checkpoint heartbeat inflight what=%s age=%llds\n",
                 e.what, (long long)age);
+        }
+        if (g_waiters_dropped || g_inflight_dropped)
+          std::fprintf(stderr,
+              "checkpoint heartbeat registry_dropped waiters=%llu inflight=%llu\n",
+              (unsigned long long)g_waiters_dropped,
+              (unsigned long long)g_inflight_dropped);
+        for (auto& t : g_thread_regs) {
+          if (!t.used) continue;
+          char state = '?';
+          uint64_t cpu = thread_cpu_ticks(t.host_tid, &state);
+          uint64_t delta = cpu >= t.last_cpu_ticks
+                               ? cpu - t.last_cpu_ticks : 0;
+          t.last_cpu_ticks = cpu;
+          auto age = std::chrono::duration_cast<std::chrono::seconds>(
+              std::chrono::steady_clock::now() - t.since).count();
+          std::fprintf(stderr,
+              "checkpoint heartbeat thread guest_tid=%u host_tid=%d "
+              "start=0x%llx state=%c cpu_ticks_delta=%llu age=%llds\n",
+              t.guest_tid, t.host_tid, (unsigned long long)t.start,
+              state, (unsigned long long)delta, (long long)age);
         }
         std::fflush(stderr);
         unsigned long disp = recomp_last_dispatch_no

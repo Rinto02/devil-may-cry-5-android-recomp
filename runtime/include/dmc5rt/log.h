@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 namespace dmc5rt {
 void log_line(const char* tag, const char* msg);
@@ -10,6 +11,10 @@ void diag_start_heartbeat();
 void diag_file_read(uint64_t bytes);
 void diag_file_write(uint64_t bytes);
 void diag_thread_delta(int delta);
+void diag_thread_begin(uint32_t guest_tid, uint64_t start);
+void diag_thread_end();
+size_t diag_waiter_count();
+size_t diag_inflight_count();
 int diag_thread_count();  // live guest threads (teardown wait)
 void diag_msgq(uint64_t depth);
 uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t timeout_ms,

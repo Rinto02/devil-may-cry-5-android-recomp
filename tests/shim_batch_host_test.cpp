@@ -6,6 +6,8 @@
 //   tests/shim_batch_host_test.cpp -Lbuild -ldmc5rt -o build/shim_batch_host_test
 #include "dmc5rt/guest.h"
 #include "dmc5rt/win32_shim.h"
+#include "dmc5rt/log.h"
+#include <vector>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -483,6 +485,23 @@ int main() {
   CHECK(apc_got.load() == 4242);
   // Alertable wait with no APC still times out honestly.
   CHECK(call(K32, "WaitForSingleObjectEx", pev, 30, 1) == 0x102);
+
+  // Waiter/inflight registries must never evict a live entry:
+  // tok%128/tok%64 overwrote blocked waiters under SRW/bridge churn
+  // and heartbeat under-reported the presents stall.
+  {
+    std::vector<uint64_t> wt, it;
+    for (int i = 0; i < 300; i++)
+      wt.push_back(diag_wait_begin("TestWait", 0x1000 + i, 0xffffffffu, 0x142000000ull + i));
+    for (int i = 0; i < 200; i++)
+      it.push_back(diag_inflight_begin("TestInflight"));
+    CHECK(diag_waiter_count() >= 300);
+    CHECK(diag_inflight_count() >= 200);
+    for (uint64_t t : wt) diag_wait_end(t, "test");
+    for (uint64_t t : it) diag_inflight_end(t);
+    CHECK(diag_waiter_count() < 300);
+    CHECK(diag_inflight_count() < 200);
+  }
 
   guest_shutdown(ctx);
   std::printf("[shim-batch-host-test] %d checks, %d failures\n", checks, fails);

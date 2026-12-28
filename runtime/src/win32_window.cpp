@@ -21,6 +21,7 @@
 
 namespace dmc5rt {
 namespace {
+uint64_t guest_ret_addr(GuestCtx& c) { uint64_t v=0; guest_read(c,c.gpr[RSP],v); return v; }
 constexpr uint64_t kFirstWindowHandle = 0x70000000ull;
 constexpr uint64_t kFirstClassAtom = 1;
 constexpr int32_t kGwlStyle = -16;
@@ -653,7 +654,7 @@ void s_get_message(GuestCtx& c) {
   const uint64_t min_value = c.gpr[8];
   const uint64_t max_value = c.gpr[9];
   VirtualMessage message;
-  uint64_t tok = diag_wait_begin("GetMessageW", c.gpr[RDX], 0xffffffffu);
+  uint64_t tok = diag_wait_begin("GetMessageW", c.gpr[RDX], 0xffffffffu, guest_ret_addr(c));
   {
     const uint32_t tid = guest_current_tid();
     static std::atomic<int> get_logs{0};
