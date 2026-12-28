@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <unistd.h>
 
 using namespace dmc5rt;
 static GuestCtx ctx;
@@ -138,5 +139,8 @@ int main() {
   }
   CHECK(com(swap, 8, {1, 0}) == 0);
   std::printf("RESULT: %s\n", fails ? "FAIL" : "PASS");
-  return fails ? 1 : 0;
+  // No exit handlers: DXVK and lavapipe worker threads are still running
+  // (lavapipe's background LLVM compile segfaulted under exit()).
+  std::fflush(nullptr);
+  _exit(fails ? 1 : 0);
 }
