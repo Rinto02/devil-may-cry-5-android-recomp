@@ -15,6 +15,12 @@ void diag_msgq(uint64_t depth);
 uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t timeout_ms,
                          uint64_t ret_addr = 0);
 void diag_wait_end(uint64_t token, const char* result);
+// In-flight host-call registry: bridge_com logs only after the host
+// call returns, so a thread stuck inside DXVK (shader compile /
+// Vulkan fence) was invisible in heartbeat (2026-12-28 presents
+// stall: 28 threads, 3 waiters, 2 spinners, 23 unaccounted).
+uint64_t diag_inflight_begin(const char* what);
+void diag_inflight_end(uint64_t token);
 // Wait trace ring: every wait begin/end plus signal/set/release/wake/
 // pulse/APC events with dispatch; still-blocked waiters and the ring
 // dump at fault via recomp_dump_waits (harness dlsym), so a Term/

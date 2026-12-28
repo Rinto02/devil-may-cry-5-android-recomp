@@ -1883,7 +1883,9 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     }
   }
   sig.is_void = void_method(kind, slot);
+  uint64_t inflight = diag_inflight_begin(com_slot_name(kind, slot));
   uint64_t ret = call_host(host, slot, ha);
+  diag_inflight_end(inflight);
   uint32_t hr = sig.is_void ? 0 : (uint32_t)ret;
   {  // Bridge calls were silent: a host hr failure (EnumOutputs /
      // CreateSwapChain / ...) left no live trace and the guest

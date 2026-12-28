@@ -134,13 +134,29 @@ static void s_sleep(GuestCtx& c) {
           (unsigned long long)spins, guest_current_tid(),
           (unsigned long long)ret);
     }
-    // Park briefly every 512 spins: 1ms/64 throttled dispatch to
-    // ~62k/10s in the 2026-12-28 present3 log and slowed job pickup;
-    // yield handles fairness, park only caps idle-worker heat.
-    if ((spins & 511) == 0)
-      std::this_thread::sleep_for(std::chrono::microseconds(200));
-    else
+    // Dead-stall log 2026-12-28 15:42: two guest workers spun
+    // Sleep(0) 43M times each (~1M/s, priority above-normal) while
+    // presents/reads froze and waiters parked 76s -- the pollers
+    // burned the cores the flag-setting/compiler/IO workers needed.
+    // Burst cap: >2048 Sleep(0) inside 50ms = flag poll, park 1ms
+    // per poll (1000 polls/s is plenty for a loading flag); a poll
+    // sustained >2s parks 4ms. Short bursts keep pure yield.
+    static thread_local auto win_start = std::chrono::steady_clock::now();
+    static thread_local uint64_t win_spins = 0;
+    static thread_local auto poll_since = std::chrono::steady_clock::now();
+    auto now = std::chrono::steady_clock::now();
+    if (now - win_start > std::chrono::milliseconds(50)) {
+      if (win_spins <= 2048) poll_since = now;
+      win_start = now; win_spins = 0;
+    }
+    if (++win_spins > 2048) {
+      auto park = now - poll_since > std::chrono::seconds(2)
+                      ? std::chrono::milliseconds(4)
+                      : std::chrono::milliseconds(1);
+      std::this_thread::sleep_for(park);
+    } else {
       std::this_thread::yield();
+    }
   }
   c.gpr[RAX] = 0;
 }
@@ -1584,7 +1600,11 @@ static int win_priority_to_nice(int32_t prio) {
   // THREAD_PRIORITY_IDLE=-15 .. TIME_CRITICAL=15 -> nice 19..-20.
   if (prio <= -15) return 19;
   if (prio >= 15) return -20;
-  return -prio * 5;  // -2->10 -1->5 0->0 1->-5 2->-10
+  // Clamp above-normal: prio 1/2 guest pollers at nice -5/-10
+  // starved normal-priority workers in the 2026-12-28 dead stall.
+  // Ordering kept, starvation removed.
+  int nice = -prio * 5;  // -2->10 -1->5 0->0 1->-5 2->-10
+  return nice < -2 ? -2 : nice;
 }
 static int apply_affinity(int host_tid, uint64_t mask) {
 #if defined(__linux__) || defined(__ANDROID__)

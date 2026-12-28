@@ -95,6 +95,22 @@ void diag_wait_end(uint64_t tok, const char* result) {
         w.what, (unsigned long long)w.handle, w.timeout_ms,
         (long long)ms, result);
 }
+struct Inflight { const char* what; uint64_t tok; bool used;
+                  std::chrono::steady_clock::time_point since; };
+Inflight g_inflight[64]{};
+std::atomic<uint64_t> g_inflight_seq{0};
+uint64_t diag_inflight_begin(const char* what) {
+  uint64_t tok = ++g_inflight_seq;
+  std::lock_guard<std::mutex> g(g_wait_m);
+  g_inflight[tok % 64] = {what, tok, true,
+                          std::chrono::steady_clock::now()};
+  return tok;
+}
+void diag_inflight_end(uint64_t tok) {
+  std::lock_guard<std::mutex> g(g_wait_m);
+  Inflight& e = g_inflight[tok % 64];
+  if (e.used && e.tok == tok) e.used = false;
+}
 void diag_fail(const char* kind, const char* name) {
   static std::mutex m; static std::unordered_set<std::string> seen;
   std::string key = std::string(kind) + ":" + name;
@@ -455,6 +471,15 @@ void diag_start_heartbeat() {
               (unsigned long long)w.handle, w.timeout_ms,
               (long long)age, (unsigned long long)w.dispatch,
               (unsigned long long)w.ret);
+        }
+        for (auto& e : g_inflight) {
+          if (!e.used) continue;
+          auto age = std::chrono::duration_cast<std::chrono::seconds>(
+              std::chrono::steady_clock::now() - e.since).count();
+          if (age >= 1)
+            std::fprintf(stderr,
+                "checkpoint heartbeat inflight what=%s age=%llds\n",
+                e.what, (long long)age);
         }
         std::fflush(stderr);
         unsigned long disp = recomp_last_dispatch_no
