@@ -670,6 +670,30 @@ uint64_t call_host_free(void* fnptr, const uint64_t* a) {
 // allocate a Vulkan query pool. Fields: +212 creation slot,
 // +216 type, +220 misc, +224 GetData polls, +228 lazy flag,
 // +204 CreateQuery1 context type, desc copy at +128 (GetDesc).
+// Arena for lazy wraps (device 2026-12-28: lazy pool still only
+// ~1000/s, 10000 in 10s): a calloc per wrap lands in a fresh scudo
+// VMA chunk, so every guest_write field probe missed the VMA cache
+// and re-parsed /proc/self/maps (~1ms). Bump-allocate wraps from
+// big zeroed chunks instead: one VMA, sequential pages, no calloc,
+// no per-field probe (the arena is ours and writable). Wraps are
+// never freed (Release only marks kDead), so no free list needed.
+// Stride 256: wrap fields end at +240 (host ptr +232).
+uint64_t alloc_lazy_wrap(GuestCtx& c) {
+  if (!c.identity_mem) return alloc_guest(c, 256);
+  static std::mutex m;
+  static uint8_t* chunk = nullptr;
+  static size_t used = 0, cap = 0;
+  std::lock_guard<std::mutex> lk(m);
+  if (used + 256 > cap) {
+    cap = 4u << 20;  // 16384 wraps per chunk
+    chunk = (uint8_t*)std::calloc(1, cap);
+    if (!chunk) { cap = 0; return 0; }
+    used = 0;
+  }
+  uint8_t* p = chunk + used;
+  used += 256;
+  return guest_untag((uint64_t)(uintptr_t)p);
+}
 uint64_t make_lazy_query_wrap(GuestCtx& c, uint64_t owner, int slot,
                               uint32_t qtype, uint32_t qmisc,
                               uint32_t qctx) {
@@ -683,21 +707,25 @@ uint64_t make_lazy_query_wrap(GuestCtx& c, uint64_t owner, int slot,
       guest_write(c, vt + i * 8, kComBase + (uint64_t)i * 16);
     guest_write(c, owner + 240, vt);
   }
-  uint64_t obj = alloc_guest(c, 512);
+  uint64_t obj = alloc_lazy_wrap(c);
   if (!obj) return 0;
-  guest_write(c, obj, vt);
-  set_field32(c, obj, 8, 1);           // refcount
-  set_field32(c, obj, 12, kChild);
-  guest_write(c, obj + 16, owner);     // device (GetDevice)
-  set_field32(c, obj, 204, qctx);
-  set_field32(c, obj, 212, (uint32_t)slot);
-  set_field32(c, obj, 216, qtype);
-  set_field32(c, obj, 220, qmisc);
-  set_field32(c, obj, 224, 0);
-  set_field32(c, obj, 228, 1);         // lazy: no host object yet
-  guest_write(c, obj + 128, qtype);    // desc copy for GetDesc
-  guest_write(c, obj + 132, qmisc);
-  guest_write(c, obj + 136, qctx);
+  // Direct field writes: obj is fresh zeroed arena/bump memory we
+  // own; per-field guest_write probes were the pool bottleneck.
+  uint8_t* p = guest_ptr(c, obj);
+  auto w64 = [&](uint64_t off, uint64_t v) { std::memcpy(p + off, &v, 8); };
+  auto w32 = [&](uint64_t off, uint32_t v) { std::memcpy(p + off, &v, 4); };
+  w64(0, vt);
+  w32(8, 1);                           // refcount
+  w32(12, kChild);
+  w64(16, owner);                      // device (GetDevice)
+  w32(204, qctx);
+  w32(212, (uint32_t)slot);
+  w32(216, qtype);
+  w32(220, qmisc);
+  w32(228, 1);                         // lazy: no host object yet
+  w32(128, qtype);                     // desc copy for GetDesc
+  w32(132, qmisc);
+  w32(136, qctx);
   return obj;
 }
 void* materialize_query(GuestCtx& c, uint64_t async_g) {
@@ -1653,13 +1681,25 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
       }
       static std::atomic<uint64_t> lazy_n{0};
       uint64_t n = lazy_n++;
-      if (n < 8 || (n + 1) % 10000 == 0)
+      if (n < 8 || (n + 1) % 10000 == 0) {
+        // Rate proof: pool was ~1000/s lazy (2026-12-28 device);
+        // elapsed since first create names the new rate in one log.
+        static std::atomic<int64_t> t0_ms{0};
+        int64_t now_ms = std::chrono::duration_cast<
+            std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        int64_t start = t0_ms.load();
+        if (!start) { t0_ms.compare_exchange_strong(start, now_ms);
+                      start = t0_ms.load(); }
         std::fprintf(stderr,
             "checkpoint bridge_query Create count=%llu slot=%d type=%u "
-            "misc=0x%x desc=0x%llx pp=0x%llx out=0x%llx hr=0x0 lazy=1\n",
+            "misc=0x%x desc=0x%llx pp=0x%llx out=0x%llx hr=0x0 lazy=1 "
+            "elapsed_ms=%lld\n",
             (unsigned long long)(n + 1), slot, qtype, qmisc,
             (unsigned long long)desc_g, (unsigned long long)pp,
-            (unsigned long long)wrap);
+            (unsigned long long)wrap,
+            (long long)(now_ms - start));
+      }
       c.gpr[RAX] = kSOk; return true;
     }
   }

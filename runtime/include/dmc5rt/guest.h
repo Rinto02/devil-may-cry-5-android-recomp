@@ -78,9 +78,22 @@ inline bool guest_page_access(uint64_t a, bool writable) {
   // a "no" (gap or missing permission) is re-read every time, because
   // the heap grows into gaps and mprotect changes permissions.
   struct VmaSlot { uint64_t lo = 0, hi = 0; int perms = 0; bool valid = false; };
-  thread_local VmaSlot cache[64];
-  VmaSlot& slot = cache[(addr >> 12) & 63];
+  // Recent-VMA list first (device 2026-12-28 lazy query pool still
+  // ~1000/s): every fresh scudo calloc lands in its own VMA chunk,
+  // so the direct-mapped slot below missed per CreateQuery and each
+  // guest_write re-opened and re-parsed /proc/self/maps up to the
+  // heap address (~1ms with DXVK+guest lib mapped). Alternating
+  // stack/array/arena VMAs also evicted each other. A 16-entry
+  // recent list (linear scan, positive answers only) covers the
+  // working set; the 1024-entry direct cache backs it up.
+  thread_local VmaSlot recent[16];
+  thread_local int recent_next = 0;
   const int need = writable ? 2 : 1;
+  for (const VmaSlot& r : recent)
+    if (r.valid && addr >= r.lo && addr < r.hi && (r.perms & need))
+      return true;
+  thread_local VmaSlot cache[1024];
+  VmaSlot& slot = cache[(addr >> 12) & 1023];
   if (!slot.valid || addr < slot.lo || addr >= slot.hi || !(slot.perms & need)) {
     uint64_t lo = 0, hi = ~0ull; int perms = 0; bool found = false;
     std::FILE* f = std::fopen("/proc/self/maps", "r");
@@ -105,6 +118,27 @@ inline bool guest_page_access(uint64_t a, bool writable) {
     std::fclose(f);
     slot.lo = lo; slot.hi = hi; slot.perms = found ? perms : 0;
     slot.valid = found;
+    if (found) {  // remember for the alternating-VMA working set
+      bool known = false;
+      for (VmaSlot& r : recent)
+        if (r.valid && r.lo == lo && r.hi == hi) {
+          r.perms = perms; known = true; break;
+        }
+      if (!known) {
+        recent[recent_next] = slot;
+        recent_next = (recent_next + 1) & 15;
+      }
+    }
+  } else if (slot.perms & need) {
+    bool known = false;
+    for (VmaSlot& r : recent)
+      if (r.valid && r.lo == slot.lo && r.hi == slot.hi) {
+        r.perms = slot.perms; known = true;
+      }
+    if (!known) {
+      recent[recent_next] = slot;
+      recent_next = (recent_next + 1) & 15;
+    }
   }
   return (slot.perms & need) != 0;
 #else
