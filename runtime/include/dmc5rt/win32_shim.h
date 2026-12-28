@@ -22,5 +22,21 @@ void set_last_error(uint32_t error);
 uint32_t last_error();
 // Signal a CreateEvent handle (overlapped-IO completion); false if unknown.
 bool signal_event_handle(uint64_t handle);
+bool reset_event_handle(uint64_t handle);
+// Mint a real event handle for host-side contracts that hand one to
+// the guest (DXGI frame-latency waitable object). CloseHandle-able.
+uint64_t create_event_handle(bool manual_reset, bool initial_signaled);
+// Make an existing non-sync handle waitable (file handle: Win32
+// signals it on overlapped completion when OVERLAPPED.hEvent is
+// null). Not added to the CloseHandle live set -- the owning
+// subsystem still closes it and unregisters here.
+void register_waitable_handle(uint64_t handle, bool manual_reset,
+                              bool initial_signaled);
+void unregister_waitable_handle(uint64_t handle);
+// MsgWaitForMultipleObjects core: atomically check (+consume when
+// ready) a handle set. Returns ready index (0 for wait-all), -1 if
+// not ready, -2 if any handle is invalid.
+int poll_wait_handles(const uint64_t* handles, uint32_t count,
+                      bool wait_all);
 uint32_t guest_current_tid();
 }  // namespace dmc5rt

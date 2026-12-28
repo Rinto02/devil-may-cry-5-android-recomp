@@ -857,6 +857,51 @@ int main() {
     CHECK(com_call(swap, 32, E) == 0);
     guest_read(ctx, E, lat); CHECK(lat == 2);
     CHECK(com_call(swap, 36) == 0);       // GetCurrentBackBufferIndex
+    // Loading-stall batch (device 2026-12-28 presents=20 shader=70
+    // draw=0, 3 INFINITE waiters, reads frozen): every event-signal
+    // contract that returned S_OK without signaling now signals.
+    {
+      // EnqueueSetEvent signals synchronously (work is synchronous)
+      uint64_t ev = call(K, "CreateEventW", 0, 0, 0, 0);
+      CHECK(ev != 0);
+      CHECK(call(K, "WaitForSingleObject", ev, 0) == 0x102);
+      CHECK(com_call(dxdev1, 16, ev) == 0);  // EnqueueSetEvent
+      CHECK(call(K, "WaitForSingleObject", ev, 0) == 0);
+      // Frame-latency waitable: real event, initially signaled,
+      // re-signaled by Present after the wait consumes it
+      uint64_t fl = com_call(swap, 33);
+      CHECK(fl != 0);
+      CHECK(com_call(swap, 33) == fl);       // same object each call
+      CHECK(call(K, "WaitForSingleObject", fl, 0) == 0);
+      CHECK(call(K, "WaitForSingleObject", fl, 0) == 0x102);
+      CHECK(com_call(swap, 8, 0, 0) == 0);   // Present
+      CHECK(call(K, "WaitForSingleObject", fl, 0) == 0);
+      // Fence: SetEventOnCompletion pending until Signal reaches it
+      uint64_t fev = call(K, "CreateEventW", 0, 0, 0, 0);
+      CHECK(com_call(fence, 8) == 0);        // GetCompletedValue
+      CHECK(com_call(fence, 9, 5, fev) == 0);
+      CHECK(call(K, "WaitForSingleObject", fev, 0) == 0x102);
+      CHECK(com_call(fence, 10, 5) == 0);    // Signal(5)
+      CHECK(com_call(fence, 8) == 5);
+      CHECK(call(K, "WaitForSingleObject", fev, 0) == 0);
+      CHECK(com_call(fence, 9, 3, fev) == 0);  // already complete
+      CHECK(call(K, "WaitForSingleObject", fev, 0) == 0);
+      // MsgWait wakes on a signaled handle, not only messages
+      uint64_t mev = call(K, "CreateEventW", 0, 0, 1, 0);
+      guest_write(ctx, H, mev);
+      stack(0, 1000); stack(1, 0x4ff);      // timeout, mask
+      CHECK(call("user32.dll", "MsgWaitForMultipleObjects",
+                 1, H, 0) == 0);
+      uint64_t mev2 = call(K, "CreateEventW", 0, 0, 0, 0);
+      guest_write(ctx, H, mev2);
+      stack(0, 30); stack(1, 0x4ff);
+      CHECK(call("user32.dll", "MsgWaitForMultipleObjects",
+                 1, H, 0) == 258);           // WAIT_TIMEOUT
+      guest_write(ctx, H, (uint64_t)0xdead);
+      stack(0, 30); stack(1, 0x4ff);
+      CHECK(call("user32.dll", "MsgWaitForMultipleObjects",
+                 1, H, 0) == 0xffffffffull); // WAIT_FAILED
+    }
     // IDXGIFactory1-7 + EnumAdapterByGpuPreference / CheckFeatureSupport
     CHECK(qi_ok(factory, {0x25483823,0xcd46,0x4c7d,{0x86,0xca,0x47,0xaa,0x95,0xb8,0x37,0xbd}}));
     CHECK(qi_ok(factory, {0x1bc6ea02,0xef36,0x464f,{0xbf,0x0c,0x21,0xca,0x39,0xe5,0x16,0x8a}}));

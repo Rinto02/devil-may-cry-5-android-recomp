@@ -4,6 +4,7 @@
 #include <map>
 #include "dmc5rt/guest.h"
 #include "dmc5rt/log.h"
+#include "dmc5rt/win32_shim.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -1944,7 +1945,9 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
       }
       if (slot == 8 || slot == 22) {  // Present / Present1
         if (!g_init) dx11_init(nullptr);
-        dx11_present(); if(dx11_present_count()<=3||dx11_present_count()%10==0) milestone_print("present");
+        dx11_present();
+        { uint64_t ev = 0; guest_read(c, self + 224, ev);
+          if (ev) signal_event_handle(ev); } if(dx11_present_count()<=3||dx11_present_count()%10==0) milestone_print("present");
         if (dx11_present_count() <= 3 || dx11_present_count() % 60 == 0)
           std::fprintf(stderr, "checkpoint dxgi Present count=%llu\n",
                        (unsigned long long)dx11_present_count());
@@ -1994,7 +1997,17 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
                                      field32(c, self, 216) ? field32(c, self, 216) : 1);
         c.gpr[RAX] = c.gpr[RDX] ? kSOk : kEInvalidArg; return;
       }
-      if (slot == 33) { c.gpr[RAX] = 0; return; }  // no waitable object
+      if (slot == 33) {  // GetFrameLatencyWaitableObject
+        uint64_t ev = 0; guest_read(c, self + 224, ev);
+        if (!ev) {
+          ev = create_event_handle(false, true);
+          guest_write(c, self + 224, ev);
+          std::fprintf(stderr,
+              "checkpoint dxgi frame_latency_waitable event=0x%llx\n",
+              (unsigned long long)ev);
+        }
+        c.gpr[RAX] = ev; return;
+      }
       if (slot == 34 || slot == 38 || slot == 40) { c.gpr[RAX] = kSOk; return; }
       if (slot == 35) {
         if (c.gpr[RDX] && guest_range(c, c.gpr[RDX], 24))
@@ -2562,6 +2575,41 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
                  cslot==56 || cslot==60) {
         if (slot == 7) { copy_desc(cslot==21||cslot==23?52:cslot==22||cslot==46||cslot==56?40:cslot>=24&&cslot!=45?8:64); return; }
       }
+      if (cslot == 67 || cslot == 68) {  // ID3D11Fence (7-10 after DeviceChild)
+        uint64_t completed = 0; guest_read(c, self + 232, completed);
+        if (slot == 8) { c.gpr[RAX] = completed; return; }
+        if (slot == 9) {  // SetEventOnCompletion(value, event)
+          if (!c.gpr[8]) { c.gpr[RAX] = kEInvalidArg; return; }
+          if (completed >= c.gpr[RDX]) signal_event_handle(c.gpr[8]);
+          else {
+            guest_write(c, self + 240, c.gpr[RDX]);
+            guest_write(c, self + 248, c.gpr[8]);
+          }
+          std::fprintf(stderr,
+              "checkpoint d3d11 fence SetEventOnCompletion value=%llu "
+              "completed=%llu event=0x%llx\n",
+              (unsigned long long)c.gpr[RDX],
+              (unsigned long long)completed,
+              (unsigned long long)c.gpr[8]);
+          c.gpr[RAX] = kSOk; return;
+        }
+        if (slot == 10) {  // Signal(value)
+          if (c.gpr[RDX] > completed) {
+            completed = c.gpr[RDX];
+            guest_write(c, self + 232, completed);
+          }
+          uint64_t pv = 0, pev = 0;
+          guest_read(c, self + 240, pv); guest_read(c, self + 248, pev);
+          if (pev && completed >= pv) {
+            signal_event_handle(pev);
+            guest_write(c, self + 248, (uint64_t)0);
+          }
+          c.gpr[RAX] = kSOk; return;
+        }
+        if (slot == 7) {  // CreateSharedHandle: no sharing, honest fail
+          c.gpr[RAX] = kENotImpl; return;
+        }
+      }
       std::fprintf(stderr,"checkpoint d3d11 child create_slot=%u slot=%d E_NOTIMPL\n",
                    cslot, slot);
       c.gpr[RAX] = kENotImpl; return;
@@ -2614,8 +2662,17 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
           std::memset(c.mem + p, 0, 4 * (size_t)(uint32_t)c.gpr[8]);
         c.gpr[RAX] = kSOk; return;
       }
-      if (slot == 14 || slot == 16 || slot == 17 || slot == 18) {
-        c.gpr[RAX] = kSOk; return;  // Offer/EnqueueSetEvent/Trim void-ish
+      if (slot == 16) {  // EnqueueSetEvent(event): work is synchronous
+        bool ok = c.gpr[RDX] && signal_event_handle(c.gpr[RDX]);
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1) < 16)
+          std::fprintf(stderr,
+              "checkpoint dxgi EnqueueSetEvent event=0x%llx signaled=%d\n",
+              (unsigned long long)c.gpr[RDX], (int)ok);
+        c.gpr[RAX] = ok ? kSOk : kEInvalidArg; return;
+      }
+      if (slot == 14 || slot == 17 || slot == 18) {
+        c.gpr[RAX] = kSOk; return;  // Offer/Trim/Offer1 void-ish
       }
       break;  // 3-5 private data below
     }
