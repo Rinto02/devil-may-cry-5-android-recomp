@@ -3725,7 +3725,13 @@ DxvkShellSetup dxvk_shell_setup(DxvkShellMode mode,
   dx11_set_host_window(native_window);
   if (native_lib_dir && *native_lib_dir)
     setenv("DMC5RT_DXVK_DIR", native_lib_dir, 1);
-  if (files_dir && *files_dir) setenv("DXVK_LOG_PATH", files_dir, 1);
+  if (files_dir && *files_dir) {
+    setenv("DXVK_LOG_PATH", files_dir, 1);
+    // Persist compiled shaders across runs (log warn: "No path found
+    // for shader cache"): present1-3 shader creation is the slow
+    // loading phase, cache makes reruns skip recompile.
+    setenv("DXVK_SHADER_CACHE_PATH", files_dir, 1);
+  }
   setenv("DXVK_WSI_DRIVER", "SDL3", 1);
   auto finish = [&](bool env_on, bool clear, const char* reason) {
     setenv("DMC5RT_DXVK", env_on ? "1" : "0", 1);

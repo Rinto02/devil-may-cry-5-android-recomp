@@ -134,8 +134,11 @@ static void s_sleep(GuestCtx& c) {
           (unsigned long long)spins, guest_current_tid(),
           (unsigned long long)ret);
     }
-    if ((spins & 63) == 0)
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    // Park briefly every 512 spins: 1ms/64 throttled dispatch to
+    // ~62k/10s in the 2026-12-28 present3 log and slowed job pickup;
+    // yield handles fairness, park only caps idle-worker heat.
+    if ((spins & 511) == 0)
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
     else
       std::this_thread::yield();
   }
