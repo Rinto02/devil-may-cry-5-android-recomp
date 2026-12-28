@@ -200,11 +200,16 @@ if os.path.exists(_harv):
     for tok in open(_harv, errors='ignore').read().split():
         try: targets.add(int(tok, 16))
         except ValueError: pass
-_elog = os.path.join(out, 'link-logs', 'entry.log')
-if os.path.exists(_elog):
-    for m in re.finditer(r'unresolved dispatch(?:_jmp)? target=(0x[0-9a-fA-F]+)',
-                         open(_elog, errors='ignore').read()):
-        targets.add(int(m.group(1), 16))
+for _elog in (os.path.join(out, 'link-logs', 'entry.log'),
+              os.environ.get('APP_LOG',
+                             '/sdcard/Download/dmc5-app/run.log')):
+    # APK runs write run.log, not entry.log: device 2026-12-28
+    # unresolved 0x14438aabc existed only in the APK log, so a
+    # supplement run harvested nothing and the lib stayed broken.
+    if os.path.exists(_elog):
+        for m in re.finditer(r'unresolved dispatch(?:_jmp)? target=(0x[0-9a-fA-F]+)',
+                             open(_elog, errors='ignore').read()):
+            targets.add(int(m.group(1), 16))
 defined = set()
 for of in sorted(glob.glob(os.path.join(out, 'obj', '*.o'))):
     st = os.stat(of)

@@ -3220,7 +3220,13 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
           ret(c, 0x80070490ull); return; }  // E_NOTFOUND
         if (flow > 2) { awrite_out(c, c.gpr[9], 0, "GetDefaultAudioEndpoint pp");
           ret(c, 0x80070057ull); return; }
-        return make_out(kADevice, c.gpr[9], "GetDefaultAudioEndpoint pp"); }
+        make_out(kADevice, c.gpr[9], "GetDefaultAudioEndpoint pp");
+        // Device 2026-12-28: endpoint was obtained + GetId + released,
+        // yet the last summary still read endpoint=0 (printed at
+        // CoCreate, before this call) -- summary here so the log
+        // proves the endpoint step instead of hiding it.
+        if (c.gpr[RAX] == 0) audio_summary("endpoint_ok");
+        return; }
       if (slot == 5) return make_out(kADevice, c.gpr[8], "GetDevice pp");
       if (slot == 6 || slot == 7) { ret(c, 0); return; }  // notification cb
       break;
@@ -3265,7 +3271,9 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
         }
         g_ac.activate_ok++;
         log_guid("Activate ok iid", g);
-        return make_out(k, sarg(c, 0), "Activate pp");
+        make_out(k, sarg(c, 0), "Activate pp");
+        if (c.gpr[RAX] == 0) audio_summary("activate_ok");
+        return;
       }
       if (slot == 4) return make_out(kAPropStore, c.gpr[8], "OpenPropertyStore pp");
       if (slot == 5) {  // GetId(ppwstr): CoTaskMem-style wide string

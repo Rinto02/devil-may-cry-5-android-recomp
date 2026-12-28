@@ -46,6 +46,13 @@ extern __attribute__((weak)) const char *recomp_import_label(int index);
 static __thread jmp_buf g_entry_jmp; static __thread int g_entry_armed;
 static unsigned long g_dispatch_count;
 static uint64_t g_last_dispatch; static unsigned long g_last_dispatch_no;
+/* Current guest cpu on this host thread, for unresolved-target
+ * forensics: device 2026-12-28 FATAL unresolved 0x14438aabc named
+ * no tid/caller/regs, so which thread jumped there (Wwise sink
+ * init vs frame loop) was unprovable from the log tail. */
+static __thread void *g_cur_cpu;
+static int target_plausible(uint64_t t);
+static int page_mapped(uint64_t addr);
 uint64_t recomp_last_dispatch(void) { return g_last_dispatch; }
 unsigned long recomp_last_dispatch_no(void) { return g_last_dispatch_no; }
 static void *g_self_handle;
@@ -251,6 +258,37 @@ static gen_fn resolve(uint64_t target, const char *kind) {
                 g_self_handle ? "set" : "UNSET",
                 own_handle() ? "set" : "UNSET", fname,
                 err ? err : "-");
+        if (g_cur_cpu) {
+            uint64_t *g = (uint64_t *)g_cur_cpu;
+            fprintf(stderr,
+                    "checkpoint unresolved_forensics tid=%ld kind=%s "
+                    "target=0x%llx rip=0x%llx rax=0x%llx rcx=0x%llx "
+                    "rdx=0x%llx rbx=0x%llx rsp=0x%llx rbp=0x%llx "
+                    "rsi=0x%llx rdi=0x%llx r8=0x%llx r9=0x%llx "
+                    "r12=0x%llx r13=0x%llx r14=0x%llx r15=0x%llx\n",
+                    (long)syscall(SYS_gettid), kind,
+                    (unsigned long long)target,
+                    (unsigned long long)g[16], (unsigned long long)g[0],
+                    (unsigned long long)g[1], (unsigned long long)g[2],
+                    (unsigned long long)g[3], (unsigned long long)g[4],
+                    (unsigned long long)g[5], (unsigned long long)g[6],
+                    (unsigned long long)g[7], (unsigned long long)g[8],
+                    (unsigned long long)g[9], (unsigned long long)g[12],
+                    (unsigned long long)g[13], (unsigned long long)g[14],
+                    (unsigned long long)g[15]);
+            fprintf(stderr, "checkpoint unresolved_stack rsp=0x%llx:",
+                    (unsigned long long)g[4]);
+            for (int k = 0; k < 16; k++) {
+                uint64_t v = 0;
+                if (page_mapped(g[4] + k * 8))
+                    memcpy(&v, (void *)(uintptr_t)((g[4] + k * 8) &
+                                                   0x00ffffffffffffffULL), 8);
+                fprintf(stderr, " [%d]=0x%llx%s", k,
+                        (unsigned long long)v,
+                        target_plausible(v) ? "*" : "");
+            }
+            fprintf(stderr, "\n");
+        }
         fflush(stderr);
         recomp_fatal("unresolved_dispatch");
     }
@@ -709,6 +747,7 @@ static void run_guest(gen_fn fn, void *cpu, uint64_t *last,
      * continuations to execute as guest rsp returns to them. */
     int cont_executed = 0;
     for (;;) {
+        g_cur_cpu = cpu;
         uint64_t *g = (uint64_t *)cpu;
         if (g_tail_target) {
             uint64_t t = g_tail_target;
@@ -782,6 +821,7 @@ static void run_guest(gen_fn fn, void *cpu, uint64_t *last,
     g_tramp_top = frame.prev;
 }
 static void call_target(void *cpu, uint64_t target, const char *kind) {
+    g_cur_cpu = cpu;
     uint64_t *g = (uint64_t *)cpu;
     static const int kSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
     static const char *kSavedName[] = {"rbx", "rbp", "rsi", "rdi",
@@ -1194,6 +1234,7 @@ int recomp_run_entry(void *fn, void *cpu) {
 }
 
 void dispatch_jmp(void *cpu, uint64_t target) {
+    g_cur_cpu = cpu;
     guard_target(cpu, target, "dispatch_jmp");
     struct tramp_frame *top = g_tramp_top;
     if (!top || top->cpu != cpu) {

@@ -228,3 +228,29 @@ s = json.load(open(sys.argv[1]))
 assert s['missing'] == 0 and s['stop_reason'] == 'complete', s
 print('supplement stale-duplicate+abort-split mock OK', s)
 PY
+
+# APK run.log harvest (device 2026-12-28): unresolved computed jump
+# 0x14438aabc existed only in the APK run.log, never in entry.log or
+# as a dispatch literal. APP_LOG must harvest it and lift the
+# mid-function tail alias in the same supplement pass.
+TMP6=$(mktemp -d); trap 'rm -rf "$TMP" "$TMP2" "$TMP3" "$TMP4" "$TMP5" "$TMP6"' EXIT
+mkdir -p "$TMP6/obj" "$TMP6/generated" "$TMP6/pcrecomp/tools/lift" \
+  "$TMP6/pcrecomp/runtime/recomp64_cpu" "$TMP6/app"
+cp "$TMP/pcrecomp/runtime/recomp64_cpu/cpu64.h" \
+   "$TMP6/pcrecomp/runtime/recomp64_cpu/"
+cp "$TMP/pcrecomp/tools/lift/lift64_cpu.py" "$TMP6/pcrecomp/tools/lift/"
+cp "$TMP3/fake.exe" "$TMP6/"
+cat > "$TMP6/generated/chunk-0000.c" <<'EOF6'
+void L_000144491d40(void *cpu) { (void)cpu; }
+void L_000144494c50(void *cpu) { (void)cpu; }
+EOF6
+printf '0x144491d40 100 sub_144491d40\n' > "$TMP6/funcs.txt"
+cc -c -O0 -fPIC "$TMP6/generated/chunk-0000.c" -o "$TMP6/obj/chunk-0000.o"
+printf 'checkpoint FATAL unresolved dispatch_jmp target=0x144491d82 name=L_000144491d82\n' \
+  > "$TMP6/app/run.log"
+LIFT_OUT="$TMP6" PCRECOMP_DIR="$TMP6/pcrecomp" APP_LOG="$TMP6/app/run.log" \
+  bash tools/supplement_lift.sh "$TMP6/fake.exe" > "$TMP6/out.txt" 2>&1 || \
+  { cat "$TMP6/out.txt"; exit 1; }
+grep -q 'mid_function=1' "$TMP6/out.txt"
+nm -g --defined-only "$TMP6"/obj/supp-*.o | grep -qi 'L_000144491d82'
+echo "supplement app-log harvest mock OK"
