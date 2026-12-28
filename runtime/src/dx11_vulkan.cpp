@@ -2576,14 +2576,17 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         if (slot == 7) { copy_desc(cslot==21||cslot==23?52:cslot==22||cslot==46||cslot==56?40:cslot>=24&&cslot!=45?8:64); return; }
       }
       if (cslot == 67 || cslot == 68) {  // ID3D11Fence (7-10 after DeviceChild)
-        uint64_t completed = 0; guest_read(c, self + 232, completed);
+        // Fence state at +256/+264/+272: +232 is kHostPtrOff (DXVK
+        // bridge host pointer) -- storing completed there made the
+        // bridge treat the value as a host COM pointer.
+        uint64_t completed = 0; guest_read(c, self + 256, completed);
         if (slot == 8) { c.gpr[RAX] = completed; return; }
         if (slot == 9) {  // SetEventOnCompletion(value, event)
           if (!c.gpr[8]) { c.gpr[RAX] = kEInvalidArg; return; }
           if (completed >= c.gpr[RDX]) signal_event_handle(c.gpr[8]);
           else {
-            guest_write(c, self + 240, c.gpr[RDX]);
-            guest_write(c, self + 248, c.gpr[8]);
+            guest_write(c, self + 264, c.gpr[RDX]);
+            guest_write(c, self + 272, c.gpr[8]);
           }
           std::fprintf(stderr,
               "checkpoint d3d11 fence SetEventOnCompletion value=%llu "
@@ -2596,13 +2599,13 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
         if (slot == 10) {  // Signal(value)
           if (c.gpr[RDX] > completed) {
             completed = c.gpr[RDX];
-            guest_write(c, self + 232, completed);
+            guest_write(c, self + 256, completed);
           }
           uint64_t pv = 0, pev = 0;
-          guest_read(c, self + 240, pv); guest_read(c, self + 248, pev);
+          guest_read(c, self + 264, pv); guest_read(c, self + 272, pev);
           if (pev && completed >= pv) {
             signal_event_handle(pev);
-            guest_write(c, self + 248, (uint64_t)0);
+            guest_write(c, self + 272, (uint64_t)0);
           }
           c.gpr[RAX] = kSOk; return;
         }
