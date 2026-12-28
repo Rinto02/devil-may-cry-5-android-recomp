@@ -189,27 +189,36 @@ for cf in glob.glob(os.path.join(out, 'generated', '*.c')):
 targets.add(0x144494c50)
 for x in os.environ.get('EXTRA_TARGETS', '').split():
     targets.add(int(x, 16))
-# Runtime-harvested indirect/mid targets: computed jumps (jump
+# Runtime-harvested indirect/mid target: computed jumps (jump
 # tables, vtable-ish thunks) never appear as literals in generated
 # C, so literal scan alone cannot close them (dispatch 2611162 ->
-# 0x14251067b). link_entry.sh appends every unresolved target to
-# unresolved-targets.txt and auto-reruns this script; also parse
-# the entry log directly so a manual supplement run harvests too.
-_harv = os.path.join(out, 'unresolved-targets.txt')
-if os.path.exists(_harv):
-    for tok in open(_harv, errors='ignore').read().split():
-        try: targets.add(int(tok, 16))
-        except ValueError: pass
-for _elog in (os.path.join(out, 'link-logs', 'entry.log'),
-              os.environ.get('APP_LOG',
-                             '/sdcard/Download/dmc5-app/run.log')):
-    # APK runs write run.log, not entry.log: device 2026-12-28
-    # unresolved 0x14438aabc existed only in the APK log, so a
-    # supplement run harvested nothing and the lib stayed broken.
+# 0x14251067b). ONLY the latest FATAL target is harvested (last in
+# APK run.log, else last in entry log, else last line appended to
+# unresolved-targets.txt by link_entry auto-closure). Harvesting
+# every historical target (170 on device 2026-12-28) re-demanded
+# long-dead targets and FAILed the lib build after supplement had
+# already reported missing=0. APK runs write run.log, not
+# entry.log: unresolved 0x14438aabc existed only in the APK log.
+_latest = None
+for _elog in (os.environ.get('APP_LOG',
+                             '/sdcard/Download/dmc5-app/run.log'),
+              os.path.join(out, 'link-logs', 'entry.log')):
     if os.path.exists(_elog):
-        for m in re.finditer(r'unresolved dispatch(?:_jmp)? target=(0x[0-9a-fA-F]+)',
-                             open(_elog, errors='ignore').read()):
-            targets.add(int(m.group(1), 16))
+        _hits = re.findall(
+            r'unresolved dispatch(?:_jmp)? target=(0x[0-9a-fA-F]+)',
+            open(_elog, errors='ignore').read())
+        if _hits:
+            _latest = _hits[-1]
+            break
+if _latest is None:
+    _harv = os.path.join(out, 'unresolved-targets.txt')
+    if os.path.exists(_harv):
+        _toks = [t for t in open(_harv, errors='ignore').read().split()
+                 if re.fullmatch(r'0x[0-9a-fA-F]+', t)]
+        if _toks:
+            _latest = _toks[-1]
+if _latest is not None:
+    targets.add(int(_latest, 16))
 defined = set()
 for of in sorted(glob.glob(os.path.join(out, 'obj', '*.o'))):
     st = os.stat(of)

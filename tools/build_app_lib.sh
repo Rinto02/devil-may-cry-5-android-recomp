@@ -29,48 +29,59 @@ else
   }
   collect_objs
   [ "${#objs[@]}" -gt 0 ] || { echo "FAIL: no objects in $OUT/obj (run link_entry.sh first)"; exit 1; }
-  # Harvest unresolved dispatch targets from the APK run.log (and the
-  # Termux entry log) BEFORE linking. Device 2026-12-28: presents=240,
-  # AK threads alive, GetDefaultAudioEndpoint OK, then computed jump
-  # to 0x14438aabc -- not a literal/.pdata start, so no L_ symbol in
-  # the lib and the app died FATAL unresolved. Rebuilding the lib
-  # alone relinked the same objects and could never fix that; the
-  # missing target must be supplement-lifted (mid-function tail
-  # alias) from the owner's exe first. Only runs when a harvested
-  # target is actually undefined, so normal rebuilds stay fast.
+  # Harvest ONLY the latest unresolved dispatch target (last FATAL
+  # in the APK run.log, else last in the Termux entry log) BEFORE
+  # linking. Device 2026-12-28: presents=240, AK threads alive,
+  # GetDefaultAudioEndpoint OK, then computed jump to 0x14438aabc --
+  # not a literal/.pdata start, so no L_ symbol in the lib and the
+  # app died FATAL unresolved. Rebuilding the lib alone relinked
+  # the same objects and could never fix that; the missing target
+  # must be supplement-lifted (mid-function tail alias) from the
+  # owner's exe first. Harvesting every historical target from both
+  # logs + the accumulated unresolved-targets.txt (170 targets on
+  # device) re-demanded long-dead targets and FAILed the lib build
+  # even after supplement reported missing=0 defined=513167. Old
+  # targets are already defined or irrelevant; only the latest
+  # FATAL gates this rebuild. Only runs when that target is
+  # actually undefined, so normal rebuilds stay fast.
   # SKIP_SUPPLEMENT=1 opts out (lib then still lacks the symbol).
   if [ "${SKIP_SUPPLEMENT:-0}" != 1 ]; then
     mkdir -p "$OUT"
     python3 - "$OUT" "$DEST/run.log" <<'PY'
 import os, re, sys
 out, app_log = sys.argv[1], sys.argv[2]
-found = set()
+latest = None
 for path in (app_log, os.path.join(out, 'link-logs', 'entry.log')):
     try:
         text = open(path, errors='ignore').read()
     except OSError:
         continue
-    found.update(m.group(1).lower() for m in re.finditer(
-        r'unresolved dispatch(?:_jmp)? target=(0x[0-9a-fA-F]+)', text))
+    hits = re.findall(
+        r'unresolved dispatch(?:_jmp)? target=(0x[0-9a-fA-F]+)', text)
+    if hits:
+        latest = hits[-1].lower()
+        break
 harv = os.path.join(out, 'unresolved-targets.txt')
-try:
-    found.update(t.lower() for t in open(harv, errors='ignore').read().split()
-                 if re.fullmatch(r'0x[0-9a-fA-F]+', t))
-except OSError:
-    pass
-if found:
-    with open(harv, 'w') as f:
-        f.write('\n'.join(sorted(found)) + '\n')
-    print('app_lib: harvested unresolved targets: ' +
-          ' '.join(sorted(found)))
+# Overwrite, never accumulate: stale targets must not gate rebuilds.
+with open(harv, 'w') as f:
+    if latest:
+        f.write(latest + '\n')
+if latest:
+    print('app_lib: harvested latest unresolved target: ' + latest)
 PY
     if [ -s "$OUT/unresolved-targets.txt" ]; then
+      # Defined check via herestring, NOT `printf | grep -q`: with
+      # 513k defined symbols printf fills the pipe, grep -q exits on
+      # first match, printf dies SIGPIPE and pipefail reports the
+      # pipeline failed -- defined targets looked missing, supplement
+      # ran, verify still FAILed (device 2026-12-28, 52 false
+      # missing after supplement missing=0).
+      is_defined() { grep -qx "$(printf 'l_%012x' "$1")" <<<"$defined_syms"; }
       defined_syms=$(nm -g --defined-only "${objs[@]}" 2>/dev/null \
         | grep -oiE 'L_[0-9a-f]{12}' | tr 'A-Z' 'a-z' | sort -u || true)
       missing=""
       for t in $(cat "$OUT/unresolved-targets.txt"); do
-        name=$(printf 'l_%012x' "$t")
-        printf '%s\n' "$defined_syms" | grep -qx "$name" || missing="$missing $t"
+        is_defined "$t" || missing="$missing $t"
       done
       if [ -n "$missing" ]; then
         EXE_PATH="${EXE:-${GAME_DIR:-/sdcard/Download/Maglev/DevilMayCry5}/DevilMayCry5.exe}"
@@ -82,8 +93,7 @@ PY
           | grep -oiE 'L_[0-9a-f]{12}' | tr 'A-Z' 'a-z' | sort -u || true)
         still=""
         for t in $missing; do
-          name=$(printf 'l_%012x' "$t")
-          printf '%s\n' "$defined_syms" | grep -qx "$name" || still="$still $t"
+          is_defined "$t" || still="$still $t"
         done
         [ -z "$still" ] || { echo "FAIL: supplement did not define:$still (see $OUT/supp-summary.json)"; exit 1; }
         echo "app_lib: supplement defined:$missing"

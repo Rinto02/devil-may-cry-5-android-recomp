@@ -26,7 +26,7 @@ printf 'checkpoint FATAL unresolved dispatch_jmp target=0x144492134\n' \
 CC="$CC" CXX="$CXX" LIFT_OUT="$TMP" APP_OUT="$TMP/app" \
   bash "$ROOT/tools/build_app_lib.sh" >"$TMP/build2.log" 2>&1 || \
   { cat "$TMP/build2.log"; exit 1; }
-grep -q 'harvested unresolved targets: 0x144492134' "$TMP/build2.log"
+grep -q 'harvested latest unresolved target: 0x144492134' "$TMP/build2.log"
 grep -q 'already defined' "$TMP/build2.log"
 printf 'checkpoint FATAL unresolved dispatch_jmp target=0x14438aabc\n' \
   > "$TMP/app/run.log"
@@ -37,3 +37,32 @@ if CC="$CC" CXX="$CXX" LIFT_OUT="$TMP" APP_OUT="$TMP/app" \
 fi
 grep -q '0x14438aabc need supplement lift but exe not found' "$TMP/build3.log"
 echo "app lib harvest mock: OK"
+
+# Latest-only + defined-verify (device 2026-12-28): run.log held 170
+# historical targets, supplement reported missing=0 defined=513167,
+# yet lib build FAILed "supplement did not define" 52 old targets.
+# Two bugs: harvest accumulated every old target, and the defined
+# check `printf | grep -q` under pipefail died SIGPIPE on the huge
+# symbol list, so defined looked missing. Now: only the last FATAL
+# in run.log gates, stale unresolved-targets.txt is overwritten,
+# and a defined target early in a >pipe-buffer symbol list counts.
+python3 - "$TMP/chunk.c" <<'PY'
+import sys
+lines = ['void L_000144492134(void *cpu) { (void)cpu; }',
+         'void L_000140000001(void *cpu) { (void)cpu; }']
+lines += ['void L_%012x(void *cpu) { (void)cpu; }' % (0x140001000 + i * 16)
+          for i in range(12000)]
+open(sys.argv[1], 'w').write('\n'.join(lines) + '\n')
+PY
+"$CC" -c -fPIC "$TMP/chunk.c" -o "$TMP/obj/chunk-0000.o"
+printf '0x14438aabc\n0x1424b7400\n' > "$TMP/unresolved-targets.txt"
+printf 'checkpoint FATAL unresolved dispatch_jmp target=0x14438aabc\ncheckpoint FATAL unresolved dispatch_jmp target=0x140000001\n' \
+  > "$TMP/app/run.log"
+CC="$CC" CXX="$CXX" LIFT_OUT="$TMP" APP_OUT="$TMP/app" \
+  GAME_DIR="$TMP/no-game" \
+  bash "$ROOT/tools/build_app_lib.sh" >"$TMP/build4.log" 2>&1 || \
+  { cat "$TMP/build4.log"; exit 1; }
+grep -q 'harvested latest unresolved target: 0x140000001' "$TMP/build4.log"
+grep -q 'already defined' "$TMP/build4.log"
+[ "$(cat "$TMP/unresolved-targets.txt")" = "0x140000001" ]
+echo "app lib latest-only harvest mock: OK"
