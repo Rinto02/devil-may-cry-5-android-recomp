@@ -2,5 +2,5 @@
 <resources>
     <string name="app_name">Devil May Cry 5</string>
     <!-- Honest shell status: shown on screen until real game code exists. -->
-    <string name="shell_status">DMC5 recomp shell diagnostic — Vulkan clear/present test, no game code yet</string>
+    <string name="shell_status">Devil May Cry 5 — Android recomp\nLoad libs (libdmc5game/libdmc5gen + libc++) then START</string>
 </resources>

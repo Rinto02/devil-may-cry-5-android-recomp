@@ -90,6 +90,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final int REQ_LIBS = 44;
     // Libraries built in Termux by tools/build_app_lib.sh.
     private static final String GAME_LIB = "libdmc5game.so";
+    private static final String GEN_LIB = "libdmc5gen.so"; // alias on import
     private static final String TEST_LIB = "libdmc5apptest.so";
     private static final String CXX_LIB = "libc++_shared.so";
     private static final String GAME_DIR = "/storage/emulated/0/Download/Maglev/DevilMayCry5";
@@ -97,6 +98,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private boolean devKeyboard, devMouse, devGamepad;
 
     private TextView statusView;
+    private LinearLayout actionBar, libBar;
+    private boolean gameStarted = false;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private int padButtons = 0;
     private float padLx, padLy, padRx, padRy;
@@ -105,7 +108,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         @Override public void run() {
             if (statusView != null) {
                 String nativeStatus = nativeLoaded ? nativeStatus() : "native library NOT loaded";
-                statusView.setText(getString(R.string.shell_status) + "\n" + nativeStatus);
+                statusView.setText(gameStarted ? "DMC5  " + nativeStatus
+                        : getString(R.string.shell_status) + "\n" + nativeStatus);
             }
             handler.postDelayed(this, 1000);
         }
@@ -173,8 +177,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         root.addView(statusView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT));
-        root.addView(buildActionBar());
-        root.addView(buildLibBar());
+        actionBar = buildActionBar(); root.addView(actionBar);
+        libBar = buildLibBar(); root.addView(libBar);
         root.addView(buildTouchCluster(true));
         root.addView(buildTouchCluster(false));
         setContentView(root);
@@ -386,7 +390,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             startActivityForResult(i, REQ_LIBS);
         }));
         bar.addView(actionButton("Run test", () -> runLib(TEST_LIB, false)));
-        bar.addView(actionButton("Run game", () -> runLib(GAME_LIB, true)));
+        bar.addView(actionButton("START", () -> runLib(GAME_LIB, true)));
         bar.addView(actionButton("Log", this::showRunLog));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -413,10 +417,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     Uri.parse("package:" + getPackageName())));
             return;
         }
+        String gameDir = getSharedPreferences("dmc5", MODE_PRIVATE)
+                .getString("game_dir", GAME_DIR);
         File cxx = new File(libDir(), CXX_LIB);
+        if (needsGame) { gameStarted = true;
+            if (actionBar != null) actionBar.setVisibility(android.view.View.GONE);
+            if (libBar != null) libBar.setVisibility(android.view.View.GONE); }
         showStatus("[app-lib] " + name + ": " + nativeRunApp(lib.getAbsolutePath(),
                 cxx.isFile() ? cxx.getAbsolutePath() : "",
-                needsGame ? GAME_DIR : "", runLog().getAbsolutePath()));
+                needsGame ? gameDir : "", runLog().getAbsolutePath()));
     }
 
     private void importLibs(List<Uri> uris) {
@@ -429,6 +438,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
                 if (c != null && c.moveToFirst()) name = c.getString(0);
             }
+            if (GEN_LIB.equals(name)) name = GAME_LIB; // Termux alias
             if (!GAME_LIB.equals(name) && !TEST_LIB.equals(name) && !CXX_LIB.equals(name)) {
                 done.append("skipped ").append(name).append("; ");
                 continue;
@@ -526,6 +536,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             col.addView(touchRow(touchButton("LEFT", 1 << 10), "",
                                  touchButton("RIGHT", 1 << 11)));
             col.addView(touchRow("", touchButton("DOWN", 1 << 9), ""));
+            col.addView(touchRow(touchButton("L3", 1 << 14), touchButton("SELECT", 1 << 13)));
         } else {
             col.addView(touchRow(touchButton("RB", 1 << 4),
                                  touchButton("RT", 1 << 5)));
@@ -533,6 +544,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             col.addView(touchRow(touchButton("X", 1 << 1), "",
                                  touchButton("B", 1 << 2)));
             col.addView(touchRow("", touchButton("A", 1 << 3), ""));
+            col.addView(touchRow(touchButton("R3", 1 << 15), touchButton("START", 1 << 12)));
         }
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -575,6 +587,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             } catch (SecurityException e) {
                 Log.w(TAG, "[prepare-v1] persistable permission denied: " + e);
             }
+            String docId = DocumentsContract.getTreeDocumentId(uri);
+            if (docId != null && docId.startsWith("primary:"))
+                getSharedPreferences("dmc5", MODE_PRIVATE).edit()
+                    .putString("game_dir", "/storage/emulated/0/"
+                            + docId.substring(8)).apply();
             showStatus("[prepare-v1] scanning your game folder + hashing exe…");
             new Thread(() -> scanGameFolder(uri), "prepare-scan").start();
         } else if (request == REQ_EXPORT) {

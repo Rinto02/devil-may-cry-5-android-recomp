@@ -5,7 +5,7 @@ cannot ship it. Termux builds it into a library and the APK loads it,
 which gives it a window for DXVK. ABI: `runtime/include/dmc5rt/app_entry.h`.
 
 Needs the APK from the "DXVK triangle test" workflow, artifact
-`dmc5-recomp-dxvk-shell-apk`.
+`dmc5-recomp-apk` (stable-signed release, installs in place).
 
 ## Step 1: probe (no game files)
 
@@ -23,7 +23,10 @@ screen fades through red, green and blue for about ten seconds, and
     bash tools/link_entry.sh      # as before: objects up to date
     bash tools/build_app_lib.sh
 
-**Load libs** → `libdmc5game.so` + `libc++_shared.so` → **Run game**. The
+**Load libs** → `libdmc5game.so` (or its `libdmc5gen.so` alias) +
+`libc++_shared.so` → **START**. Game folder: pick it once with
+**Game folder** (Prepare validates exe hash; path is remembered),
+default `Download/Maglev/DevilMayCry5`. The
 first press asks for "All files access" (the game folder is read from
 `Download/Maglev/DevilMayCry5`).
 
@@ -34,4 +37,6 @@ first press asks for "All files access" (the game folder is read from
 - The Termux-side auto-closure loop does not run inside the app: an
   `unresolved dispatch` in the log still needs `link_entry.sh`, then
   `build_app_lib.sh` again.
-- Each CI APK has a new debug signature: uninstall the old one first.
+- CI APK is stable-signed (secret keystore): install in place,
+  saves/imported libs survive. First install over an old debug-signed
+  shell needs one uninstall.

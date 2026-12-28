@@ -59,14 +59,26 @@ jobs:
       - name: Build triangle APK
         working-directory: dxvk-test/android
         run: gradle :app:assembleDebug --stacktrace
-      - name: Build shell APK with bundled DXVK
+      - name: Build shell APK with bundled DXVK (stable-signed release)
         working-directory: android
-        run: gradle :app:assembleDebug --stacktrace
+        env:
+          SIGN_KEYSTORE_B64: ${{ secrets.DMC5_RECOMP_SIGN_KEYSTORE_B64 }}
+          SIGN_PASS: ${{ secrets.DMC5_RECOMP_SIGN_PASS }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGN_KEYSTORE_B64" && test -n "$SIGN_PASS" || {
+            echo "FAIL stable signing secrets missing"; exit 1; }
+          echo "$SIGN_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/sign.p12"
+          DMC5_SIGN_KEYSTORE="$RUNNER_TEMP/sign.p12" DMC5_SIGN_PASS="$SIGN_PASS" \
+            gradle :app:assembleRelease -PversionCode=$((1000 + GITHUB_RUN_NUMBER)) --stacktrace
+          rm -f "$RUNNER_TEMP/sign.p12"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs \
+            app/build/outputs/apk/release/*.apk | head -5
       - name: Verify DXVK libs inside both APKs
         run: |
           set -e
           for apk in dxvk-test/android/app/build/outputs/apk/debug/*.apk \
-                     android/app/build/outputs/apk/debug/*.apk; do
+                     android/app/build/outputs/apk/release/*.apk; do
             echo "== $apk"
             unzip -l "$apk" | grep -E 'lib/arm64-v8a/.*\.so'
             for lib in libdxvk_d3d11.so libdxvk_dxgi.so libSDL3.so; do
@@ -74,7 +86,7 @@ jobs:
                 || { echo "FAIL $apk missing $lib"; exit 1; }
             done
           done
-          unzip -l android/app/build/outputs/apk/debug/*.apk \
+          unzip -l android/app/build/outputs/apk/release/*.apk \
             | grep -q 'lib/arm64-v8a/libdmc5recomp_shell.so'
           echo "APK DXVK bundle check OK"
       - uses: actions/upload-artifact@v4
@@ -83,5 +95,5 @@ jobs:
           path: dxvk-test/android/app/build/outputs/apk/debug/*.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: dmc5-recomp-dxvk-shell-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: dmc5-recomp-apk
+          path: android/app/build/outputs/apk/release/*.apk
