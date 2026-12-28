@@ -614,3 +614,23 @@ proof pending: shader/present/title not claimed.
   Device proof ⬜: gate sequence must show `xaudio2_create` or
   MMDeviceEnumerator co_create, `term_field68 != 0`; audible
   audio still unproven, no fix claim until then.
+
+## 2026-12-28 PocketKiln MIT cross-check: WASAPI endpoint gaps
+
+- Cross-checked Hcode91/PocketKiln (MIT own code; GPL parts
+  excluded, see NOTICE.md) runtime64 WASAPI + DXVK dispatch
+  against ours. DXVK side: no gap — float-by-value context methods
+  (ClearDepthStencilView xmm3, Set/GetResourceMinLOD xmm2/xmm0)
+  and Present counting already handled; com_bridge 88/0, audit OK.
+- Audio gaps found and fixed (own implementation): IMMDevice QI
+  for IMMEndpoint + GetDataFlow (was E_NOINTERFACE), capture flow
+  now empty collection / E_NOTFOUND default instead of handing
+  back the render device, shared-mode IsFormatSupported returns
+  S_FALSE + closest 48 kHz mix format instead of
+  AUDCLNT_E_UNSUPPORTED_FORMAT, property store gained
+  DeviceInterface_FriendlyName/DeviceDesc keys and unknown keys
+  return VT_EMPTY instead of a name string.
+- Host: shim_batch4 617/0. Device proof ⬜: rerun must show
+  `audio QI IMMEndpoint ok` / endpoint+activate counters moving,
+  `wwise_term_guard field68 != 0`; audible audio still unproven,
+  Term guard remains a bypass until then.

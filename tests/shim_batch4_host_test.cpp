@@ -653,7 +653,7 @@ int main() {
   CHECK(com_call(device,4,0,PP)==0);  // OpenPropertyStore
   uint64_t props=0; guest_read(ctx,PP,props); CHECK(props!=0);
   uint32_t pcount=0; guest_write(ctx,PP,(uint32_t)0);
-  CHECK(com_call(props,3,PP)==0); guest_read(ctx,PP,pcount); CHECK(pcount==3);
+  CHECK(com_call(props,3,PP)==0); guest_read(ctx,PP,pcount); CHECK(pcount==5);
   CHECK(com_call(props,4,0,G1)==0);  // GetAt(0) friendly-name key
   std::memset(ctx.mem+BUF,0,64);
   CHECK(com_call(props,5,G1,BUF)==0);  // GetValue -> VT_LPWSTR
@@ -819,6 +819,42 @@ int main() {
   uint64_t coll=0; guest_read(ctx,PP,coll); CHECK(coll!=0);
   uint32_t coll_n=0; guest_write(ctx,PP,(uint32_t)0);
   CHECK(com_call(coll,3,PP)==0); guest_read(ctx,PP,coll_n); CHECK(coll_n==1);
+  // PocketKiln cross-check gaps: IMMEndpoint QI/GetDataFlow,
+  // capture flow empty/E_NOTFOUND, shared IsFormatSupported
+  // S_FALSE+closest, unknown property VT_EMPTY.
+  put_guid(G2,0x1BE09788,0x6894,0x4089,{0x85,0x86,0x9A,0x2A,0x6C,0x26,0x5A,0xC5});
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(device,0,G2,PP)==0);  // QI IMMEndpoint
+  uint64_t endpoint=0; guest_read(ctx,PP,endpoint); CHECK(endpoint!=0);
+  uint32_t flow=9; guest_write(ctx,PP,flow);
+  CHECK(com_call(endpoint,3,PP)==0); guest_read(ctx,PP,flow); CHECK(flow==0);
+  guest_write(ctx,PP,(uint64_t)0xdead);
+  CHECK(com_call(enumerator,4,1,1,PP)==0x80070490ull);  // capture default
+  uint64_t cap_dev=1; guest_read(ctx,PP,cap_dev); CHECK(cap_dev==0);
+  guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(enumerator,3,1,1,PP)==0);  // capture collection
+  uint64_t cap_coll=0; guest_read(ctx,PP,cap_coll); CHECK(cap_coll!=0);
+  guest_write(ctx,PP,(uint32_t)9);
+  CHECK(com_call(cap_coll,3,PP)==0); guest_read(ctx,PP,coll_n); CHECK(coll_n==0);
+  // 44.1kHz format in shared mode -> S_FALSE + closest 48k mix.
+  std::memset(ctx.mem+BUF,0,64);
+  guest_write(ctx,BUF,(uint16_t)3); guest_write(ctx,BUF+2,(uint16_t)2);
+  guest_write(ctx,BUF+4,(uint32_t)44100); guest_write(ctx,BUF+12,(uint16_t)8);
+  guest_write(ctx,BUF+14,(uint16_t)32);
+  stack(0,PP); guest_write(ctx,PP,(uint64_t)0);
+  CHECK(com_call(client,7,0,BUF)==1);  // S_FALSE
+  uint64_t closest=0; guest_read(ctx,PP,closest); CHECK(closest!=0);
+  uint32_t closest_rate=0; guest_read(ctx,closest+4,closest_rate);
+  CHECK(closest_rate==48000);
+  stack(0,PP); guest_write(ctx,PP,(uint64_t)0xdead);
+  CHECK(com_call(client,7,0,mix)==0);  // exact mix format
+  uint64_t closest2=1; guest_read(ctx,PP,closest2); CHECK(closest2==0);
+  // Unknown property key -> VT_EMPTY, not a friendly-name string.
+  put_guid(G1,0x11111111,0x2222,0x3333,{0x44,0x55,0x66,0x77,0x88,0x99,0xAA,0xBB});
+  guest_write(ctx,G1+16,(uint32_t)7);
+  std::memset(ctx.mem+BUF,0xEE,24);
+  CHECK(com_call(props,5,G1,BUF)==0);
+  uint16_t uvt=9; guest_read(ctx,BUF,uvt); CHECK(uvt==0);
   // IAudioClient2/3 slots (QI succeeds, E_NOTIMPL was silent abort).
   guest_write(ctx,PP,(uint32_t)0xdead);
   CHECK(com_call(client3,15,0,PP)==0);  // IsOffloadCapable -> FALSE
