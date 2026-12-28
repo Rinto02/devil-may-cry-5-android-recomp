@@ -8,6 +8,9 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
 
 #ifndef DMC5_ENTRY_SYMBOL
 #define DMC5_ENTRY_SYMBOL "L_000144492134"
@@ -28,13 +31,25 @@ struct sigaction g_old[5];
 
 /* Record where it died, then hand the signal back to the previous
  * handler (ART / debuggerd) so Android still writes its tombstone. */
-void on_fault(int sig, siginfo_t *si, void *) {
+void on_fault(int sig, siginfo_t *si, void *uc) {
     for (int i = 0; i < 5; i++)
         if (kSignals[i] == sig) sigaction(sig, &g_old[i], nullptr);
-    char line[160];
+    // tid + host pc/lr: which thread died and whether the fault is
+    // in lifted guest code, the runtime, or DXVK (2026-12-28 crash
+    // after Present#1 had neither).
+    unsigned long long pc = 0, lr = 0;
+#if defined(__aarch64__)
+    if (uc) {
+        auto *m = &static_cast<ucontext_t *>(uc)->uc_mcontext;
+        pc = m->pc; lr = m->regs[30];
+    }
+#endif
+    char line[256];
     int n = snprintf(line, sizeof line,
-        "checkpoint app_fault sig=%d addr=%p last_dispatch=#%lu target=0x%llx\n",
+        "checkpoint app_fault sig=%d addr=%p tid=%ld pc=0x%llx "
+        "lr=0x%llx last_dispatch=#%lu target=0x%llx\n",
         sig, si ? si->si_addr : nullptr,
+        (long)syscall(SYS_gettid), pc, lr,
         recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0,
         recomp_last_dispatch ? (unsigned long long)recomp_last_dispatch() : 0);
     if (n > 0) { ssize_t w = write(2, line, (size_t)n); (void)w; }

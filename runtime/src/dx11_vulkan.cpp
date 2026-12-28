@@ -839,7 +839,31 @@ struct MethodSig {
   Kind out2_kind = kChild;
   uint32_t out2_cslot = 0;
   int array2_count = -1;
+  // Void method: host rax is leftover garbage (device 2026-12-28:
+  // ClearRTV/UpdateSubresource/CopyResource/ClearState logged hr=
+  // float bits 0xbf1ddd80). Guest wrappers that test eax as an hr
+  // take a bogus error path, so void slots report 0.
+  bool is_void = false;
 };
+// D3D11 void methods by kind+slot (everything else returns hr or a
+// value: GetData/Map/FinishCommandList/GetType/GetContextFlags/
+// IsAnnotationEnabled/marker ints/Signal/Wait keep their return).
+bool void_method(Kind kind, int slot) {
+  if (kind == kContext) {
+    if (slot == 3) return true;  // GetDevice
+    if (slot >= 7 && slot <= 111)
+      return slot != 14 && slot != 29 && slot != 56;
+    if (slot >= 115 && slot <= 133) return true;
+    if (slot == 135 || slot == 136 || slot == 137 || slot == 139 ||
+        slot == 144 || slot == 145)
+      return true;
+    return false;
+  }
+  if (kind == kDevice)
+    return slot == 40 || slot == 43 || slot == 50 || slot == 61;
+  if (kind == kChild) return slot == 3;  // GetDevice
+  return false;
+}
 bool sig_for(Kind kind, int slot, uint32_t cslot, MethodSig& s) {
   auto set = [&](const char* a, Kind ok = kChild, uint32_t cs = 0,
                  int ac = -1, bool r64 = false) {
@@ -1835,8 +1859,9 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
       default: return fail(kEFail, "bad signature");
     }
   }
+  sig.is_void = void_method(kind, slot);
   uint64_t ret = call_host(host, slot, ha);
-  uint32_t hr = (uint32_t)ret;
+  uint32_t hr = sig.is_void ? 0 : (uint32_t)ret;
   {  // Bridge calls were silent: a host hr failure (EnumOutputs /
      // CreateSwapChain / ...) left no live trace and the guest
      // retry loop looked like a waiter stall (2026-12-28 APK).
@@ -1900,7 +1925,13 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   }
   if (out_idx >= 0) {
     uint64_t pp = ga[out_idx];
-    if ((int32_t)hr >= 0 && out_host) {
+    if (!pp) {
+      // Null COM out is legal where the API marks it optional
+      // (device 2026-12-28: GetFullscreenState(NULL,NULL) after
+      // Present failed E_INVALIDARG here). Drop the host ref the
+      // call returned; the hr stands.
+      if (out_host) { uint64_t ha2[11] = {}; call_host(out_host, 2, ha2); }
+    } else if ((int32_t)hr >= 0 && out_host) {
       Kind wk = sig.out_kind;
       uint32_t cs = sig.out_cslot;
       if (args[out_idx] == 'i') {

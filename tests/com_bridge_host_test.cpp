@@ -129,6 +129,14 @@ static uint64_t h_output_desc(void*, uint8_t* d) {
 static uint64_t h_present(void*, uint64_t, uint64_t) {
   g_present_calls++; return 0;
 }
+// GetFullscreenState(pFullscreen, ppTarget): both optional.
+static uint64_t h_fullscreen(void*, uint32_t* fs, void** pp) {
+  if (fs) *fs = 1;
+  if (pp) { g_output.refs++; *pp = &g_output; }
+  return 0;
+}
+// Void context method: host rax is leftover float bits, not an hr.
+static uint64_t h_void_garbage(void*) { return 0xbf1ddd80u; }
 static int g_composition_calls = 0, g_forhwnd_calls = 0;
 static uint64_t g_forhwnd_hwnd = 0;
 static uint64_t h_composition(void*, uint64_t, uint64_t, uint64_t,
@@ -290,6 +298,11 @@ int main() {
   g_vts[4][141] = (void*)&h_marker;
   g_vts[5][8] = (void*)&h_present;
   g_vts[5][9] = (void*)&h_getbuffer;
+  g_vts[5][11] = (void*)&h_fullscreen;
+  g_vts[4][48] = (void*)&h_void_garbage;  // UpdateSubresource
+  g_vts[4][50] = (void*)&h_void_garbage;  // ClearRenderTargetView
+  g_vts[4][47] = (void*)&h_void_garbage;  // CopyResource
+  g_vts[4][110] = (void*)&h_void_garbage; // ClearState
   g_vts[0][15] = (void*)&h_forhwnd;
   g_vts[0][24] = (void*)&h_composition;
   g_vts[2][24] = (void*)&h_check_overlay;
@@ -349,6 +362,22 @@ int main() {
   uint64_t bb=0; guest_read(ctx,F,bb); CHECK(bb!=0);
   CHECK(com_bridge_host_ptr(ctx,bb)==&g_tex);
   CHECK(com_call(swap,8,1,0)==0 && g_present_calls==1);
+  // GetFullscreenState NULL outs are legal (device 2026-12-28:
+  // bridge failed E_INVALIDARG after Present). Null pp drops the
+  // host ref; BOOL still written when its pointer is given.
+  {
+    int orefs = g_output.refs;
+    CHECK(com_call(swap,11,0,0)==0);
+    CHECK(g_output.refs==orefs);
+    guest_write(ctx,G,(uint32_t)0);
+    CHECK(com_call(swap,11,G,0)==0);
+    uint32_t fs=0; guest_read(ctx,G,fs); CHECK(fs==1);
+    CHECK(g_output.refs==orefs);
+    guest_write(ctx,F,(uint64_t)0);
+    CHECK(com_call(swap,11,0,F)==0);
+    uint64_t tgt=0; guest_read(ctx,F,tgt);
+    CHECK(tgt && com_bridge_host_ptr(ctx,tgt)==&g_output);
+  }
   // Composition swapchain translates to host ForHwnd (DXVK Android
   // has no composition surface; guest retry loop was the APK stall).
   dx11_set_host_window((void*)(uintptr_t)0x1234);
@@ -370,6 +399,13 @@ int main() {
   CHECK(com_call(context,12,36,0,0)==0 && g_draw_calls==1);
   CHECK(g_last_draw_args[0]==36);
   CHECK(com_call(context,41,4,2,1)==0 && g_draw_calls==2);
+  // Void context slots report 0, not host rax garbage (float bits
+  // 0xbf1ddd80 on device): guest hr checks must not see failure.
+  stack(0,0); stack(1,0); stack(2,0);
+  CHECK(com_call(context,48,bb,0,G)==0);   // UpdateSubresource
+  CHECK(com_call(context,50,bb,G)==0);     // ClearRenderTargetView
+  CHECK(com_call(context,47,bb,bb)==0);  // CopyResource
+  CHECK(com_call(context,110)==0);           // ClearState
   // Getter array-out wraps host objects.
   std::memset(ctx.mem+G,0,64);
   CHECK(com_call(context,72,0,2,G)==0);
@@ -395,10 +431,11 @@ int main() {
   // second-array device proof here, setter sig covered by host
   // generic slot returning 0 with unwrapped arrays validated in
   // h_om_set_uav only when called; call it with rtv as uav slot
-  // would fail host check, so assert bridge forwards (hr from host).
+  // would fail host check. OMSetRTAndUAV is void: bridge forwards
+  // and reports 0 regardless of host rax.
   guest_write(ctx,G+40,rtv);
   stack(0,2); stack(1,1); stack(2,G+40); stack(3,0);
-  CHECK(com_call(context,34,1,G+32,dsv)==0x80004005u);
+  CHECK(com_call(context,34,1,G+32,dsv)==0);
   // Shader getter: ppShader + instance array + in/out count.
   std::memset(ctx.mem+G,0,64); guest_write(ctx,G+32,(uint32_t)1);
   CHECK(com_call(context,74,G,G+16,G+32)==0);
