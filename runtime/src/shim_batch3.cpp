@@ -1213,10 +1213,244 @@ void s_rtl_capture_context(GuestCtx& c) {
     std::memcpy(c.mem + b + 0x1A0 + i * 16, c.ymm[i], 16);
   c.gpr[RAX] = 0;
 }
-void s_rtl_lookup_function_entry(GuestCtx& c) {
-  c.gpr[RAX] = 0;  // no .pdata unwind table bound yet: honest null
+// Real .pdata unwind (device 2026-12-28 APK presents=1 stall:
+// dispatch climbing ~240k/s with last=import#89
+// RtlLookupFunctionEntry, reads/presents frozen, IO/job waiters
+// parked). The old honest-null made every guest stack walk treat
+// each frame as a leaf; a walk that re-captures/retrying on a null
+// entry spins forever and never submits the next frame's work.
+// Parse the guest PE exception directory (entry 3) and binary
+// search RUNTIME_FUNCTION entries like the real ntdll.
+struct PdataDir { uint64_t base = 0, table = 0; uint32_t count = 0; };
+PdataDir pdata_dir(GuestCtx& c) {
+  static std::atomic<uint64_t> cached_base{0};
+  static std::atomic<uint64_t> cached_table{0};
+  static std::atomic<uint32_t> cached_count{0};
+  uint64_t base = c.image_base ? c.image_base : 0x140000000ull;
+  if (cached_base.load() == base && cached_table.load())
+    return {base, cached_table.load(), cached_count.load()};
+  uint32_t pe_off = 0, magic = 0, rva = 0, size = 0;
+  if (!guest_read(c, base + 0x3C, pe_off) || pe_off > 0x1000 ||
+      !guest_read(c, base + pe_off, magic) || magic != 0x4550)
+    return {base, 0, 0};
+  uint64_t dir = base + pe_off + 24 + 112 + 3 * 8;  // PE32+ dirs
+  if (!guest_read(c, dir, rva) || !guest_read(c, dir + 4, size) ||
+      !rva || size < 12)
+    return {base, 0, 0};
+  PdataDir d{base, base + rva, size / 12};
+  cached_base.store(base); cached_table.store(d.table);
+  cached_count.store(d.count);
+  std::fprintf(stderr,
+      "checkpoint rtl_pdata base=0x%llx table=0x%llx entries=%u\n",
+      (unsigned long long)base, (unsigned long long)d.table, d.count);
+  return d;
 }
-void s_rtl_virtual_unwind(GuestCtx& c) { c.gpr[RAX] = 0; }
+uint64_t pdata_lookup(GuestCtx& c, uint64_t pc, uint64_t* base_out) {
+  PdataDir d = pdata_dir(c);
+  if (base_out) *base_out = d.base;
+  if (!d.table || pc < d.base) return 0;
+  uint32_t rva = (uint32_t)(pc - d.base);
+  uint32_t lo = 0, hi = d.count;
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2;
+    uint32_t begin = 0, end = 0;
+    if (!guest_read(c, d.table + (uint64_t)mid * 12, begin) ||
+        !guest_read(c, d.table + (uint64_t)mid * 12 + 4, end))
+      return 0;
+    if (rva < begin) hi = mid;
+    else if (rva >= end) lo = mid + 1;
+    else return d.table + (uint64_t)mid * 12;
+  }
+  return 0;
+}
+void s_rtl_lookup_function_entry(GuestCtx& c) {
+  // (controlPc, imageBaseOut, historyTable)
+  static std::atomic<uint64_t> calls{0}, hits{0};
+  uint64_t base = 0;
+  uint64_t entry = pdata_lookup(c, c.gpr[RCX], &base);
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], base);
+  uint64_t n = calls++;
+  if (entry) hits++;
+  if (n < 4 || (n + 1) % 100000 == 0)
+    std::fprintf(stderr,
+        "checkpoint rtl_lookup count=%llu hits=%llu pc=0x%llx entry=0x%llx\n",
+        (unsigned long long)(n + 1), (unsigned long long)hits.load(),
+        (unsigned long long)c.gpr[RCX], (unsigned long long)entry);
+  c.gpr[RAX] = entry;
+}
+// CONTEXT x64 offsets (same layout s_rtl_capture_context writes).
+uint64_t ctx_reg_off(int reg) {  // reg: 0=rax..15=r15 (unwind coding)
+  static const uint64_t off[16] = {0x78,0x80,0x88,0x90,0x98,0xA0,0xA8,0xB0,
+                                   0xB8,0xC0,0xC8,0xD0,0xD8,0xE0,0xE8,0xF0};
+  return off[reg & 15];
+}
+bool ctx_read64(GuestCtx& c, uint64_t ctx, uint64_t off, uint64_t& v) {
+  return guest_read(c, ctx + off, v);
+}
+void ctx_write64(GuestCtx& c, uint64_t ctx, uint64_t off, uint64_t v) {
+  guest_write(c, ctx + off, v);
+}
+uint64_t rtl_unwind_entry(GuestCtx& c, uint32_t handler_type, uint64_t base,
+                          uint64_t pc, uint64_t entry, uint64_t ctx,
+                          uint64_t* handler_data, uint64_t* establisher,
+                          int depth) {
+  uint32_t begin = 0, end = 0, unwind_rva = 0;
+  if (!entry || depth > 4 ||
+      !guest_read(c, entry, begin) || !guest_read(c, entry + 4, end) ||
+      !guest_read(c, entry + 8, unwind_rva) || !unwind_rva)
+    return 0;
+  uint64_t ui = base + unwind_rva;
+  uint8_t ver_flags = 0, prolog = 0, ncode = 0, frame = 0;
+  if (!guest_read(c, ui, ver_flags) || !guest_read(c, ui + 1, prolog) ||
+      !guest_read(c, ui + 2, ncode) || !guest_read(c, ui + 3, frame))
+    return 0;
+  uint32_t flags = ver_flags >> 3;
+  int frame_reg = frame & 15;
+  uint64_t frame_off = (uint64_t)(frame >> 4) * 16;
+  uint64_t rsp = 0;
+  if (!ctx_read64(c, ctx, ctx_reg_off(4), rsp)) return 0;
+  uint64_t frame_base = rsp;
+  if (frame_reg) {
+    uint64_t fv = 0;
+    if (ctx_read64(c, ctx, ctx_reg_off(frame_reg), fv))
+      frame_base = fv - frame_off;
+  }
+  uint32_t pc_off = pc >= base + begin ? (uint32_t)(pc - base - begin)
+                                       : 0xffffffffu;
+  bool in_prolog = pc_off < prolog;
+  for (int i = 0; i < ncode;) {
+    uint8_t code_off = 0, op_info = 0;
+    if (!guest_read(c, ui + 4 + i * 2, code_off) ||
+        !guest_read(c, ui + 4 + i * 2 + 1, op_info))
+      break;
+    int op = op_info & 15, info = op_info >> 4;
+    int slots = 1;
+    uint16_t next16 = 0; uint32_t next32 = 0;
+    auto rd16 = [&](int at) {
+      uint16_t v = 0; guest_read(c, ui + 4 + at * 2, v); return v; };
+    auto rd32 = [&](int at) {
+      uint32_t v = 0; guest_read(c, ui + 4 + at * 2, v); return v; };
+    // Only unwind codes already executed at pc (prolog walk).
+    bool apply = !in_prolog || code_off <= pc_off;
+    uint64_t v = 0;
+    switch (op) {
+      case 0:  // PUSH_NONVOL
+        if (apply && guest_read(c, rsp, v)) {
+          ctx_write64(c, ctx, ctx_reg_off(info), v); rsp += 8; }
+        break;
+      case 1:  // ALLOC_LARGE
+        if (info == 0) { next16 = rd16(i + 1); slots = 2;
+          if (apply) rsp += (uint64_t)next16 * 8;
+        } else { next32 = rd32(i + 1); slots = 3;
+          if (apply) rsp += next32; }
+        break;
+      case 2:  // ALLOC_SMALL
+        if (apply) rsp += (uint64_t)(info + 1) * 8;
+        break;
+      case 3:  // SET_FPREG
+        if (apply) rsp = frame_base;
+        break;
+      case 4:  // SAVE_NONVOL
+        next16 = rd16(i + 1); slots = 2;
+        if (apply && guest_read(c, frame_base + (uint64_t)next16 * 8, v))
+          ctx_write64(c, ctx, ctx_reg_off(info), v);
+        break;
+      case 5:  // SAVE_NONVOL_FAR
+        next32 = rd32(i + 1); slots = 3;
+        if (apply && guest_read(c, frame_base + next32, v))
+          ctx_write64(c, ctx, ctx_reg_off(info), v);
+        break;
+      case 6:  // SAVE_XMM128 (v1) / EPILOG (v2): info=xmm reg
+        next16 = rd16(i + 1); slots = 2;
+        if (apply && (ver_flags & 7) < 2 &&
+            guest_range(c, frame_base + (uint64_t)next16 * 8, 16) &&
+            guest_range(c, ctx + 0x1A0 + (uint64_t)info * 16, 16))
+          std::memcpy(guest_ptr(c, ctx + 0x1A0 + (uint64_t)info * 16),
+                      guest_ptr(c, frame_base + (uint64_t)next16 * 8), 16);
+        break;
+      case 7:  // SAVE_XMM128_FAR (v1) / SPARE (v2)
+        next32 = rd32(i + 1); slots = 3;
+        if (apply && (ver_flags & 7) < 2 &&
+            guest_range(c, frame_base + next32, 16) &&
+            guest_range(c, ctx + 0x1A0 + (uint64_t)info * 16, 16))
+          std::memcpy(guest_ptr(c, ctx + 0x1A0 + (uint64_t)info * 16),
+                      guest_ptr(c, frame_base + next32), 16);
+        break;
+      case 8:  // SAVE_XMM128
+        next16 = rd16(i + 1); slots = 2;
+        if (apply && guest_range(c, frame_base + (uint64_t)next16 * 8, 16) &&
+            guest_range(c, ctx + 0x1A0 + (uint64_t)info * 16, 16))
+          std::memcpy(guest_ptr(c, ctx + 0x1A0 + (uint64_t)info * 16),
+                      guest_ptr(c, frame_base + (uint64_t)next16 * 8), 16);
+        break;
+      case 9:  // SAVE_XMM128_FAR
+        next32 = rd32(i + 1); slots = 3;
+        if (apply && guest_range(c, frame_base + next32, 16) &&
+            guest_range(c, ctx + 0x1A0 + (uint64_t)info * 16, 16))
+          std::memcpy(guest_ptr(c, ctx + 0x1A0 + (uint64_t)info * 16),
+                      guest_ptr(c, frame_base + next32), 16);
+        break;
+      case 10:  // PUSH_MACHFRAME: ret/cs/eflags/rsp/ss (+err code)
+        if (apply) {
+          uint64_t at = rsp + (info ? 8 : 0);
+          if (guest_read(c, at, v)) ctx_write64(c, ctx, 0xF8, v);
+          if (guest_read(c, at + 24, v)) rsp = v;
+          ctx_write64(c, ctx, ctx_reg_off(4), rsp);
+          if (establisher) *establisher = frame_base;
+          return 0;
+        }
+        break;
+      default: break;
+    }
+    i += slots;
+  }
+  uint64_t tail = ui + 4 + ((uint64_t)ncode + 1) / 2 * 4;
+  if (flags & 4) {  // CHAININFO: chained RUNTIME_FUNCTION at tail
+    return rtl_unwind_entry(c, handler_type, base, pc, tail, ctx,
+                            handler_data, establisher, depth + 1);
+  }
+  uint64_t ret = 0;
+  if (!in_prolog || true) {
+    if (guest_read(c, rsp, ret)) rsp += 8;
+  }
+  ctx_write64(c, ctx, 0xF8, ret);            // Rip
+  ctx_write64(c, ctx, ctx_reg_off(4), rsp);  // Rsp
+  if (establisher) *establisher = frame_base;
+  bool want = (handler_type & 1 && (flags & 1)) ||
+              (handler_type & 2 && (flags & 2));
+  if (want) {
+    uint32_t handler_rva = 0;
+    if (guest_read(c, tail, handler_rva) && handler_rva) {
+      if (handler_data) *handler_data = tail + 4;
+      return base + handler_rva;
+    }
+  }
+  return 0;
+}
+void s_rtl_virtual_unwind(GuestCtx& c) {
+  // (handlerType, imageBase, controlPc, functionEntry, contextRecord,
+  //  handlerDataOut, establisherFrameOut, contextPointers)
+  uint64_t ctx = stack_arg(c, 0);
+  uint64_t hd_out = stack_arg(c, 1);
+  uint64_t est_out = stack_arg(c, 2);
+  uint64_t handler_data = 0, establisher = 0;
+  uint64_t handler = 0;
+  if (ctx && c.gpr[9])
+    handler = rtl_unwind_entry(c, (uint32_t)c.gpr[RCX],
+        c.gpr[RDX] ? c.gpr[RDX]
+                   : (c.image_base ? c.image_base : 0x140000000ull),
+        c.gpr[8], c.gpr[9], ctx, &handler_data, &establisher, 0);
+  if (hd_out) guest_write(c, hd_out, handler_data);
+  if (est_out) guest_write(c, est_out, establisher);
+  static std::atomic<uint64_t> calls{0};
+  uint64_t n = calls++;
+  if (n < 4 || (n + 1) % 100000 == 0)
+    std::fprintf(stderr,
+        "checkpoint rtl_unwind count=%llu pc=0x%llx handler=0x%llx\n",
+        (unsigned long long)(n + 1), (unsigned long long)c.gpr[8],
+        (unsigned long long)handler);
+  c.gpr[RAX] = handler;
+}
 void s_format_message_w(GuestCtx& c) {
   // (flags, source, messageId, languageId, buffer, size, args)
   uint32_t flags = (uint32_t)c.gpr[RCX];

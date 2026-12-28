@@ -1179,11 +1179,18 @@ uint64_t guest_arg(GuestCtx& c, int i) {
   guest_read(c, c.gpr[RSP] + 0x28 + (uint64_t)(i - 3) * 8, v);
   return v;
 }
-void bridge_milestone(Kind kind, int slot, uint32_t hr) {
+void bridge_milestone(Kind kind, int slot, uint32_t hr,
+                      GuestCtx* c = nullptr, uint64_t self = 0) {
   if ((int32_t)hr < 0) return;
   if (kind == kSwapChain && (slot == 8 || slot == 22)) {
     if (!g_init) dx11_init(nullptr);
     dx11_present();
+    // Frame-latency waitable (slot 33 override below): Present
+    // re-signals it like the fake path. Bridge Present never did,
+    // so a guest waiting on it after Present #1 parked INFINITE
+    // (device 2026-12-28 presents=1 stall candidate).
+    if (c && self) { uint64_t ev = 0; guest_read(*c, self + 224, ev);
+      if (ev) signal_event_handle(ev); }
     if (dx11_present_count() <= 3) milestone_note("present");
     if (dx11_present_count() <= 3 || dx11_present_count() % 60 == 0)
       std::fprintf(stderr, "checkpoint dxvk_bridge Present count=%llu\n",
@@ -1676,6 +1683,22 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   if (kind == kContext) { bool handled = false;
     bridge_context_override(c, slot, self, host, &handled);
     if (handled) return true; }
+  if (kind == kSwapChain && slot == 33) {
+    // GetFrameLatencyWaitableObject: host DXVK returns a host
+    // HANDLE value the guest would WaitForSingleObject on -- not a
+    // guest sync handle, wait fails/parks. Hand out our own
+    // auto-reset event (initially signaled), re-signaled by
+    // bridge Present above. Same contract as the fake path.
+    uint64_t ev = 0; guest_read(c, self + 224, ev);
+    if (!ev) {
+      ev = create_event_handle(false, true);
+      guest_write(c, self + 224, ev);
+      std::fprintf(stderr,
+          "checkpoint dxvk_bridge frame_latency_waitable event=0x%llx\n",
+          (unsigned long long)ev);
+    }
+    c.gpr[RAX] = ev; return true;
+  }
   if (kind == kDevice &&
       (slot == 24 || slot == 25 || slot == 26 || slot == 60) &&
       c.gpr[8]) {
@@ -2020,7 +2043,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     uint64_t gv = out_hwnd ? g_last_guest_hwnd.load() : 0;
     guest_write(c, ga[i], gv);
   }
-  bridge_milestone(kind, slot, hr);
+  bridge_milestone(kind, slot, hr, &c, self);
   c.gpr[RAX] = sig.ret64 ? ret : hr;
   return true;
 }

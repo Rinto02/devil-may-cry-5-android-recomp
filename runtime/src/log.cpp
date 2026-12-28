@@ -19,6 +19,7 @@
 #endif
 extern "C" __attribute__((weak)) unsigned long recomp_last_dispatch_no(void);
 extern "C" __attribute__((weak)) uint64_t recomp_last_dispatch(void);
+extern "C" __attribute__((weak)) const char* recomp_last_import(void);
 namespace dmc5rt {
 void log_line(const char* tag, const char* msg) {
 #ifdef __ANDROID__
@@ -424,10 +425,12 @@ void diag_start_heartbeat() {
             std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr,
             "checkpoint heartbeat up=%llds dispatch=%lu last=0x%llx "
+            "last_import=%s "
             "reads=%llu/%lluB writes=%llu/%lluB threads=%d msgq=%llu waiters=%zu\n",
             (long long)up,
             recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0ul,
             (unsigned long long)(recomp_last_dispatch ? recomp_last_dispatch() : 0),
+            recomp_last_import ? recomp_last_import() : "-",
             (unsigned long long)g_read_ops.load(),
             (unsigned long long)g_read_bytes.load(),
             (unsigned long long)g_write_ops.load(),

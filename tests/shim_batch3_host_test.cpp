@@ -1108,6 +1108,58 @@ int main() {
     recomp_dump_opens();
     CHECK(true);
   }
+  {  // RtlLookupFunctionEntry/RtlVirtualUnwind over a fake .pdata
+    // (presents=1 stall: null entry spun the guest stack walk).
+    const uint64_t base = 0x10000;
+    ctx.image_base = base;
+    guest_write(ctx, base + 0x3C, (uint32_t)0x80);       // e_lfanew
+    guest_write(ctx, base + 0x80, (uint32_t)0x4550);     // PE\0\0
+    uint64_t dir = base + 0x80 + 24 + 112 + 3 * 8;       // exception dir
+    guest_write(ctx, dir, (uint32_t)0x2000);             // table RVA
+    guest_write(ctx, dir + 4, (uint32_t)24);             // 2 entries
+    // entry0: fn 0x1000-0x1100 unwind@0x2100; entry1: 0x1100-0x1200
+    guest_write(ctx, base + 0x2000, (uint32_t)0x1000);
+    guest_write(ctx, base + 0x2004, (uint32_t)0x1100);
+    guest_write(ctx, base + 0x2008, (uint32_t)0x2100);
+    guest_write(ctx, base + 0x200C, (uint32_t)0x1100);
+    guest_write(ctx, base + 0x2010, (uint32_t)0x1200);
+    guest_write(ctx, base + 0x2014, (uint32_t)0x2100);
+    // UNWIND_INFO: v1|EHANDLER, prolog 4, 2 codes, no frame reg.
+    // codes: ALLOC_SMALL 0x20 (info3), PUSH_NONVOL rbx (info3)
+    uint64_t ui = base + 0x2100;
+    guest_write(ctx, ui, (uint8_t)(1 | (1 << 3)));
+    guest_write(ctx, ui + 1, (uint8_t)4);
+    guest_write(ctx, ui + 2, (uint8_t)2);
+    guest_write(ctx, ui + 3, (uint8_t)0);
+    guest_write(ctx, ui + 4, (uint8_t)4);                // code offset
+    guest_write(ctx, ui + 5, (uint8_t)((3 << 4) | 2));   // ALLOC_SMALL
+    guest_write(ctx, ui + 6, (uint8_t)2);
+    guest_write(ctx, ui + 7, (uint8_t)((3 << 4) | 0));   // PUSH rbx
+    guest_write(ctx, ui + 8, (uint32_t)0x1300);          // handler RVA
+    uint64_t entry = call(K, "RtlLookupFunctionEntry", base + 0x1050, E, 0);
+    CHECK(entry == base + 0x2000);
+    uint64_t img = 0; guest_read(ctx, E, img); CHECK(img == base);
+    CHECK(call(K, "RtlLookupFunctionEntry", base + 0x1150, E, 0) ==
+          base + 0x200C);
+    CHECK(call(K, "RtlLookupFunctionEntry", base + 0x9000, E, 0) == 0);
+    // Context: rsp -> [saved rbx][ret]; alloc 0x20 above that.
+    const uint64_t cctx = 0x30000, stk = 0x31000;
+    guest_write(ctx, stk + 0x20, (uint64_t)0xB0B);
+    guest_write(ctx, stk + 0x28, (uint64_t)(base + 0x5000));
+    guest_write(ctx, cctx + 0x98, stk);                  // Rsp
+    stack(0, cctx); stack(1, E); stack(2, F);
+    uint64_t handler = call(K, "RtlVirtualUnwind", 1, base,
+                            base + 0x1050, entry);
+    CHECK(handler == base + 0x1300);
+    uint64_t rip = 0, rsp = 0, rbx = 0, hd = 0;
+    guest_read(ctx, cctx + 0xF8, rip);
+    guest_read(ctx, cctx + 0x98, rsp);
+    guest_read(ctx, cctx + 0x90, rbx);
+    guest_read(ctx, E, hd);
+    CHECK(rip == base + 0x5000 && rsp == stk + 0x30 && rbx == 0xB0B);
+    CHECK(hd == ui + 12);
+    ctx.image_base = 0x140000000ull;
+  }
   std::printf("[shim-batch3] %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }
