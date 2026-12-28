@@ -2209,6 +2209,16 @@ const char* kDevPath = "\\\\?\\PCI#VEN_5143&DEV_8250#5&1#{5b45201d-f2f2-4f3b-85b
 enum DevKind { kDevDisplay = 0, kDevAudioRender, kDevAudioCapture,
                kDevHid, kDevOther };
 std::atomic<int> g_dev_kind{0};
+// Per-list kind: one global kind + one constant handle meant a
+// display enumeration after the audio one made the audio list
+// answer as display. Each GetClassDevs mints its own handle.
+std::map<uint64_t, int>& dev_lists() {
+  static std::map<uint64_t, int> m; return m;
+}
+int dev_kind_of(uint64_t list) {
+  auto it = dev_lists().find(list);
+  return it == dev_lists().end() ? g_dev_kind.load() : it->second;
+}
 std::string guid_str(GuestCtx& c, uint64_t at) {
   if (!at || !guest_range(c, at, 16)) return "";
   uint32_t d1; uint16_t d2, d3; uint8_t d4[8];
@@ -2241,10 +2251,12 @@ DevKind dev_kind_for(const std::string& g) {
 const char* dev_path_for(int kind) {
   switch (kind) {
     case kDevAudioRender:
-      return "\\\\?\\SWD#MMDEVAPI#{0.0.0.00000000}.{dmc5rt-render}"
+      return "\\\\?\\SWD#MMDEVAPI#{0.0.0.00000000}."
+             "{a1b2c3d4-1234-4abc-8def-0123456789ab}"
              "#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
     case kDevAudioCapture:
-      return "\\\\?\\SWD#MMDEVAPI#{0.0.1.00000000}.{dmc5rt-capture}"
+      return "\\\\?\\SWD#MMDEVAPI#{0.0.1.00000000}."
+             "{a1b2c3d4-1234-4abc-8def-0123456789ac}"
              "#{2eef81be-33fa-4800-9670-1cd474972c3f}";
     case kDevHid:
       return "\\\\?\\HID#VID_045E&PID_028E#0"
@@ -2275,16 +2287,22 @@ void s_setup_get_class_devs(GuestCtx& c) {
   std::string g = guid_str(c, c.gpr[RCX]);
   DevKind kind = dev_kind_for(g);
   if (kind != kDevOther) g_dev_kind = kind;
+  static std::atomic<uint64_t> next_list{0x5E7000};
+  uint64_t list = ++next_list;
+  dev_lists()[list] = kind;
   setup_log("GetClassDevs", c.gpr[RCX], c.gpr[9], 1);
   wwise_gate("setupdi", ("GetClassDevs guid=" + g + " kind=" +
-             std::to_string((int)kind)).c_str(), kDevList);
-  audio_attempt("SetupDiGetClassDevs", g.c_str(), kDevList);
-  ret(c, kDevList);
+             std::to_string((int)kind)).c_str(), list);
+  audio_attempt("SetupDiGetClassDevs", g.c_str(), list);
+  ret(c, list);
 }
 void s_setup_enum_interfaces(GuestCtx& c) {  // (list, devinfo, guid, index, iface*)
   { std::string g = guid_str(c, c.gpr[8]);
     DevKind kind = dev_kind_for(g);
-    if (kind != kDevOther) g_dev_kind = kind;
+    if (kind != kDevOther) {
+      g_dev_kind = kind;
+      if (!dev_lists().count(c.gpr[RCX])) dev_lists()[c.gpr[RCX]] = kind;
+    }
     wwise_gate("setupdi", ("EnumInterfaces guid=" + g + " kind=" +
                std::to_string((int)kind)).c_str(), c.gpr[9] == 0 ? 1 : 0); }
   if (c.gpr[9] != 0 || !sarg(c, 0)) { set_last_error(259); ret(c, 0); return; }
@@ -2306,7 +2324,7 @@ void s_setup_enum_info(GuestCtx& c) {  // (list, index, devinfo*)
   static const uint8_t kGuidDisplay[16] = {0x68,0xe9,0x36,0x4d,0x25,0xe3,0xce,0x11,0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18};
   static const uint8_t kGuidMedia[16] = {0x6c,0xe9,0x36,0x4d,0x25,0xe3,0xce,0x11,0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18};
   static const uint8_t kGuidHid[16] = {0xa0,0x17,0x5a,0x74,0xd3,0x74,0xd0,0x11,0xb6,0xfe,0x00,0xa0,0xc9,0x2b,0xfb,0xda};
-  int kind = g_dev_kind.load();
+  int kind = dev_kind_of(c.gpr[RCX]);
   const uint8_t* guid = kind == kDevHid ? kGuidHid
       : (kind == kDevAudioRender || kind == kDevAudioCapture)
           ? kGuidMedia : kGuidDisplay;
@@ -2341,12 +2359,12 @@ template <bool W> void s_setup_registry_property(GuestCtx& c) {
     case 14: val = "\\Device\\NTPNP_PCI0000"; break;   // PDO name
     case 17: case 18: case 35: type = 7; val = ""; break;  // filters/paths multi
     case 22: val = "PCI"; break;                          // ENUMERATOR_NAME
-    case 15: case 16: case 20: case 21: case 25: case 26:
+    case 10: case 15: case 16: case 20: case 21: case 25: case 26:
     case 27: case 28: case 31: case 32: case 33: case 34:
       type = 4; dw = (prop == 34) ? 0 : 1; break;         // DWORD fields
     default: break;
   }
-  { int kind = g_dev_kind.load();
+  { int kind = dev_kind_of(c.gpr[RCX]);
     if (kind == kDevAudioRender || kind == kDevAudioCapture) {
       switch (prop) {
         case 0: case 12: val = dev_name_for(kind); break;
@@ -2401,7 +2419,7 @@ template <bool W> void s_setup_detail(GuestCtx& c) {
   // SP_DEVICE_INTERFACE_DETAIL_DATA: cbSize u32 @0, DevicePath @4.
   // A path is ANSI, W path UTF-16 (dispatch 5364: detail size 92 was
   // correct for W; log every arg so the caller input is named).
-  const char* dev_path = dev_path_for(g_dev_kind.load());
+  const char* dev_path = dev_path_for(dev_kind_of(c.gpr[RCX]));
   uint32_t need = 4 + (uint32_t)(std::strlen(dev_path) + 1) * (W ? 2 : 1);
   if (W) need += 4;  // keep historic W required size (92)
   uint32_t cb_in = 0;
@@ -2417,8 +2435,16 @@ template <bool W> void s_setup_detail(GuestCtx& c) {
   g_setup_logs++;
   if (sarg(c, 0)) guest_write(c, sarg(c, 0), need);
   if (!c.gpr[8] || c.gpr[9] < need) { set_last_error(122); ret(c, 0); return; }
-  if (sarg(c, 1)) {  // devinfo out: caller may read GUID/DevInst after
+  if (sarg(c, 1)) {  // devinfo out: cbSize + class GUID + DevInst
     guest_write(c, sarg(c, 1), (uint32_t)32);
+    int kind = dev_kind_of(c.gpr[RCX]);
+    static const uint8_t kGuidDisplay[16] = {0x68,0xe9,0x36,0x4d,0x25,0xe3,0xce,0x11,0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18};
+    static const uint8_t kGuidMedia[16] = {0x6c,0xe9,0x36,0x4d,0x25,0xe3,0xce,0x11,0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18};
+    static const uint8_t kGuidHid[16] = {0xa0,0x17,0x5a,0x74,0xd3,0x74,0xd0,0x11,0xb6,0xfe,0x00,0xa0,0xc9,0x2b,0xfb,0xda};
+    const uint8_t* guid = kind == kDevHid ? kGuidHid
+        : (kind == kDevAudioRender || kind == kDevAudioCapture)
+            ? kGuidMedia : kGuidDisplay;
+    for (int i = 0; i < 16; i++) guest_write(c, sarg(c, 1) + 4 + i, guid[i]);
     guest_write(c, sarg(c, 1) + 20, (uint32_t)1);
     guest_write(c, sarg(c, 1) + 24, (uint64_t)0);
   }
@@ -2430,7 +2456,7 @@ template <bool W> void s_setup_detail(GuestCtx& c) {
 template <bool W> void s_setup_instance_id(GuestCtx& c) {
   // (list, devinfo, buffer, bufSize, required*) bufSize/required are in
   // characters for both variants; A writes ANSI, W writes UTF-16.
-  int kind = g_dev_kind.load();
+  int kind = dev_kind_of(c.gpr[RCX]);
   const char* val = kind == kDevAudioRender || kind == kDevAudioCapture
       ? "HDAUDIO\\FUNC_01&VEN_5143\\0"
       : kind == kDevHid ? "HID\\VID_045E&PID_028E\\0"
@@ -2440,6 +2466,32 @@ template <bool W> void s_setup_instance_id(GuestCtx& c) {
   if (!c.gpr[8] || c.gpr[9] < need) { set_last_error(122); ret(c, 0); return; }
   if (W) write_wide(c, c.gpr[8], val);
   else for (size_t i = 0;; i++) { guest_write(c, c.gpr[8] + i, (uint8_t)val[i]); if (!val[i]) break; }
+  ret(c, 1);
+}
+template <bool W> void s_setup_device_property(GuestCtx& c) {
+  // (list, devinfo, propertyKey*, type*, buffer stack0, size stack1,
+  //  required* stack2, flags stack3) DEVPROPKEY: GUID+pid.
+  // DEVPKEY_Device_FriendlyName {a45c254e-...},14 / DeviceDesc ,2.
+  uint32_t pid = 0;
+  if (c.gpr[8]) guest_read(c, c.gpr[8] + 16, pid);
+  int kind = dev_kind_of(c.gpr[RCX]);
+  const char* val = (kind == kDevAudioRender || kind == kDevAudioCapture ||
+                     kind == kDevHid) ? dev_name_for(kind) : "Adreno 825";
+  uint32_t need = (uint32_t)(std::strlen(val) + 1) * (W ? 2 : 1);
+  if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)0x12);  // DEVPROP_TYPE_STRING
+  if (sarg(c, 2)) guest_write(c, sarg(c, 2), need);
+  if (!sarg(c, 0) || sarg(c, 1) < need) { set_last_error(122); ret(c, 0); return; }
+  if (W) write_wide(c, sarg(c, 0), val);
+  else for (size_t i = 0;; i++) { guest_write(c, sarg(c, 0) + i, (uint8_t)val[i]); if (!val[i]) break; }
+  ret(c, 1);
+}
+template <bool W> void s_setup_open_interface(GuestCtx& c) {
+  // (list, devicePath, flags, ifaceData*): accept our endpoint path.
+  if (sarg(c, 0)) {
+    guest_write(c, sarg(c, 0), (uint32_t)32);
+    guest_write(c, sarg(c, 0) + 20, (uint32_t)1);  // SPINT_ACTIVE
+    guest_write(c, sarg(c, 0) + 24, (uint64_t)0);
+  }
   ret(c, 1);
 }
 void s_iphlp_no_data(GuestCtx& c) {
@@ -2781,6 +2833,7 @@ uint32_t wbem_class_code(const std::string& q) {
   if (has("BIOS")) return 9;
   if (has("BASEBOARD") || has("MOTHERBOARD")) return 10;
   if (has("BATTERY")) return 11;
+  if (has("PNPSIGNEDDRIVER")) return 2;  // answered with sound-device values
   if (has("PNPENTITY") || has("PLUGANDPLAY")) return 12;
   return 0;
 }
@@ -2957,6 +3010,8 @@ void wbem_get(GuestCtx& c, uint64_t self) {
     else if (is("CONFIGMANAGERERRORCODE") || is("ERRORCODE"))
       wbem_variant_u32(c, val, 0);
     else std::memset(guest_ptr(c, val), 0, 24);
+    if (sarg(c, 1) && guest_range(c, sarg(c, 1), 4))
+      guest_write(c, sarg(c, 1), (uint32_t)0);  // pFlavor
     uint64_t pt = sarg(c, 0);
     if (pt && guest_range(c, pt, 4)) {
       uint16_t vt = 0; guest_read(c, val, vt);
@@ -2970,7 +3025,18 @@ void wbem_get(GuestCtx& c, uint64_t self) {
   else if (is("__CLASS") || is("CLASSNAME"))
     wbem_variant_bstr(c, val, wbem_class_name(code));
   else if (is("MANUFACTURER"))
-    wbem_variant_bstr(c, val, code == 1 ? "Qualcomm" : "dmc5rt");
+    wbem_variant_bstr(c, val, code == 1 || code == 2 ? "Qualcomm" : "dmc5rt");
+  else if (code == 2 && (is("PRESENT") || is("STARTED"))) {
+    std::memset(guest_ptr(c, val), 0, 24);
+    guest_write(c, val, (uint16_t)11);  // VT_BOOL true
+    guest_write(c, val + 8, (uint16_t)0xFFFF);
+  }
+  else if (code == 2 && (is("PNPCLASS") || is("CLASS")))
+    wbem_variant_bstr(c, val, "MEDIA");
+  else if (code == 2 && is("CLASSGUID"))
+    wbem_variant_bstr(c, val, "{4d36e96c-e325-11ce-bfc1-08002be10318}");
+  else if (code == 2 && is("SERVICE"))
+    wbem_variant_bstr(c, val, "HDAudBus");
   else if (is("DRIVERVERSION") || is("VERSION"))
     wbem_variant_bstr(c, val, code == 5 ? "10.0.19045" : "1.0.0.0");
   else if (is("PNPDEVICEID") || is("DEVICEID") || is("SERIALNUMBER") ||
@@ -3013,6 +3079,8 @@ void wbem_get(GuestCtx& c, uint64_t self) {
     // line above names it for the next grep.
     std::memset(guest_ptr(c, val), 0, 24);
   }
+  if (sarg(c, 1) && guest_range(c, sarg(c, 1), 4))
+    guest_write(c, sarg(c, 1), (uint32_t)0);  // pFlavor
   uint64_t ptype = sarg(c, 0);
   if (ptype && guest_range(c, ptype, 4)) {
     uint16_t vt = 0; guest_read(c, val, vt);
@@ -3135,7 +3203,7 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
       }
       if (slot == 4) return make_out(kAPropStore, c.gpr[8], "OpenPropertyStore pp");
       if (slot == 5) {  // GetId(ppwstr): CoTaskMem-style wide string
-        const char* id = "dmc5rt-audio-endpoint";
+        const char* id = "{0.0.0.00000000}.{a1b2c3d4-1234-4abc-8def-0123456789ab}";
         uint64_t at = alloc_g(c, (std::strlen(id) + 1) * 2);
         if (!at) { ret(c, 0x80004005ull); return; }
         write_wide_fwd(c, at, id);
@@ -4014,6 +4082,93 @@ void s_activate_audio_interface_async(GuestCtx& c) {
   call_guest_com(c, handler, 3, op, 0, 0, "activate_async");
   ret(c, 0);
 }
+// ---- X3DAudio / XAPOFX dynamic exports ----
+// LoadLibrary(x3daudio1_7/xapofx1_5) succeeded but zero exports were
+// registered, so a bundle-resolve before mastering-voice creation
+// got ERROR_PROC_NOT_FOUND and could abort the sink silently.
+void s_x3daudio_initialize(GuestCtx& c) {
+  // (SpeakerChannelMask, SpeedOfSound float in xmm1, X3DAUDIO_HANDLE*)
+  // Handle is 20 bytes: mask, speed bits, channel count.
+  uint32_t mask = (uint32_t)c.gpr[RCX];
+  if (!c.gpr[8] || !guest_range(c, c.gpr[8], 20)) { ret(c, 0x80070057ull); return; }
+  uint32_t chans = 0;
+  for (uint32_t m = mask; m; m >>= 1) chans += m & 1;
+  if (!chans) chans = 2;
+  guest_write(c, c.gpr[8], mask);
+  guest_write(c, c.gpr[8] + 8, chans);
+  std::fprintf(stderr, "checkpoint X3DAudioInitialize mask=0x%x chans=%u\n",
+               mask, chans);
+  wwise_gate("wasapi", "X3DAudioInitialize", chans);
+  ret(c, 0);
+}
+void s_x3daudio_calculate(GuestCtx& c) {
+  // (handle, listener*, emitter*, flags, dspSettings*)
+  // X3DAUDIO_DSP_SETTINGS: pMatrixCoefficients@0 pDelayTimes@8
+  // SrcChannelCount@16 DstChannelCount@20 LPFDirect@24 LPFReverb@28
+  // ReverbLevel@32 DopplerFactor@36 EmitterToListenerAngle@40
+  // EmitterToListenerDistance@44 EmitterVelocityComponent@48
+  // ListenerVelocityComponent@52. Listener/emitter Position @0 (3f).
+  uint64_t dsp = sarg(c, 0);
+  if (!dsp || !guest_range(c, dsp, 56)) { ret(c, 0x80070057ull); return; }
+  uint64_t matrix = 0; guest_read(c, dsp, matrix);
+  uint32_t src = 0, dst = 0;
+  guest_read(c, dsp + 16, src); guest_read(c, dsp + 20, dst);
+  if (!src) src = 1;
+  if (!dst) dst = 2;
+  float lp[3] = {0,0,0}, ep[3] = {0,0,1};
+  if (c.gpr[RDX] && guest_range(c, c.gpr[RDX], 12))
+    std::memcpy(lp, guest_ptr(c, c.gpr[RDX]), 12);
+  if (c.gpr[8] && guest_range(c, c.gpr[8], 12))
+    std::memcpy(ep, guest_ptr(c, c.gpr[8]), 12);
+  float dx = ep[0]-lp[0], dy = ep[1]-lp[1], dz = ep[2]-lp[2];
+  float dist = std::sqrt(dx*dx + dy*dy + dz*dz);
+  float gain = dist > 1.0f ? 1.0f / dist : 1.0f;
+  // Stereo pan from azimuth; centered source -> equal L/R.
+  float pan = dist > 0.001f ? dx / dist : 0.0f;
+  if (pan < -1) pan = -1; if (pan > 1) pan = 1;
+  float gl = gain * (pan <= 0 ? 1.0f : 1.0f - pan);
+  float gr = gain * (pan >= 0 ? 1.0f : 1.0f + pan);
+  if (matrix && guest_range(c, matrix, (size_t)src * dst * 4)) {
+    for (uint32_t i = 0; i < src; i++)
+      for (uint32_t j = 0; j < dst; j++) {
+        float v = dst == 1 ? gain : (j == 0 ? gl : j == 1 ? gr : gain * 0.5f);
+        guest_write(c, matrix + ((size_t)i * dst + j) * 4, v);
+      }
+  }
+  auto putf = [&](uint64_t off, float v) { guest_write(c, dsp + off, v); };
+  putf(24, 1.0f); putf(28, 1.0f); putf(32, 0.0f);
+  putf(36, 1.0f);  // DopplerFactor at rest
+  putf(40, std::atan2(dx, dz));
+  putf(44, dist);
+  putf(48, 0.0f); putf(52, 0.0f);
+  ret(c, 0);
+}
+// XAPOFX: real APO COM object (IUnknown + IXAPO). DSP Process is
+// pass-through identity in the audio ring path -- labelled
+// diagnostic, not a reverb claim; format negotiation succeeds for
+// float32 so bundle-resolve does not abort the sink.
+void s_xapofx_create(GuestCtx& c) {
+  // CreateFX(clsid*, ppEffect, initData, initDataByteSize) /
+  // CreateAudioReverb(ppApo) / CreateAudioVolumeMeter(ppApo):
+  // pp position differs; write object to first plausible out ptr.
+  uint64_t pp = c.gpr[RDX] && guest_range(c, c.gpr[RDX], 8) ? c.gpr[RDX]
+              : c.gpr[RCX];
+  uint64_t o = amake(c, kAXSubmix);
+  std::fprintf(stderr, "checkpoint XAPOFX create obj=0x%llx pp=0x%llx\n",
+               (unsigned long long)o, (unsigned long long)pp);
+  wwise_gate("wasapi", "XAPOFXCreate", o);
+  if (!o || !pp) { ret(c, 0x80004005ull); return; }
+  guest_write(c, pp, o);
+  ret(c, 0);
+}
+void s_dsound_capture_create(GuestCtx& c) {  // (guid, pp, unk)
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint64_t)0);
+  uint64_t o = amake(c, kADSound);
+  wwise_gate("wasapi", "DirectSoundCaptureCreate", o);
+  if (!o || !c.gpr[RDX]) { ret(c, 0x80004005ull); return; }
+  guest_write(c, c.gpr[RDX], o);
+  ret(c, 0);
+}
 void s_dsound_create(GuestCtx& c) {  // DirectSoundCreate8(guid, pp, unk)
   g_ac.dsound_create++;
   if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint64_t)0);
@@ -4035,18 +4190,24 @@ void s_dsound_enumerate(GuestCtx& c) {  // (callback, context): one device
   // Guest callback via dispatch bridge: (guid=NULL, desc, module, ctx)
   uint64_t desc = alloc_g(c, 128);
   if (desc) write_wide_fwd(c, desc, "Speakers (dmc5rt)");
+  uint64_t guid_at = alloc_g(c, 16);
+  if (guid_at) {  // canonical render endpoint GUID
+    static const uint8_t g[16] = {0xd4,0xc3,0xb2,0xa1,0x34,0x12,0xbc,0x4a,
+                                  0x8d,0xef,0x01,0x23,0x45,0x67,0x89,0xab};
+    std::memcpy(guest_ptr(c, guid_at), g, 16);
+  }
   bool ok = false;
   if (GuestFn fn = find_guest_fn(cb)) {
     uint64_t saved[8], rsp = c.gpr[RSP];
     static const int kSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
     for (int i = 0; i < 8; i++) saved[i] = c.gpr[kSaved[i]];
-    c.gpr[RCX] = 0; c.gpr[RDX] = desc; c.gpr[8] = 0;  // r9=context already
+    c.gpr[RCX] = guid_at; c.gpr[RDX] = desc; c.gpr[8] = 0;
     fn(c);
     for (int i = 0; i < 8; i++) c.gpr[kSaved[i]] = saved[i];
     c.gpr[RSP] = rsp;
     ok = true;
   } else if (recomp_call_guest_proc) {
-    recomp_call_guest_proc(cb, 0, desc, 0, c.gpr[RDX]);
+    recomp_call_guest_proc(cb, guid_at, desc, 0, c.gpr[RDX]);
     ok = true;
   }
   std::fprintf(stderr, "checkpoint DirectSoundEnumerate callback ok=%d\n", ok ? 1 : 0);
@@ -4382,6 +4543,10 @@ void register_batch4_shims() {
   register_shim("setupapi.dll", "SetupDiGetDeviceInstanceIdA", s_setup_instance_id<false>);
   register_shim("setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", s_setup_registry_property<true>);
   register_shim("setupapi.dll", "SetupDiGetDeviceRegistryPropertyA", s_setup_registry_property<false>);
+  register_shim("setupapi.dll", "SetupDiGetDevicePropertyW", s_setup_device_property<true>);
+  register_shim("setupapi.dll", "SetupDiGetDevicePropertyA", s_setup_device_property<false>);
+  register_shim("setupapi.dll", "SetupDiOpenDeviceInterfaceW", s_setup_open_interface<true>);
+  register_shim("setupapi.dll", "SetupDiOpenDeviceInterfaceA", s_setup_open_interface<false>);
   register_shim("iphlpapi.dll", "GetAdaptersAddresses", s_iphlp_no_data);
   register_shim("iphlpapi.dll", "GetAdaptersInfo", s_iphlp_no_data);
   register_shim("iphlpapi.dll", "GetIfEntry", s_get_if_entry);
@@ -4411,6 +4576,25 @@ void register_batch4_shims() {
   register_shim("dsound.dll", "DirectSoundCreate", s_dsound_create);
   register_shim("dsound.dll", "DirectSoundEnumerateW", s_dsound_enumerate);
   register_shim("dsound.dll", "DirectSoundEnumerateA", s_dsound_enumerate);
+  register_shim("dsound.dll", "DirectSoundCaptureCreate8", s_dsound_capture_create);
+  register_shim("dsound.dll", "DirectSoundCaptureCreate", s_dsound_capture_create);
+  register_shim("dsound.dll", "DirectSoundCaptureEnumerateW", s_dsound_enumerate);
+  register_shim("dsound.dll", "DirectSoundCaptureEnumerateA", s_dsound_enumerate);
+  register_shim("xaudio2_8redist.dll", "XAudio2Create", s_xaudio2_create);
+  register_shim("xaudio2_8redist.dll", "XAudio2CreateWithVersionInfo",
+                s_xaudio2_create_version);
+  for (const char* m : {"x3daudio1_0.dll","x3daudio1_1.dll","x3daudio1_2.dll",
+                        "x3daudio1_3.dll","x3daudio1_4.dll","x3daudio1_5.dll",
+                        "x3daudio1_6.dll","x3daudio1_7.dll"}) {
+    register_shim(m, "X3DAudioInitialize", s_x3daudio_initialize);
+    register_shim(m, "X3DAudioCalculate", s_x3daudio_calculate);
+  }
+  for (const char* m : {"xapofx1_0.dll","xapofx1_1.dll","xapofx1_2.dll",
+                        "xapofx1_3.dll","xapofx1_4.dll","xapofx1_5.dll"}) {
+    register_shim(m, "CreateFX", s_xapofx_create);
+    register_shim(m, "CreateAudioReverb", s_xapofx_create);
+    register_shim(m, "CreateAudioVolumeMeter", s_xapofx_create);
+  }
   register_shim("avrt.dll", "AvSetMmThreadCharacteristicsW", s_avrt_set_characteristics<true>);
   register_shim("avrt.dll", "AvSetMmThreadCharacteristicsA", s_avrt_set_characteristics<false>);
   register_shim("avrt.dll", "AvSetMmMaxThreadCharacteristicsW", s_avrt_set_max_characteristics<true>);

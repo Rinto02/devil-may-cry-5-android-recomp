@@ -586,3 +586,31 @@ proof pending: shader/present/title not claimed.
   waitable, fence, MsgWait signaled/timeout/invalid), all other
   host tests pass. Device proof pending: presents past 20 /
   reads past 232 / draw>0 not claimed until rerun.
+
+## 2026-12-28 dxvk-test merged to main; Wwise pre-sink batch
+
+- ✅ `dxvk-test` merged into main (`989a2d4` + stall `2dd215c` +
+  fence/host-ptr collision fix `582954d`, CI `52213095496` success).
+  Packages stay separate: shell `dev.rinto02.dmc5recomp`, triangle
+  `dev.rinto02.dxvktest` — neither replaces the other. Signing still
+  per-run debug key unless stable secrets exist (known gap).
+- Wwise Term guard is a **bypass, not a fix** (owner call-out
+  2026-12-28). Audit: no audio DLL is static/delay imported, so sink
+  creation can only bind via LoadLibrary+GetProcAddress or
+  CoCreateInstance; WASAPI/XAudio2 objects exist but are never
+  reached — stop is a pre-sink gate. Batch fixes the concrete
+  defects that can each produce that signature: X3DAudio/XAPOFX
+  dynamic exports (were loadable with zero exports),
+  xaudio2_8redist XAudio2Create, DirectSound capture, canonical
+  endpoint GUID across MMDevice GetId / SetupDi detail / registry
+  MMDevices / DirectSoundEnumerate, registry enumeration
+  (RegEnumKeyEx/Value/QueryInfoKey over MMDevices tree,
+  Disable*/Deny* = 0, case-insensitive, GUID-named property
+  values), SetupDi per-list kind, WMI SoundDevice
+  Present/PNPClass/ClassGuid/Started/Service, waveOut 48/96 kHz
+  caps + open/volume, env unknown-var failure, per-module
+  GetModuleFileName System32 path, dwmapi loadable.
+- Host: shim_batch4 592/0, batch3 506/0, com_bridge 88/0.
+  Device proof ⬜: gate sequence must show `xaudio2_create` or
+  MMDeviceEnumerator co_create, `term_field68 != 0`; audible
+  audio still unproven, no fix claim until then.

@@ -440,7 +440,8 @@ const char* const kKnownModules[] = {
       "mswsock.dll", "rasapi32.dll", "winspool.drv", "opengl32.dll",
       "vulkan-1.dll", "d3d9.dll", "d3d10.dll", "dxcore.dll",
       "mfcore.dll", "evr.dll", "vcomp140.dll", "xaudio2_8redist.dll",
-      "directml.dll", "d3d12core.dll", "dxcompiler.dll"};
+      "directml.dll", "d3d12core.dll", "dxcompiler.dll", "dwmapi.dll",
+      "shlwapi.dll", "winmmbase.dll", "rtworkq.dll", "quartz.dll"};
 bool known_module(const std::string& lower_name) {
   if (lower_name.rfind("api-ms-win-", 0) == 0 ||
       lower_name.rfind("ext-ms-win-", 0) == 0) return true;
@@ -637,12 +638,20 @@ void s_get_proc_address(GuestCtx& c) {  // (module, nameOrOrdinal)
   }
   c.gpr[RAX] = it->second;
 }
+std::string module_file_path(GuestCtx& c, uint64_t mod) {
+  // Per-module path: always answering the exe path fails a caller
+  // checking its xaudio2_9 handle really lives in System32.
+  if (!mod || mod == (c.image_base ? c.image_base : 0x140000000ull))
+    return "C:\\Games\\DevilMayCry5\\DevilMayCry5.exe";
+  auto it = module_registry().find(mod);
+  if (it == module_registry().end()) return "";
+  return "C:\\Windows\\System32\\" + it->second;
+}
 void s_get_module_file_name_w(GuestCtx& c) {  // (module, buffer, size)
-  std::fprintf(stderr, "checkpoint path GetModuleFileNameW size=%llu\n",
-               (unsigned long long)c.gpr[8]);
-  c.gpr[RAX] = return_wide_string(
-      c, c.gpr[RDX], c.gpr[8],
-      utf8_to_wide("C:\\Games\\DevilMayCry5\\DevilMayCry5.exe"));
+  std::string path = module_file_path(c, c.gpr[RCX]);
+  if (path.empty()) { set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return; }
+  c.gpr[RAX] = return_wide_string(c, c.gpr[RDX], c.gpr[8],
+                                  utf8_to_wide(path));
 }
 uint64_t return_narrow_string(GuestCtx& c, uint64_t buf, uint64_t size,
                               const char* text) {
@@ -654,8 +663,9 @@ uint64_t return_narrow_string(GuestCtx& c, uint64_t buf, uint64_t size,
   return w;
 }
 void s_get_module_file_name_a(GuestCtx& c) {
-  c.gpr[RAX] = return_narrow_string(
-      c, c.gpr[RDX], c.gpr[8], "C:\\Games\\DevilMayCry5\\DevilMayCry5.exe");
+  std::string path = module_file_path(c, c.gpr[RCX]);
+  if (path.empty()) { set_last_error(kErrModNotFound); c.gpr[RAX] = 0; return; }
+  c.gpr[RAX] = return_narrow_string(c, c.gpr[RDX], c.gpr[8], path.c_str());
 }
 void s_get_current_directory_a(GuestCtx& c) {
   c.gpr[RAX] = return_narrow_string(c, c.gpr[RDX], c.gpr[RCX],
@@ -2924,8 +2934,8 @@ template <bool W> void s_wave_out_get_dev_caps(GuestCtx& c) {
     c.gpr[RAX] = 11; return;  // MMSYSERR_INVALPARAM
   }
   std::memset(guest_ptr(c, at), 0, size);
-  guest_write(c, at, (uint16_t)0xFFFF);      // wMid (unknown mfr)
-  guest_write(c, at + 2, (uint16_t)0xFFFF);  // wPid
+  guest_write(c, at, (uint16_t)1);           // wMid Microsoft
+  guest_write(c, at + 2, (uint16_t)1);       // wPid
   guest_write(c, at + 4, (uint32_t)0x0100);  // vDriverVersion 1.0
   const char* name = "Speakers (dmc5rt)";
   for (size_t i = 0; name[i]; i++) {
@@ -2933,12 +2943,24 @@ template <bool W> void s_wave_out_get_dev_caps(GuestCtx& c) {
     else guest_write(c, at + 8 + i, (uint8_t)name[i]);
   }
   uint64_t tail = at + 8 + name_bytes;
-  guest_write(c, tail, (uint32_t)0xFFF);       // dwFormats: std rates
+  guest_write(c, tail, (uint32_t)0x000FFFFF);  // dwFormats incl 48/96kHz S16
   guest_write(c, tail + 4, (uint16_t)2);       // wChannels
   guest_write(c, tail + 8, (uint32_t)0x2C);    // dwSupport vol|LR|pitch|rate
   wwise_gate("wasapi", W ? "waveOutGetDevCapsW" : "waveOutGetDevCapsA", 0);
   c.gpr[RAX] = 0;  // MMSYSERR_NOERROR
 }
+void s_wave_out_open(GuestCtx& c) {
+  // (phwo, deviceId, format, callback, instance, flags) stack0..2
+  if (c.gpr[RCX]) guest_write(c, c.gpr[RCX], (uint64_t)0x574F0001ull);
+  wwise_gate("wasapi", "waveOutOpen", 0);
+  c.gpr[RAX] = 0;
+}
+void s_wave_out_get_volume(GuestCtx& c) {
+  if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)0xFFFFFFFFu);
+  c.gpr[RAX] = 0;
+}
+void s_wave_out_set_volume(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_mixer_get_num_devs(GuestCtx& c) { c.gpr[RAX] = 1; }
 void s_get_stock_object(GuestCtx& c) {
   c.gpr[RAX] = 0x4000 + (c.gpr[RCX] & 0xFF);  // pseudo GDI handle
 }
@@ -3013,26 +3035,148 @@ void s_get_user_name_a(GuestCtx& c) {  // (buffer, sizeInOut incl NUL)
   if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)n + 1);
   c.gpr[RAX] = 1;
 }
-void s_reg_open_key_ex_w(GuestCtx& c) {
-  // (root, subkey, options, sam, keyOut stack0) Synthetic key: returning
-  // NOT_FOUND left path-building callers with an empty string, whose
-  // normalize length math underflows (dispatch 5364).
+// Registry key identity: MMDevices endpoint discovery is
+// enumeration-based (Render\{guid}\Properties). One constant handle
+// for every key + no RegEnum* made the endpoint list unreadable, so
+// a pre-sink gate could conclude "no audio device" before AK ever
+// attempted XAudio2/WASAPI. Handles now carry their normalized path;
+// the MMDevices tree below is the one canonical endpoint (same GUID
+// as SetupDi detail + MMDevice GetId in shim_batch4).
+const char* kRenderGuid = "{a1b2c3d4-1234-4abc-8def-0123456789ab}";
+const char* kCaptureGuid = "{a1b2c3d4-1234-4abc-8def-0123456789ac}";
+std::string reg_norm(std::string p) {
+  for (char& ch : p) { if (ch == '/') ch = '\\'; ch = std::tolower((uint8_t)ch); }
+  while (!p.empty() && p.back() == '\\') p.pop_back();
+  return p;
+}
+std::unordered_map<uint64_t, std::string>& reg_keys() {
+  static std::unordered_map<uint64_t, std::string> m; return m;
+}
+std::string reg_path_of(uint64_t h) {
+  auto it = reg_keys().find(h);
+  return it == reg_keys().end() ? "" : it->second;
+}
+bool reg_is_mmdevices(const std::string& p) {
+  return p.find("mmdevices\\audio") != std::string::npos;
+}
+// Child key names of a normalized path; empty = leaf/unknown.
+std::vector<std::string> reg_children(const std::string& p) {
+  std::string base = "software\\microsoft\\windows\\currentversion\\mmdevices\\audio";
+  if (p == base) return {"Render", "Capture"};
+  if (p == base + "\\render") return {kRenderGuid};
+  if (p == base + "\\capture") return {kCaptureGuid};
+  if (p == base + "\\render\\" + kRenderGuid ||
+      p == base + "\\capture\\" + kCaptureGuid) return {"Properties"};
+  return {};
+}
+bool reg_path_known(const std::string& p) {
+  if (!reg_is_mmdevices(p)) return true;  // synthetic success elsewhere
+  std::string base = "software\\microsoft\\windows\\currentversion\\mmdevices\\audio";
+  return p == base || p == base + "\\render" || p == base + "\\capture" ||
+         p == base + "\\render\\" + kRenderGuid ||
+         p == base + "\\capture\\" + kCaptureGuid ||
+         p == base + "\\render\\" + kRenderGuid + "\\properties" ||
+         p == base + "\\capture\\" + kCaptureGuid + "\\properties";
+}
+uint64_t reg_mint(const std::string& path) {
+  static std::atomic<uint64_t> n{0x52454700};
+  uint64_t h = ++n;
+  reg_keys()[h] = reg_norm(path);
+  return h;
+}
+void reg_open_common(GuestCtx& c, const std::string& sub, const char* api) {
   uint64_t out = stack_arg(c, 0);
-  if (out) guest_write(c, out, (uint64_t)0x52454731);  // 'REG1'
-  { std::string sk = wide_to_utf8(read_wide(c, c.gpr[RDX], 256));
-    std::fprintf(stderr, "checkpoint path RegOpenKeyExW subkey=\"%s\"\n",
-                 sk.c_str());
-    audio_attempt("RegOpenKeyExW", sk.c_str(), 0);
-    wwise_gate("registry", ("RegOpenKeyExW " + sk).c_str(), 0); }
-  c.gpr[RAX] = 0;
+  std::string path = reg_norm(sub);
+  // Root-relative MMDevices opens (subkey may start at MMDevices).
+  if (path.rfind("mmdevices\\", 0) == 0)
+    path = "software\\microsoft\\windows\\currentversion\\" + path;
+  bool ok = reg_path_known(path);
+  if (out) guest_write(c, out, ok ? reg_mint(path) : (uint64_t)0);
+  std::fprintf(stderr, "checkpoint path %s subkey=\"%s\" ok=%d\n", api,
+               sub.c_str(), ok ? 1 : 0);
+  audio_attempt(api, sub.c_str(), ok ? 0 : 2);
+  wwise_gate("registry", (std::string(api) + " " + sub).c_str(), ok ? 0 : 2);
+  c.gpr[RAX] = ok ? 0 : 2;  // ERROR_FILE_NOT_FOUND for unknown endpoint
+}
+void s_reg_open_key_ex_w(GuestCtx& c) {
+  reg_open_common(c, wide_to_utf8(read_wide(c, c.gpr[RDX], 256)),
+                  "RegOpenKeyExW");
 }
 void s_reg_open_key_ex_a(GuestCtx& c) {
-  uint64_t out = stack_arg(c, 0);
-  if (out) guest_write(c, out, (uint64_t)0x52454731);
-  { std::string sk = read_narrow(c, c.gpr[RDX], 256);
-    std::fprintf(stderr, "checkpoint path RegOpenKeyExA subkey=\"%s\"\n",
-                 sk.c_str());
-    audio_attempt("RegOpenKeyExA", sk.c_str(), 0); }
+  reg_open_common(c, read_narrow(c, c.gpr[RDX], 256), "RegOpenKeyExA");
+}
+template <bool W> void s_reg_enum_key_ex(GuestCtx& c) {
+  // (key, index, nameBuf, nameLenChars*, reserved, class, classLen, ft)
+  auto kids = reg_children(reg_path_of(c.gpr[RCX]));
+  uint32_t idx = (uint32_t)c.gpr[RDX];
+  if (idx >= kids.size()) { c.gpr[RAX] = 259; return; }  // NO_MORE_ITEMS
+  uint32_t cap = 0;
+  if (c.gpr[9]) guest_read(c, c.gpr[9], cap);
+  uint32_t need = (uint32_t)kids[idx].size();
+  if (!c.gpr[8] || cap <= need) {
+    if (c.gpr[9]) guest_write(c, c.gpr[9], need + 1);
+    c.gpr[RAX] = 234; return;  // ERROR_MORE_DATA
+  }
+  if (W) write_wide(c, c.gpr[8], utf8_to_wide(kids[idx]));
+  else for (size_t i = 0;; i++) { guest_write(c, c.gpr[8] + i, (uint8_t)kids[idx][i]); if (!kids[idx][i]) break; }
+  if (c.gpr[9]) guest_write(c, c.gpr[9], need);
+  c.gpr[RAX] = 0;
+}
+struct RegEnumVal { const char* name; };
+std::vector<std::string> reg_value_names(const std::string& p) {
+  if (p.find("\\properties") != std::string::npos)
+    return {"{a45c254e-df1c-4efd-8020-67d146a850e0},14",
+            "{b3f8fa53-0004-438e-9003-51a46e139bfc},2"};
+  if (reg_is_mmdevices(p) &&
+      (p.find(kRenderGuid) != std::string::npos ||
+       p.find(kCaptureGuid) != std::string::npos))
+    return {"devicestate"};
+  return {};
+}
+template <bool W> void s_reg_enum_value(GuestCtx& c) {
+  // (key, index, nameBuf, nameLen*, reserved, type*, data stack0, size stack1)
+  auto names = reg_value_names(reg_path_of(c.gpr[RCX]));
+  uint32_t idx = (uint32_t)c.gpr[RDX];
+  if (idx >= names.size()) { c.gpr[RAX] = 259; return; }
+  uint32_t cap = 0;
+  if (c.gpr[9]) guest_read(c, c.gpr[9], cap);
+  uint32_t need = (uint32_t)names[idx].size();
+  if (!c.gpr[8] || cap <= need) {
+    if (c.gpr[9]) guest_write(c, c.gpr[9], need + 1);
+    c.gpr[RAX] = 234; return;
+  }
+  if (W) write_wide(c, c.gpr[8], utf8_to_wide(names[idx]));
+  else for (size_t i = 0;; i++) { guest_write(c, c.gpr[8] + i, (uint8_t)names[idx][i]); if (!names[idx][i]) break; }
+  if (c.gpr[9]) guest_write(c, c.gpr[9], need);
+  // Type/data outs (stack0=type* is arg6? RegEnumValue: reserved r9
+  // is arg5? ABI: rcx key, rdx idx, r8 name, r9 len, stack0 reserved,
+  // stack1 type, stack2 data, stack3 size)
+  uint64_t type_ptr = stack_arg(c, 1), data = stack_arg(c, 2),
+           size_ptr = stack_arg(c, 3);
+  if (type_ptr || data) {
+    // Reuse query typing by name.
+    extern void reg_query_common_fwd(GuestCtx&, const std::string&, bool,
+                                     uint64_t, uint64_t, uint64_t);
+    reg_query_common_fwd(c, names[idx], W, type_ptr, data, size_ptr);
+    if (c.gpr[RAX] != 0) return;
+  }
+  c.gpr[RAX] = 0;
+}
+template <bool W> void s_reg_query_info_key(GuestCtx& c) {
+  // (key, class, classLen, reserved, subKeys*, maxSubLen*, maxClassLen*,
+  //  values* stack0, maxValName* stack1, maxValLen* stack2, sec* stack3, ft stack4)
+  std::string p = reg_path_of(c.gpr[RCX]);
+  auto kids = reg_children(p);
+  auto vals = reg_value_names(p);
+  if (stack_arg(c, 4)) {}  // last-write time: leave
+  // stack args shift: subKeys is arg5 = stack0 in Win64? rcx,rdx,r8,r9
+  // then stack0=subKeys. Map accordingly.
+  auto put = [&](int i, uint32_t v) {
+    uint64_t at = stack_arg(c, i);
+    if (at) guest_write(c, at, v);
+  };
+  put(0, (uint32_t)kids.size()); put(1, 64); put(2, 0);
+  put(3, (uint32_t)vals.size()); put(4, 64); put(5, 256); put(6, 0);
   c.gpr[RAX] = 0;
 }
 // Typed registry values. Device dispatch 5368: CurrentVersion key queried
@@ -3042,42 +3186,50 @@ void s_reg_open_key_ex_a(GuestCtx& c) {
 // normalize underflowed. Values must match real types/sizes: version
 // strings short REG_SZ, UBR/major/minor REG_DWORD, paths REG_SZ.
 struct RegVal { uint32_t type; const char* sz; uint32_t dw; };
-RegVal reg_value_for(const std::string& name) {
+RegVal reg_value_for(const std::string& raw_name) {
+  std::string name = raw_name;
+  for (char& ch : name) ch = std::tolower((uint8_t)ch);
   auto has = [&](const char* s) { return name.find(s) != std::string::npos; };
+  // GUID-named MMDevices property values (Properties subkey).
+  if (has("{a45c254e-df1c-4efd-8020-67d146a850e0},14"))
+    return {1, "Speakers (dmc5rt)", 0};  // PKEY_Device_FriendlyName
+  if (has("{b3f8fa53-0004-438e-9003-51a46e139bfc},2"))
+    return {4, nullptr, 1};  // PKEY_AudioEndpoint_FormFactor=Speakers
+  if (has("disable") || has("deny")) return {4, nullptr, 0};
   // REG_DWORD values (type 4)
-  if (name == "UBR") return {4, nullptr, 3803};  // 19045.3803
-  if (name == "CurrentMajorVersionNumber") return {4, nullptr, 10};
-  if (name == "CurrentMinorVersionNumber") return {4, nullptr, 0};
-  if (name == "InstallDate") return {4, nullptr, 1700000000};
-  if (name == "InstallTime") return {4, nullptr, 1700000000};
-  if (has("Enable") || has("Disable") || has("Allow") || has("Deny"))
+  if (name == "ubr") return {4, nullptr, 3803};  // 19045.3803
+  if (name == "currentmajorversionnumber") return {4, nullptr, 10};
+  if (name == "currentminorversionnumber") return {4, nullptr, 0};
+  if (name == "installdate") return {4, nullptr, 1700000000};
+  if (name == "installtime") return {4, nullptr, 1700000000};
+  if (has("enable") || has("allow"))
     return {4, nullptr, 1};
   // MMDevices audio endpoint values (WASAPI registry surface): an
   // active render endpoint, not the generic "0"/Adreno fallbacks.
-  if (name == "DeviceState") return {4, nullptr, 1};  // ACTIVE
-  if (has("FriendlyName") || has("DeviceDesc"))
+  if (name == "devicestate") return {4, nullptr, 1};  // ACTIVE
+  if (has("friendlyname") || has("devicedesc"))
     return {1, "Speakers (dmc5rt)", 0};
-  if (has("FormFactor")) return {4, nullptr, 1};  // Speakers
-  if (has("Endpoint") || has("Audio") || has("Render"))
+  if (has("formfactor")) return {4, nullptr, 1};  // Speakers
+  if (has("endpoint") || has("audio") || has("render"))
     return {1, "Speakers (dmc5rt)", 0};
   // CurrentVersion REG_SZ values, consistent with RtlGetVersion 10.0.19045
-  if (name == "ReleaseID" || name == "DisplayVersion") return {1, "22H2", 0};
-  if (name == "CurrentBuild" || name == "CurrentBuildNumber")
+  if (name == "releaseid" || name == "displayversion") return {1, "22H2", 0};
+  if (name == "currentbuild" || name == "currentbuildnumber")
     return {1, "19045", 0};
-  if (name == "CurrentVersion") return {1, "6.3", 0};
-  if (name == "ProductName") return {1, "Windows 10 Pro", 0};
-  if (name == "EditionID") return {1, "Professional", 0};
-  if (name == "InstallationType") return {1, "Client", 0};
-  if (name == "BuildLab" || name == "BuildLabEx")
+  if (name == "currentversion") return {1, "6.3", 0};
+  if (name == "productname") return {1, "Windows 10 Pro", 0};
+  if (name == "editionid") return {1, "Professional", 0};
+  if (name == "installationtype") return {1, "Client", 0};
+  if (name == "buildlab" || name == "buildlabex")
     return {1, "19041.1.amd64fre.vb_release.191206-1406", 0};
-  if (name == "RegisteredOwner") return {1, "Player", 0};
-  if (name == "SystemRoot") return {1, "C:\\Windows", 0};
-  if (name == "Path")
+  if (name == "registeredowner") return {1, "Player", 0};
+  if (name == "systemroot") return {1, "C:\\Windows", 0};
+  if (name == "path")
     return {2, "C:\\Windows\\System32;C:\\Windows", 0};  // REG_EXPAND_SZ
-  if (has("Path") || has("Dir") || has("Root") || has("Folder"))
+  if (has("path") || has("dir") || has("root") || has("folder"))
     return {1, "C:\\Windows\\System32\\DriverStore\\FileRepository\\adreno825", 0};
-  if (has("Version")) return {1, "10.0.19045.3803", 0};
-  if (has("Name")) return {1, "Adreno 825", 0};
+  if (has("version")) return {1, "10.0.19045.3803", 0};
+  if (has("name")) return {1, "Adreno 825", 0};
   return {1, "0", 0};  // short, never empty, fits small caps
 }
 void reg_query_common(GuestCtx& c, const std::string& name, bool wide,
@@ -3108,6 +3260,10 @@ void reg_query_common(GuestCtx& c, const std::string& name, bool wide,
     }
   }
   c.gpr[RAX] = 0;
+}
+void reg_query_common_fwd(GuestCtx& c, const std::string& name, bool wide,
+                          uint64_t t, uint64_t d, uint64_t sz) {
+  reg_query_common(c, name, wide, t, d, sz, "RegEnumValue");
 }
 void s_reg_query_value_ex_w(GuestCtx& c) {
   // (key, valueName, reserved, type*, data stack0, size* stack1)
@@ -3151,11 +3307,17 @@ const char* env_value_for(const std::string& n) {
   if (n == "USERNAME") return "Player";
   if (n == "COMPUTERNAME") return "DMC5RT";
   if (n == "PATH") return "C:\\Windows\\System32;C:\\Windows";
-  return "C:\\Games\\DevilMayCry5";  // never empty: empty path underflows
+  if (n == "NUMBER_OF_PROCESSORS") return "8";
+  if (n == "PROCESSOR_ARCHITECTURE") return "AMD64";
+  if (n == "OS") return "Windows_NT";
+  if (n == "ComSpec") return "C:\\Windows\\System32\\cmd.exe";
+  if (n == "PATHEXT") return ".COM;.EXE;.BAT;.CMD";
+  return nullptr;  // unknown: existence probes must not false-positive
 }
 void s_get_env_var_w(GuestCtx& c) {  // (name, buffer, sizeChars)
   std::string n = wide_to_utf8(read_wide(c, c.gpr[RCX], 256));
   const char* v = env_value_for(n);
+  if (!v) { set_last_error(203); c.gpr[RAX] = 0; return; }
   std::fprintf(stderr, "checkpoint path GetEnvironmentVariableW %s=\"%s\"\n",
                n.c_str(), v);
   uint64_t need = std::strlen(v) + 1;
@@ -3166,6 +3328,7 @@ void s_get_env_var_w(GuestCtx& c) {  // (name, buffer, sizeChars)
 void s_get_env_var_a(GuestCtx& c) {
   std::string n = read_narrow(c, c.gpr[RCX], 256);
   const char* v = env_value_for(n);
+  if (!v) { set_last_error(203); c.gpr[RAX] = 0; return; }
   uint64_t need = std::strlen(v) + 1;
   if (!c.gpr[RDX] || c.gpr[8] < need) { c.gpr[RAX] = need; return; }
   for (size_t i = 0;; i++) {
@@ -3181,7 +3344,8 @@ void s_expand_env_w(GuestCtx& c) {  // (src, dst, sizeChars) %VAR% expand
     if (src[i] == '%') {
       size_t j = src.find('%', i + 1);
       if (j != std::string::npos && j > i + 1) {
-        out += env_value_for(src.substr(i + 1, j - i - 1));
+        const char* ev = env_value_for(src.substr(i + 1, j - i - 1));
+        out += ev ? ev : src.substr(i, j - i + 1);
         i = j + 1;
         continue;
       }
@@ -3462,6 +3626,12 @@ void register_batch3_shims() {
   register_shim("advapi32.dll", "RegGetValueW", s_reg_get_value_w);
   register_shim("advapi32.dll", "RegGetValueA", s_reg_get_value_a);
   register_shim("advapi32.dll", "RegCloseKey", s_reg_close_key);
+  register_shim("advapi32.dll", "RegEnumKeyExW", s_reg_enum_key_ex<true>);
+  register_shim("advapi32.dll", "RegEnumKeyExA", s_reg_enum_key_ex<false>);
+  register_shim("advapi32.dll", "RegEnumValueW", s_reg_enum_value<true>);
+  register_shim("advapi32.dll", "RegEnumValueA", s_reg_enum_value<false>);
+  register_shim("advapi32.dll", "RegQueryInfoKeyW", s_reg_query_info_key<true>);
+  register_shim("advapi32.dll", "RegQueryInfoKeyA", s_reg_query_info_key<false>);
   register_shim("winmm.dll", "timeBeginPeriod", s_time_begin_period);
   register_shim("winmm.dll", "timeEndPeriod", s_time_end_period);
   register_shim("winmm.dll", "timeGetDevCaps", s_time_get_dev_caps);
@@ -3469,6 +3639,10 @@ void register_batch3_shims() {
   register_shim("winmm.dll", "waveOutGetNumDevs", s_wave_out_get_num_devs);
   register_shim("winmm.dll", "waveOutGetDevCapsW", s_wave_out_get_dev_caps<true>);
   register_shim("winmm.dll", "waveOutGetDevCapsA", s_wave_out_get_dev_caps<false>);
+  register_shim("winmm.dll", "waveOutOpen", s_wave_out_open);
+  register_shim("winmm.dll", "waveOutGetVolume", s_wave_out_get_volume);
+  register_shim("winmm.dll", "waveOutSetVolume", s_wave_out_set_volume);
+  register_shim("winmm.dll", "mixerGetNumDevs", s_mixer_get_num_devs);
   register_shim("gdi32.dll", "GetStockObject", s_get_stock_object);
   register_shim("gdi32.dll", "D3DKMTOpenAdapterFromDeviceName",
                 s_d3dkmt_open_adapter);

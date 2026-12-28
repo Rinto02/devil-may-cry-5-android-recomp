@@ -906,6 +906,77 @@ int main() {
   CHECK(call("xaudio2_9redist.dll","XAudio2CreateWithVersionInfo",PP,0,0,0x0A000000)==0);
   uint64_t xa3=0; guest_read(ctx,PP,xa3); CHECK(xa3!=0);
   CHECK(call("ole32.dll","CoInitializeSecurity",0,0xFFFFFFFFull,0,10)==0);
+
+  // Wwise pre-sink batch (2026-12-28): dynamic-export bundle,
+  // MMDevices registry enumeration, canonical endpoint identity.
+  {
+    const char* K = "kernel32.dll";
+    // Bundle resolve: every audio DLL name resolves its create/init.
+    for (const char* m : {"x3daudio1_0.dll","x3daudio1_7.dll"})
+      CHECK(find_shim(m,"X3DAudioInitialize")!=nullptr &&
+            find_shim(m,"X3DAudioCalculate")!=nullptr);
+    for (const char* m : {"xapofx1_0.dll","xapofx1_5.dll"})
+      CHECK(find_shim(m,"CreateFX")!=nullptr &&
+            find_shim(m,"CreateAudioReverb")!=nullptr);
+    CHECK(find_shim("xaudio2_8redist.dll","XAudio2Create")!=nullptr);
+    CHECK(find_shim("dsound.dll","DirectSoundCaptureCreate8")!=nullptr);
+    // LoadLibrary dwmapi (exports existed, module was unknown)
+    put8(A,"dwmapi.dll");
+    CHECK(call(K,"LoadLibraryA",A)!=0);
+    // X3DAudio stereo centered: equal L/R, Doppler 1
+    CHECK(call("x3daudio1_7.dll","X3DAudioInitialize",0x3,0,A)==0);
+    std::memset(ctx.mem+B,0,256); std::memset(ctx.mem+C,0,256);
+    std::memset(ctx.mem+D,0,256); std::memset(ctx.mem+E,0,256);
+    float ep[3]={0,0,1}; std::memcpy(ctx.mem+C,ep,12);  // emitter front
+    guest_write(ctx,E,(uint64_t)F);                     // matrix at F
+    guest_write(ctx,E+16,(uint32_t)1); guest_write(ctx,E+20,(uint32_t)2);
+    stack(0,E);
+    CHECK(call("x3daudio1_7.dll","X3DAudioCalculate",A,B,C,0)==0);
+    float ml=0,mr=0,dop=0;
+    guest_read(ctx,F,ml); guest_read(ctx,F+4,mr); guest_read(ctx,E+36,dop);
+    CHECK(ml>0.99f && mr>0.99f && dop==1.0f);
+    // Registry MMDevices enumeration
+    const char* R = "advapi32.dll";
+    put16(A,"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render");
+    stack(0,PP); guest_write(ctx,PP,(uint64_t)0);
+    CHECK(call(R,"RegOpenKeyExW",0x80000002ull,A,0,0x20019)==0);
+    uint64_t rkey=0; guest_read(ctx,PP,rkey); CHECK(rkey!=0);
+    guest_write(ctx,PP,(uint32_t)128);
+    CHECK(call(R,"RegEnumKeyExW",rkey,0,B,PP)==0);
+    CHECK(ctx.mem[B]=='{' && ctx.mem[B+2]=='a');  // {a1b2...} wide
+    guest_write(ctx,PP,(uint32_t)128);
+    CHECK(call(R,"RegEnumKeyExW",rkey,1,B,PP)==259);
+    // Unknown endpoint key fails honestly
+    put16(A,"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\{deadbeef-0000-0000-0000-000000000000}");
+    stack(0,PP);
+    CHECK(call(R,"RegOpenKeyExW",0x80000002ull,A,0,0x20019)==2);
+    // Disable* reads 0, case-insensitive DeviceState
+    put16(A,"DisableAudio"); stack(0,C); stack(1,PP);
+    guest_write(ctx,PP,(uint32_t)4);
+    CHECK(call(R,"RegQueryValueExW",rkey,A,0,B)==0);
+    uint32_t dv=9; guest_read(ctx,C,dv); CHECK(dv==0);
+    put16(A,"devicestate"); stack(0,C); stack(1,PP);
+    guest_write(ctx,PP,(uint32_t)4);
+    CHECK(call(R,"RegQueryValueExW",rkey,A,0,B)==0);
+    guest_read(ctx,C,dv); CHECK(dv==1);
+    // Env unknown fails, known works
+    put16(A,"DMC5RT_NO_SUCH_VAR_XYZ");
+    CHECK(call(K,"GetEnvironmentVariableW",A,B,128)==0);
+    put16(A,"NUMBER_OF_PROCESSORS");
+    CHECK(call(K,"GetEnvironmentVariableW",A,B,128)==1 && ctx.mem[B]=='8');
+    // waveOut caps include 48kHz stereo 16-bit
+    std::memset(ctx.mem+B,0,128);
+    CHECK(call("winmm.dll","waveOutGetDevCapsW",0,B,128)==0);
+    uint32_t fmts=0; guest_read(ctx,B+8+64,fmts);
+    CHECK((fmts & 0x8000)!=0);
+    CHECK(call("winmm.dll","mixerGetNumDevs")==1);
+    // GetModuleFileName per-module System32 path
+    put8(A,"xaudio2_9.dll");
+    uint64_t xmod = call(K,"LoadLibraryA",A); CHECK(xmod!=0);
+    std::memset(ctx.mem+B,0,256);
+    CHECK(call(K,"GetModuleFileNameW",xmod,B,128)>20);
+    CHECK(ctx.mem[B]=='C' && ctx.mem[B+6]=='W');  // C:\Windows... wide
+  }
   std::printf("shim_batch4: %d checks, %d fails\n", checks, fails);
   return fails ? 1 : 0;
 }

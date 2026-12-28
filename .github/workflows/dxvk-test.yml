@@ -9,7 +9,7 @@ name: DXVK triangle test
 # build.yml's shell APK stays DXVK-free (fast, clear diagnostic).
 on:
   push:
-    branches: [dxvk-test, dxvk-step-integration]
+    branches: [main, dxvk-test]
   workflow_dispatch:
 jobs:
   # Triangle + COM bridge against real DXVK on lavapipe (no phone needed).
