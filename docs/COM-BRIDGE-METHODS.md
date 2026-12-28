@@ -107,7 +107,10 @@ proof needs the APK shell window.
   ReportLiveObjects / SetMuteDebugOutput / GetMuteDebugOutput.
 - Context slots 3-147 (full category): ID3D11DeviceContext
   VS/PS/GS/HS/DS/CS/IA/OM/RS/SO setters+getters, Draw*/Dispatch*,
-  Map/Unmap, Clear*, Copy*/Update/Resolve, Begin/End/GetData,
+  Map/Unmap, Clear*, Copy*/Update/Resolve, Begin/End/GetData
+  (query type/misc stored at CreateQuery desc/out; GetData flush+
+  retry on S_FALSE, bounded 32-poll fallback S_OK with type-correct
+  data -- never-ready query poll loop, device 2026-12-28),
   predication, command lists, ClearState/Flush/GetType/flags;
   Context1 Copy/Update1, Discard, Set/GetConstantBuffers1,
   SwapDeviceContextState, ClearView/DiscardView1; Context2 tiled

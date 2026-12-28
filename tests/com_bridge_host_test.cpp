@@ -20,7 +20,8 @@ static int checks = 0, fails = 0;
 struct HostObj { void** vt; int refs; int id; };
 static void* g_vts[16][160];
 static HostObj g_factory, g_adapter, g_output, g_device, g_context,
-    g_swap, g_tex, g_buf, g_rtv, g_dsv, g_uav, g_shader, g_inst;
+    g_swap, g_tex, g_buf, g_rtv, g_dsv, g_uav, g_shader, g_inst,
+    g_query, g_query2;
 static int g_draw_calls = 0, g_om_calls = 0;
 static uint64_t g_last_draw_args[3] = {};
 static float g_last_depth = -1, g_last_lod = -1;
@@ -75,6 +76,17 @@ static uint64_t h_marker(void*, const wchar_t* w, int64_t) {
   return 0;
 }
 static uint64_t h_generic(void*) { return 0; }
+static int g_flush_calls = 0, g_getdata_calls = 0;
+static uint64_t h_create_query(void*, uint32_t* desc, void** pp) {
+  if (!desc) return 0x80070057u;
+  HostObj* q = desc[0] == 0 ? &g_query2 : &g_query;  // EVENT vs other
+  if (pp) { q->refs++; *pp = q; }
+  return 0;
+}
+static uint64_t h_getdata(void*, void*, void*, uint64_t, uint64_t) {
+  g_getdata_calls++; return 1;  // S_FALSE forever (never-ready query)
+}
+static uint64_t h_flush(void*) { g_flush_calls++; return 0; }
 static int g_present_calls = 0;
 static uint64_t h_qi(void* self, void* riid, void** ppv) {
   (void)riid; *ppv = self; ((HostObj*)self)->refs++; return 0;
@@ -254,7 +266,8 @@ int main() {
   init_obj(g_device,3,4); init_obj(g_context,4,5); init_obj(g_swap,5,6);
   init_obj(g_tex,6,7); init_obj(g_buf,7,8); init_obj(g_rtv,8,9);
   init_obj(g_dsv,9,10); init_obj(g_uav,10,11); init_obj(g_shader,11,12);
-  init_obj(g_inst,12,13);
+  init_obj(g_inst,12,13); init_obj(g_query,13,14);
+  init_obj(g_query2,14,15);
   g_vts[0][7] = (void*)&h_enum_adapters;
   g_vts[1][7] = (void*)&h_enum_outputs;
   g_vts[1][8] = g_vts[1][10] = g_vts[1][11] = g_vts[1][18] =
@@ -279,6 +292,9 @@ int main() {
   g_vts[0][24] = (void*)&h_composition;
   g_vts[2][24] = (void*)&h_check_overlay;
   g_vts[3][10] = (void*)&h_set_priority;
+  g_vts[3][24] = (void*)&h_create_query;  // device CreateQuery
+  g_vts[4][29] = (void*)&h_getdata;       // context GetData
+  g_vts[4][111] = (void*)&h_flush;        // context Flush
   DxvkBackendFns be{};
   be.create_dxgi_factory1 = (void*)&mock_factory1;
   be.create_device_and_swapchain = (void*)&mock_create_swap;
@@ -411,6 +427,41 @@ int main() {
   CHECK(pdata && row==64 && ctx.mem[pdata]==0xAB);
   ctx.mem[pdata]=0xCD;
   CHECK(com_call(context,15,buf1,0)==0 && g_map_data[0]==0xCD);
+  // CreateQuery desc/out + GetData poll loop: host query never
+  // ready (S_FALSE), bridge flushes+retries, then bounded fallback
+  // S_OK with type-correct data instead of polling forever.
+  std::memset(ctx.mem+G,0,64);
+  guest_write(ctx,G,(uint32_t)2);       // D3D11_QUERY_TIMESTAMP
+  guest_write(ctx,G+4,(uint32_t)0);     // MiscFlags
+  guest_write(ctx,F,(uint64_t)0);
+  CHECK(com_call(device,24,G,F)==0);
+  uint64_t query=0; guest_read(ctx,F,query);
+  CHECK(query && com_bridge_host_ptr(ctx,query)==&g_query);
+  CHECK(com_call(device,24,0,F)==0x80070057u);  // bad desc rejected
+  CHECK(com_call(context,27,query)==0);         // Begin
+  CHECK(com_call(context,28,query)==0);         // End
+  uint64_t ts=0; int polls=0; uint64_t hr=1;
+  while (hr==1 && polls<100) {
+    guest_write(ctx,G+16,(uint64_t)0);
+    stack(0,0);  // flags
+    hr=com_call(context,29,query,G+16,8); polls++;
+  }
+  guest_read(ctx,G+16,ts);
+  CHECK(hr==0 && polls<=32 && ts!=0);           // bounded, timestamp set
+  CHECK(g_flush_calls>=polls && g_getdata_calls>=polls);
+  // EVENT query fallback data is BOOL TRUE.
+  guest_write(ctx,G,(uint32_t)0);               // D3D11_QUERY_EVENT
+  CHECK(com_call(device,24,G,F)==0);
+  uint64_t ev=0; guest_read(ctx,F,ev);
+  CHECK(ev && ev!=query && com_bridge_host_ptr(ctx,ev)==&g_query2);
+  hr=1; polls=0; uint32_t ev_data=0;
+  while (hr==1 && polls<100) {
+    guest_write(ctx,G+16,(uint32_t)0);
+    stack(0,1);  // D3D11_ASYNC_GETDATA_DONOTFLUSH
+    hr=com_call(context,29,ev,G+16,4); polls++;
+  }
+  guest_read(ctx,G+16,ev_data);
+  CHECK(hr==0 && polls<=32 && ev_data==1);
   // Annotation wide string UTF-16 -> host wchar.
   const char* marker="frame";
   for (int i=0; marker[i]; i++)

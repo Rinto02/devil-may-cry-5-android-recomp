@@ -7,6 +7,7 @@
 #include "dmc5rt/win32_shim.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -1257,6 +1258,89 @@ bool bridge_context_override(GuestCtx& c, int slot, uint64_t self,
     // fall through to generic dispatch for the host Unmap call
     return true;
   }
+  if (slot == 27 || slot == 28 || slot == 29) {
+    // Begin/End/GetData(async[,pData,size,flags]). Device 2026-12-28
+    // APK: after CreateQuery (device slot24) dispatch crept ~1800/s
+    // with heartbeat last=slot24 and swapchains=0 -- a query poll
+    // loop is invisible because bridge_com logs only the first call
+    // per slot. Log counts here, flush+retry on S_FALSE, and after a
+    // bounded number of S_FALSE polls synthesize completion data by
+    // query type (fake/Termux path returns S_OK zeroed and the game
+    // progresses; a query begun on a deferred context that is never
+    // executed, or with no work submitted yet, otherwise polls
+    // S_FALSE forever in DXVK). Real host data wins whenever DXVK
+    // returns it within the bound.
+    *handled = true;
+    uint64_t async_g = c.gpr[RDX];
+    void* async_h = guest_com(async_g);
+    if (!async_g || !async_h) { c.gpr[RAX] = kEInvalidArg; return true; }
+    uint32_t qtype = field32(c, async_g, 216);
+    static std::atomic<uint64_t> begin_n{0}, end_n{0}, getdata_n{0};
+    if (slot == 27 || slot == 28) {
+      uint64_t n = (slot == 27 ? begin_n : end_n)++;
+      set_field32(c, async_g, 224, 0);  // reset GetData poll count
+      uint64_t ha[11] = {(uint64_t)(uintptr_t)async_h};
+      call_host(host, slot, ha);
+      if (n < 4 || (n + 1) % 1000 == 0)
+        std::fprintf(stderr,
+            "checkpoint bridge_query %s count=%llu type=%u async=0x%llx\n",
+            slot == 27 ? "Begin" : "End", (unsigned long long)(n + 1),
+            qtype, (unsigned long long)async_g);
+      c.gpr[RAX] = 0; return true;
+    }
+    uint64_t pdata = c.gpr[8], size = c.gpr[9], flags = guest_arg(c, 3);
+    if (size && (!pdata || !guest_range(c, pdata, (size_t)size))) {
+      c.gpr[RAX] = kEInvalidArg; return true;
+    }
+    uint64_t n = getdata_n++;
+    uint64_t ha[11] = {(uint64_t)(uintptr_t)async_h,
+                       size ? (uint64_t)(uintptr_t)guest_ptr(c, pdata) : 0,
+                       size, flags};
+    uint32_t hr = (uint32_t)call_host(host, slot, ha);
+    if (hr == 1) {  // S_FALSE: not ready -- flush and retry once
+      uint64_t hf[11] = {};
+      call_host(host, 111, hf);  // Flush
+      hr = (uint32_t)call_host(host, slot, ha);
+    }
+    if (n < 4 || (n + 1) % 1000 == 0)
+      std::fprintf(stderr,
+          "checkpoint bridge_query GetData count=%llu type=%u size=%llu "
+          "flags=0x%llx hr=0x%x\n",
+          (unsigned long long)(n + 1), qtype,
+          (unsigned long long)size, (unsigned long long)flags, hr);
+    if (hr != 1) { c.gpr[RAX] = hr; return true; }
+    uint32_t polls = field32(c, async_g, 224) + 1;
+    set_field32(c, async_g, 224, polls);
+    if (polls < 32) { c.gpr[RAX] = 1; return true; }  // S_FALSE, bounded
+    // Bounded fallback: completion data by D3D11_QUERY type.
+    if (size && pdata) {
+      std::memset(guest_ptr(c, pdata), 0, (size_t)size);
+      auto put32 = [&](uint64_t off, uint32_t v) {
+        if (size >= off + 4) guest_write(c, pdata + off, v);
+      };
+      auto put64 = [&](uint64_t off, uint64_t v) {
+        if (size >= off + 8) guest_write(c, pdata + off, v);
+      };
+      uint64_t now_ns = (uint64_t)std::chrono::duration_cast<
+          std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count();
+      switch (qtype) {
+        case 0: put32(0, 1); break;              // EVENT: TRUE
+        case 2: put64(0, now_ns); break;         // TIMESTAMP (1GHz)
+        case 3: put64(0, 1000000000ull);         // TIMESTAMP_DISJOINT
+                put32(8, 0); break;              //   Frequency, !Disjoint
+        case 5: case 7: case 12: case 13:
+        case 14: case 15: put32(0, 1); break;    // predicates: TRUE
+        default: break;  // occlusion/SO/pipeline stats: zeroed
+      }
+    }
+    if (polls == 32)
+      std::fprintf(stderr,
+          "checkpoint bridge_query GetData fallback S_OK type=%u "
+          "polls=%u async=0x%llx (host S_FALSE after flush)\n",
+          qtype, polls, (unsigned long long)async_g);
+    c.gpr[RAX] = 0; return true;
+  }
   // Shader getters: (ppShader, ppClassInstances, pNumInstances)
   static const struct { int slot; uint32_t cs; } kShaderGet[] = {
     {74,15},{76,12},{82,13},{98,16},{102,17},{107,18}};
@@ -1459,6 +1543,24 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   uint64_t ga[11] = {}, ha[11] = {};
   int argc = (int)args.size();
   for (int i = 0; i < argc && i < 11; i++) ga[i] = guest_arg(c, i);
+  // CreateQuery/Predicate/Counter/CreateQuery1: desc is
+  // {Query/Counter enum, MiscFlags} (8B), out is ppQuery (may be
+  // null = validate only). Read+validate desc before the host call
+  // (a bad desc pointer must fail here, not inside DXVK), remember
+  // type/misc for the wrap (GetData fallback + logs read them).
+  bool is_query_create = kind == kDevice &&
+      (slot == 24 || slot == 25 || slot == 26 || slot == 60);
+  uint32_t qtype = 0, qmisc = 0;
+  if (is_query_create) {
+    if (!ga[0] || !guest_range(c, ga[0], 8) ||
+        !guest_read(c, ga[0], qtype) ||
+        !guest_read(c, ga[0] + 4, qmisc)) {
+      std::fprintf(stderr,
+          "checkpoint bridge_query Create slot=%d bad desc=0x%llx pp=0x%llx\n",
+          slot, (unsigned long long)ga[0], (unsigned long long)ga[1]);
+      c.gpr[RAX] = kEInvalidArg; return true;
+    }
+  }
   void* out_host = nullptr;
   void* out2_host = nullptr;
   uint64_t out_hwnd = 0;
@@ -1611,8 +1713,27 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
       if (wk == kContext) guest_write(c, wrap + 16, self);
       if (!write_out(c, pp, wrap, "bridge COM out"))
         return fail(kEInvalidArg, "bad COM out pointer");
+      if (is_query_create) {
+        set_field32(c, wrap, 216, qtype);
+        set_field32(c, wrap, 220, qmisc);
+        set_field32(c, wrap, 224, 0);
+        static std::atomic<uint64_t> query_n{0};
+        uint64_t n = query_n++;
+        if (n < 8 || (n + 1) % 100 == 0)
+          std::fprintf(stderr,
+              "checkpoint bridge_query Create count=%llu slot=%d type=%u "
+              "misc=0x%x desc=0x%llx pp=0x%llx out=0x%llx hr=0x%x\n",
+              (unsigned long long)(n + 1), slot, qtype, qmisc,
+              (unsigned long long)ga[0], (unsigned long long)pp,
+              (unsigned long long)wrap, hr);
+      }
     } else if (pp) {
       write_out(c, pp, 0, "bridge COM out");
+      if (is_query_create)
+        std::fprintf(stderr,
+            "checkpoint bridge_query Create slot=%d type=%u misc=0x%x "
+            "pp=0x%llx out=0 hr=0x%x\n",
+            slot, qtype, qmisc, (unsigned long long)pp, hr);
     } else if (out_host) {  // guest passed null pp: drop host ref
       uint64_t ha2[11] = {}; call_host(out_host, 2, ha2);
     }
