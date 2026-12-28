@@ -153,3 +153,34 @@ unknown slot E_NOTIMPL, Release,
 XAudio2_9 LoadLibrary. Device proof pending: triangle PASS already
 proven on this branch (2026-12-27); game shader/Present/title are
 NOT proven by this step.
+
+## Viewport / render-target audit (2026-12-28, staged branch)
+
+Device evidence (APK logs 2026-12-28): `presents>=1 shader>0
+clear=31` but `om_rt=0 viewport=0 ia_layout=0 draw=0`, and no
+`bridge_com kind=5 slot=33/44` first-call line and no fake-path
+`OMSetRenderTargets`/`RSSetViewports` line in any supplied log.
+Context calls that did arrive: ClearRenderTargetView, CopyResource,
+UpdateSubresource, ExecuteCommandList, FinishCommandList, ClearState.
+Verdict: the guest had not reached binding yet (loading stall
+upstream); zero counters are not evidence of a binding bug.
+
+- Viewport: bridge slot 44 sig `sp` (num, guest array pointer
+  translated to host-backed guest memory; 24B float struct layout
+  identical guest/host). Fake path stores + logs. No logic change;
+  host test added (was untested).
+- Render targets: bridge slot 33 sig `sac` + DSV COM arg, array
+  unwrapped to host objects; slot 34 second UAV array. Fake path
+  stores + logs. No logic change; host test extended to
+  num=0/null unbind-all.
+- Added first-binding proof lines `first_om_bind` /
+  `first_viewport` with values, so the next device run separates
+  "never called" from "called with bad values" in one log.
+
+Device proof lines: `bridge_com kind=5 slot=33
+name=OMSetRenderTargets`, `checkpoint d3d11 first_om_bind num>=1
+rtv0!=0`, `bridge_com kind=5 slot=44 name=RSSetViewports`,
+`checkpoint d3d11 first_viewport num>=1 w>0 h>0`, then
+`milestone_summary ... om_rt>0 viewport>0`. Missing slot lines =
+guest still has not reached binding (stall upstream, not binding).
+Draw/frame/title remain unproven until `first_draw` + screenshot.

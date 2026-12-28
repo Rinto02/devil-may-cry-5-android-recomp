@@ -22,7 +22,8 @@ static void* g_vts[16][160];
 static HostObj g_factory, g_adapter, g_output, g_device, g_context,
     g_swap, g_tex, g_buf, g_rtv, g_dsv, g_uav, g_shader, g_inst,
     g_query, g_query2;
-static int g_draw_calls = 0, g_om_calls = 0;
+static int g_draw_calls = 0, g_om_calls = 0, g_vp_calls = 0;
+static float g_vp_w = 0, g_vp_h = 0;
 static uint64_t g_last_draw_args[3] = {};
 static float g_last_depth = -1, g_last_lod = -1;
 static wchar_t g_last_marker[64] = {};
@@ -37,8 +38,15 @@ static uint64_t h_vs_set_cb(void*, uint64_t, uint64_t num, void** arr) {
 }
 static uint64_t h_om_set(void*, uint64_t num, void** rtvs, void* dsv) {
   g_om_calls++;
+  if (num == 0) return (!rtvs && !dsv) ? 0 : 0x80004005u;
   return (num == 1 && rtvs && rtvs[0] == &g_rtv && dsv == &g_dsv)
       ? 0 : 0x80004005u;
+}
+static uint64_t h_rs_set_viewports(void*, uint64_t num, const float* vp) {
+  g_vp_calls++;
+  if (!num || !vp) return 0x80004005u;
+  g_vp_w = vp[2]; g_vp_h = vp[3];  // D3D11_VIEWPORT w/h at +8/+12
+  return 0;
 }
 static uint64_t h_om_set_uav(void*, uint64_t nrt, void** rtvs, void* dsv,
                              uint64_t ustart, uint64_t nuav, void** uavs,
@@ -287,6 +295,7 @@ int main() {
   g_vts[4][41] = (void*)&h_draw;         // Dispatch
   g_vts[4][7] = (void*)&h_vs_set_cb;
   g_vts[4][33] = (void*)&h_om_set;
+  g_vts[4][44] = (void*)&h_rs_set_viewports;
   g_vts[4][34] = (void*)&h_om_set_uav;
   g_vts[4][72] = (void*)&h_vs_get_cb;
   g_vts[4][89] = (void*)&h_om_get;
@@ -424,6 +433,15 @@ int main() {
   // OMSet array-in + COM arg.
   guest_write(ctx,G+32,rtv);
   CHECK(com_call(context,33,1,G+32,dsv)==0 && g_om_calls==1);
+  // OMSet num=0/null array/null DSV (unbind-all) must forward clean.
+  CHECK(com_call(context,33,0,0,0)==0 && g_om_calls==2);
+  // RSSetViewports: num + guest viewport array pointer translated;
+  // host reads w/h floats at +8/+12 (24B D3D11_VIEWPORT).
+  std::memset(ctx.mem+G,0,64);
+  float vp[6]={0,0,1920,1080,0,1};
+  std::memcpy(ctx.mem+G,vp,sizeof(vp));
+  CHECK(com_call(context,44,1,G)==0 && g_vp_calls==1);
+  CHECK(g_vp_w==1920 && g_vp_h==1080);
   // OMSetAndUAV second array: need a UAV wrapper via CSGetUAV mock
   // is generic; use PSGetShader instance as stand-in host object by
   // pointing uav check at g_inst through a fresh getter instead:
