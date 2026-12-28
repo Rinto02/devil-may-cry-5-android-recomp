@@ -552,3 +552,37 @@ proof pending: shader/present/title not claimed.
   every 10 presents. Host shim_batch3 485 checks.
 - ⬜ Draw, OM/viewport/IA set, real D3D11→Vulkan rendering, title
   D5, audible audio. No boot/frame claim.
+
+## 2026-12-28 Loading stall after Present 20; event-signal batch
+
+- Device (draw-batch rerun, 600s): `presents=20 shader=70
+  shader_bytes=258880 clear=50 input_layout=4 draw=0 om_rt=0
+  viewport=0 ia_layout=0`, dispatch 105.9M climbing in `Sleep(0)`
+  spin, `reads=232/13494125B` frozen, 3 waiters
+  `WaitForSingleObject INFINITE` on `0x10010/0x10030/0x100e0`
+  age 534s. Loading stopped issuing reads; render stopped
+  presenting. Draw/title still ⬜, no frame claim.
+- Code-provable signal-miss category fixed in one batch:
+  `IDXGIDevice2::EnqueueSetEvent` returned S_OK without signaling
+  (GPU work is synchronous here, so it signals now);
+  `GetFrameLatencyWaitableObject` returned NULL (now a real
+  auto-reset event, initially signaled, re-signaled on Present);
+  `ID3D11Fence::SetEventOnCompletion/Signal/GetCompletedValue`
+  were E_NOTIMPL (now real completed-value + pending event);
+  `MsgWaitForMultipleObjects` ignored its handles and waited only
+  on the message queue (now real handle+message wait);
+  file handles were not waitable (Win32 signals the file handle on
+  overlapped completion when `OVERLAPPED.hEvent` is null — now
+  registered, reset on async start, signaled on completion,
+  unregistered on close; CloseHandle lock-order deadlock found by
+  host test and fixed).
+- Forensics: heartbeat/wait dumps now carry guest return address +
+  dispatch-at-wait per waiter. Stall watchdog no longer disarms
+  forever after first Present: presents+reads+writes frozen for
+  `DMC5RT_STALL_SEC2` (default 180s, 0=off) dumps and exits 124
+  instead of burning the full entry timeout. `Sleep(0)` parks
+  every 256 spins (was 1024).
+- Host: shim_batch3 506 checks (EnqueueSetEvent, frame-latency
+  waitable, fence, MsgWait signaled/timeout/invalid), all other
+  host tests pass. Device proof pending: presents past 20 /
+  reads past 232 / draw>0 not claimed until rerun.

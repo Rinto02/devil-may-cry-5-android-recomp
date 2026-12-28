@@ -12,7 +12,8 @@ void diag_file_write(uint64_t bytes);
 void diag_thread_delta(int delta);
 int diag_thread_count();  // live guest threads (teardown wait)
 void diag_msgq(uint64_t depth);
-uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t timeout_ms);
+uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t timeout_ms,
+                         uint64_t ret_addr = 0);
 void diag_wait_end(uint64_t token, const char* result);
 // Wait trace ring: every wait begin/end plus signal/set/release/wake/
 // pulse/APC events with dispatch; still-blocked waiters and the ring

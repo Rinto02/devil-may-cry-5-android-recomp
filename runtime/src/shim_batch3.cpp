@@ -1463,6 +1463,9 @@ void s_create_file_w(GuestCtx& c) {
     std::fseek(f, 0, SEEK_END);  // FILE_APPEND_DATA
   if (exists && (disposition == 4)) set_last_error(kErrAlreadyExists);
   c.gpr[RAX] = next_file_handle(o);
+  // File handle itself is waitable: overlapped completion signals
+  // it when OVERLAPPED.hEvent is null (manual-reset, starts clear).
+  register_waitable_handle(c.gpr[RAX], true, false);
   open_trace("CreateFileW", name.c_str(), c.gpr[RAX],
              file_size_of(f));
   if (file_log_on())
@@ -1483,7 +1486,7 @@ bool rw_log_on(uint32_t want) {
   return n < 48 || want >= (1u << 20) || (n % 1024) == 0;
 }
 void complete_overlapped(GuestCtx& c, uint64_t overlapped, uint32_t bytes,
-                         uint32_t err) {
+                         uint32_t err, uint64_t file_handle = 0) {
   // OVERLAPPED: Internal(+0)=NTSTATUS, InternalHigh(+8)=bytes,
   // hEvent(+24) signaled on completion (real Win32 contract; the
   // pak loader waits on it -- never signaling = permanent stall).
@@ -1492,10 +1495,12 @@ void complete_overlapped(GuestCtx& c, uint64_t overlapped, uint32_t bytes,
   uint64_t ev = 0;
   guest_read(c, overlapped + 24, ev);
   if (ev) signal_event_handle(ev);
+  else if (file_handle) signal_event_handle(file_handle);
 }
 bool start_async_io(GuestCtx& c, std::shared_ptr<FileObj> o, bool is_write,
                     uint64_t buf, uint32_t want, uint64_t bytes_out,
-                    uint64_t overlapped) {
+                    uint64_t overlapped, uint64_t file_handle = 0) {
+  if (file_handle) reset_event_handle(file_handle);
   uint32_t lo = 0, hi = 0;
   guest_read(c, overlapped + 16, lo);
   guest_read(c, overlapped + 20, hi);
@@ -1506,7 +1511,7 @@ bool start_async_io(GuestCtx& c, std::shared_ptr<FileObj> o, bool is_write,
   { std::lock_guard<std::mutex> g(o->pend_m); o->pending[overlapped] = pend; }
   GuestCtx tc = c;
   std::thread([tc, o, pend, is_write, buf, want, bytes_out, overlapped,
-               off]() mutable {
+               off, file_handle]() mutable {
     size_t got = 0;
     {
       std::lock_guard<std::mutex> g(o->io_m);
@@ -1518,7 +1523,7 @@ bool start_async_io(GuestCtx& c, std::shared_ptr<FileObj> o, bool is_write,
     }
     if (is_write) diag_file_write(got); else diag_file_read(got);
     if (bytes_out) guest_write(tc, bytes_out, (uint32_t)got);
-    complete_overlapped(tc, overlapped, (uint32_t)got, 0);
+    complete_overlapped(tc, overlapped, (uint32_t)got, 0, file_handle);
     { std::lock_guard<std::mutex> g(pend->m);
       pend->done = true; pend->bytes = (uint32_t)got; }
     pend->cv.notify_all();
@@ -1543,7 +1548,7 @@ void s_read_file(GuestCtx& c) {  // (handle, buffer, bytes, readOut, overlapped)
   }
   uint64_t overlapped = stack_arg(c, 0);
   if (o->overlapped && overlapped) {
-    start_async_io(c, o, false, c.gpr[RDX], want, c.gpr[9], overlapped);
+    start_async_io(c, o, false, c.gpr[RDX], want, c.gpr[9], overlapped, c.gpr[RCX]);
     return;
   }
   size_t got;
@@ -1564,7 +1569,7 @@ void s_read_file(GuestCtx& c) {  // (handle, buffer, bytes, readOut, overlapped)
   }
   diag_file_read(got);
   if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)got);
-  if (overlapped) complete_overlapped(c, overlapped, (uint32_t)got, 0);
+  if (overlapped) complete_overlapped(c, overlapped, (uint32_t)got, 0, c.gpr[RCX]);
   if (rw_log_on(want))
     std::fprintf(stderr,
                  "checkpoint file op=ReadFile path=%s want=%u got=%zu "
@@ -1583,7 +1588,7 @@ void s_write_file(GuestCtx& c) {
   }
   uint64_t overlapped = stack_arg(c, 0);
   if (o->overlapped && overlapped) {
-    start_async_io(c, o, true, c.gpr[RDX], want, c.gpr[9], overlapped);
+    start_async_io(c, o, true, c.gpr[RDX], want, c.gpr[9], overlapped, c.gpr[RCX]);
     return;
   }
   size_t put;
@@ -1600,7 +1605,7 @@ void s_write_file(GuestCtx& c) {
   }
   diag_file_write(put);
   if (c.gpr[9]) guest_write(c, c.gpr[9], (uint32_t)put);
-  if (overlapped) complete_overlapped(c, overlapped, (uint32_t)put, 0);
+  if (overlapped) complete_overlapped(c, overlapped, (uint32_t)put, 0, c.gpr[RCX]);
   if (rw_log_on(want))
     std::fprintf(stderr,
                  "checkpoint file op=WriteFile path=%s want=%u put=%zu\n",
@@ -1829,6 +1834,9 @@ void s_find_first_file_w(GuestCtx& c) {  // (pattern, findData)
   fill_find_data(c, c.gpr[RDX], o->entries[0]);
   o->entry_idx = 1;
   c.gpr[RAX] = next_file_handle(o);
+  // File handle itself is waitable: overlapped completion signals
+  // it when OVERLAPPED.hEvent is null (manual-reset, starts clear).
+  register_waitable_handle(c.gpr[RAX], true, false);
 }
 void s_find_next_file_w(GuestCtx& c) {
   auto o = file_at(c.gpr[RCX]);
@@ -2145,6 +2153,9 @@ void s_fopen(GuestCtx& c) {  // (path, mode) narrow, guest-root relative
   o->f = f;
   o->path = path;
   c.gpr[RAX] = next_file_handle(o);
+  // File handle itself is waitable: overlapped completion signals
+  // it when OVERLAPPED.hEvent is null (manual-reset, starts clear).
+  register_waitable_handle(c.gpr[RAX], true, false);
   open_trace("fopen", path.c_str(), c.gpr[RAX], file_size_of(f));
   if (file_log_on())
     std::fprintf(stderr,
@@ -3228,6 +3239,7 @@ bool batch3_close_handle(uint64_t handle) {
     o = it->second;
     g_files.erase(it);
   }
+  unregister_waitable_handle(handle);
   if (o->f && o->closable) std::fclose(o->f);
   return true;
 }

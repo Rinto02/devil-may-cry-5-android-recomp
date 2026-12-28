@@ -119,9 +119,9 @@ static void s_sleep(GuestCtx& c) {
   } else {
     // Sleep(0) spin loops (main trace: Sleep/0x1425824b0) can starve the
     // task that would wake them on 8 cores; yield, and briefly park every
-    // 1024 spins so init/Term ordering is not pure scheduler luck.
+    // 256 spins so init/Term ordering is not pure scheduler luck.
     static thread_local uint32_t spins = 0;
-    if ((++spins & 1023) == 0)
+    if ((++spins & 255) == 0)
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     else
       std::this_thread::yield();
@@ -398,6 +398,12 @@ static void named_store(const std::string& key, uint64_t h) {
   named_objs()[key] = h;
 }
 static bool run_pending_apcs(GuestCtx& c);  // defined with QueueUserAPC
+// Guest return address of the current shim call ([rsp] at entry):
+// names the exact guest wait site in heartbeat/wait dumps, so a
+// stall tail identifies the waiter without an objdump round trip.
+static uint64_t guest_ret(GuestCtx& c) {
+  uint64_t r = 0; guest_read(c, c.gpr[RSP], r); return r;
+}
 static void create_event_impl(GuestCtx& c, bool manual, bool initial,
                               const std::string& name) {
   bool existed = false;
@@ -505,7 +511,7 @@ static void wait_single_impl(GuestCtx& c, bool alertable) {
   uint32_t ms = (uint32_t)c.gpr[RDX];
   uint64_t tok = diag_wait_begin(alertable ? "WaitForSingleObjectEx"
                                            : "WaitForSingleObject",
-                                 c.gpr[RCX], ms);
+                                 c.gpr[RCX], ms, guest_ret(c));
   auto deadline = std::chrono::steady_clock::now() +
       std::chrono::milliseconds(ms == 0xffffffffu ? 0 : ms);
   uint32_t result = 0x102;  // WAIT_TIMEOUT
@@ -1319,11 +1325,17 @@ static void s_set_last_error(GuestCtx& c) {
 static void s_current_process(GuestCtx& c) { c.gpr[RAX] = ~0ull; }   // pseudo-handle -1
 static void s_current_thread(GuestCtx& c) { c.gpr[RAX] = ~1ull; }    // pseudo-handle -2
 static void s_close_handle(GuestCtx& c) {
-  std::lock_guard<std::mutex> g(syncs_m());
-  if (live_handles().erase(c.gpr[RCX])) {
-    syncs().erase(c.gpr[RCX]);  // waiters keep the object via shared_ptr
-    c.gpr[RAX] = 1;
-  } else if (batch3_close_handle(c.gpr[RCX])) {
+  {
+    std::lock_guard<std::mutex> g(syncs_m());
+    if (live_handles().erase(c.gpr[RCX])) {
+      syncs().erase(c.gpr[RCX]);  // waiters keep the object via shared_ptr
+      c.gpr[RAX] = 1;
+      return;
+    }
+  }
+  // Outside syncs_m: batch3 close unregisters the waitable file
+  // handle, which takes syncs_m itself (holding it here deadlocked).
+  if (batch3_close_handle(c.gpr[RCX])) {
     c.gpr[RAX] = 1;
   } else {
     set_last_error(kErrInvalidHandle); c.gpr[RAX] = 0;
@@ -1788,7 +1800,7 @@ static void wait_multiple_impl(GuestCtx& c, bool ex) {
   }
   bool wait_all = c.gpr[8] != 0;
   uint64_t tok = diag_wait_begin(wait_all ? "WaitMultipleAll" : "WaitMultipleAny",
-                                 handles[0], timeout);
+                                 handles[0], timeout, guest_ret(c));
   auto deadline = std::chrono::steady_clock::now() +
       std::chrono::milliseconds(timeout == 0xffffffffu ? 0 : timeout);
   uint32_t result = 0x102;
@@ -2006,6 +2018,65 @@ static void s_exit_process(GuestCtx& c) { shutdown_trace("ExitProcess","",(int32
 
 
 bool signal_event_handle(uint64_t handle) { return signal_event_impl(handle); }
+bool reset_event_handle(uint64_t handle) {
+  auto o = sync_at(handle, false);
+  if (!o) return false;
+  std::lock_guard<std::mutex> g(o->m);
+  if (o->kind != kEvent && o->kind != kGeneric) return false;
+  o->signaled = false; o->pulse_tokens = 0;
+  return true;
+}
+uint64_t create_event_handle(bool manual_reset, bool initial_signaled) {
+  uint64_t h = next_handle(); auto o = sync_at(h);
+  { std::lock_guard<std::mutex> g(o->m);
+    o->kind = kEvent; o->manual_reset = manual_reset;
+    o->signaled = initial_signaled; }
+  diag_wait_event(manual_reset ? "CreateEventManual" : "CreateEventAuto",
+                  h, initial_signaled ? "signaled" : "nonsignaled");
+  return h;
+}
+void register_waitable_handle(uint64_t handle, bool manual_reset,
+                              bool initial_signaled) {
+  auto o = sync_at(handle);
+  std::lock_guard<std::mutex> g(o->m);
+  o->kind = kEvent; o->manual_reset = manual_reset;
+  o->signaled = initial_signaled;
+}
+void unregister_waitable_handle(uint64_t handle) {
+  std::lock_guard<std::mutex> g(syncs_m());
+  if (!live_handles().count(handle)) syncs().erase(handle);
+}
+int poll_wait_handles(const uint64_t* handles, uint32_t count,
+                      bool wait_all) {
+  std::vector<std::shared_ptr<SyncObj>> objs;
+  for (uint32_t i = 0; i < count; i++) {
+    auto o = sync_at(handles[i], false);
+    if (!o) return -2;
+    objs.push_back(o);
+  }
+  std::vector<SyncObj*> uniq;
+  for (auto& o : objs) uniq.push_back(o.get());
+  std::sort(uniq.begin(), uniq.end());
+  uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+  std::vector<std::unique_lock<std::mutex>> locks;
+  for (auto* o : uniq) locks.emplace_back(o->m);
+  int ready = -1; bool all = true;
+  for (size_t i = 0; i < objs.size(); i++) {
+    bool r = sync_ready(*objs[i]);
+    if (r && ready < 0) ready = (int)i;
+    if (!r) all = false;
+  }
+  if (wait_all ? !all : ready < 0) return -1;
+  std::vector<SyncObj*> done;
+  for (size_t i = 0; i < objs.size(); i++) {
+    if (!wait_all && (int)i != ready) continue;
+    if (std::find(done.begin(), done.end(), objs[i].get()) != done.end())
+      continue;
+    done.push_back(objs[i].get());
+    sync_consume(*objs[i]);
+  }
+  return wait_all ? 0 : ready;
+}
 void register_win32_shims() {
   diag_start_heartbeat();
   register_shim("kernel32.dll", "GetTickCount64", s_tick);

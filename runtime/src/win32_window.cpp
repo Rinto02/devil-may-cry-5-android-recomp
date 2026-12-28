@@ -830,22 +830,51 @@ void s_wait_message(GuestCtx& c) {
   c.gpr[RAX]=1;
 }
 void s_msg_wait(GuestCtx& c) {  // (count,handles,waitAll,timeout,mask)
+  // Real handle+message wait: the old message-only version parked
+  // INFINITE even when a waited event was signaled -- a loading
+  // thread MsgWaiting on an IO/job event never woke.
   uint32_t count=(uint32_t)c.gpr[RCX];
   uint64_t timeout=0,mask=0;
   stack_arg(c,0x28,timeout); stack_arg(c,0x30,mask);
   const uint32_t tid=guest_current_tid();
-  bool got;
-  {
-    std::unique_lock<std::mutex> lock(g_mutex);
-    auto ready=[&]{ return queue_has(tid,0,0,0); };
-    got = timeout==0xffffffffull
-        ? (g_message_cv.wait(lock,ready), true)
-        : g_message_cv.wait_for(lock,std::chrono::milliseconds((uint32_t)timeout),ready);
+  if (count > 63) { set_last_error(87); c.gpr[RAX]=0xffffffffull; return; }
+  std::vector<uint64_t> handles;
+  for (uint32_t i=0;i<count;i++) {
+    uint64_t h=0;
+    if (!guest_read(c, c.gpr[RDX]+i*8, h)) {
+      set_last_error(87); c.gpr[RAX]=0xffffffffull; return;
+    }
+    handles.push_back(h);
   }
-  // Message wake only; handle waits are not modelled here (logged).
-  std::fprintf(stderr,"checkpoint pump MsgWait count=%u timeout=%llu mask=0x%llx got=%d\n",
-               count,(unsigned long long)timeout,(unsigned long long)mask,got?1:0);
-  c.gpr[RAX]= got ? (uint64_t)(0x00000000u + count) : 258;  // WAIT_OBJECT_0+count / TIMEOUT
+  bool wait_all = c.gpr[8] != 0;
+  uint64_t ret=0; guest_read(c, c.gpr[RSP], ret);
+  uint64_t tok = diag_wait_begin("MsgWaitForMultipleObjects",
+                                 count?handles[0]:0,
+                                 (uint32_t)timeout, ret);
+  auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(timeout==0xffffffffull?0:(uint32_t)timeout);
+  uint32_t result = 258;  // WAIT_TIMEOUT
+  for (;;) {
+    if (count) {
+      int r = poll_wait_handles(handles.data(), count, wait_all);
+      if (r == -2) { result = 0xffffffffu; set_last_error(6); break; }
+      if (r >= 0) { result = (uint32_t)r; break; }
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      if (queue_has(tid,0,0,0)) { result = count; break; }
+    }
+    if (timeout != 0xffffffffull &&
+        std::chrono::steady_clock::now() >= deadline) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  diag_wait_end(tok, result==258?"timeout":result==count?"message":
+                     result==0xffffffffu?"invalid":"signaled");
+  static std::atomic<int> logs{0};
+  if (logs.fetch_add(1) < 16)
+    std::fprintf(stderr,"checkpoint pump MsgWait count=%u timeout=%llu mask=0x%llx result=%u\n",
+                 count,(unsigned long long)timeout,(unsigned long long)mask,result);
+  c.gpr[RAX]=result;
 }
 void s_send_message(GuestCtx& c) {
   uint64_t proc = 0; uint32_t owner=0;
