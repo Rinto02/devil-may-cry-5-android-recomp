@@ -70,7 +70,7 @@ jobs:
             echo "FAIL stable signing secrets missing"; exit 1; }
           echo "$SIGN_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/sign.p12"
           DMC5_SIGN_KEYSTORE="$RUNNER_TEMP/sign.p12" DMC5_SIGN_PASS="$SIGN_PASS" \
-            gradle :app:assembleRelease -PversionCode=$((1000 + GITHUB_RUN_NUMBER)) --stacktrace
+            gradle :app:assembleRelease -Pdmc5VersionCode=$((1000 + GITHUB_RUN_NUMBER)) --stacktrace
           rm -f "$RUNNER_TEMP/sign.p12"
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs \
             app/build/outputs/apk/release/*.apk | head -5
