@@ -653,10 +653,22 @@ int main() {
   std::memset(ctx.mem+BUF,0,64);
   guest_write(ctx,BUF+4,(uint32_t)(480*8)); guest_write(ctx,BUF+8,pcm);
   ring_before = audio_buffered_frames();
-  CHECK(com_call(source,24,BUF,0)==0);  // SubmitSourceBuffer
+  CHECK(com_call(source,21,BUF,0)==0);  // SubmitSourceBuffer (voice slot 21, no IUnknown)
   CHECK(audio_buffered_frames() >= ring_before + 480);
-  CHECK(com_call(source,22)==0);  // Start
-  CHECK(com_call(source,2)==0);   // Release
+  CHECK(com_call(source,19)==0);  // Start
+  // SetVolume is voice slot 12 (float in xmm1): regression for
+  // run_1_wfi7 where +3 slot shift turned it into
+  // GetFilterParameters and corrupted the caller's pp slot.
+  guest_write(ctx,PP,(uint64_t)0x1122334455667788ull);
+  std::memset(ctx.ymm[1],0,32); { float v=0.5f; std::memcpy(ctx.ymm[1],&v,4); }
+  CHECK(com_call(source,12,PP)==0);  // SetVolume, rdx garbage/pp
+  { uint64_t ppv=0; guest_read(ctx,PP,ppv); CHECK(ppv==0x1122334455667788ull); }
+  guest_write(ctx,PP,(uint32_t)0);
+  CHECK(com_call(source,13,PP)==0);  // GetVolume
+  { float v=0; std::memcpy(&v,ctx.mem+PP,4); CHECK(v==0.5f); }
+  CHECK(com_call(master,19,PP)==0);  // GetChannelMask
+  { uint32_t mask=0; guest_read(ctx,PP,mask); CHECK(mask==0x3); }
+  CHECK(com_call(source,18)==0);  // DestroyVoice (no Release on voices)
   // Deeper audio-init category (same Term fault after WASAPI batch):
   // Activate IAudioClient3, real property-store values, DirectSound8
   // CoCreate + buffer, avrt MMCSS.
@@ -901,17 +913,18 @@ int main() {
   CHECK(com_call(xa,5,PP,mix,0)==0);
   uint64_t source2=0; guest_read(ctx,PP,source2); CHECK(source2!=0);
   std::memset(ctx.mem+PP,0,32);
-  CHECK(com_call(source2,18,2,PP)==0);  // GetChannelVolumes
+  CHECK(com_call(source2,15,2,PP)==0);  // GetChannelVolumes
   float vol0=0; std::memcpy(&vol0,ctx.mem+PP,4); CHECK(vol0==1.0f);
   std::memset(ctx.mem+PP,0xEE,16);
-  CHECK(com_call(source2,10,PP)==0);  // GetFilterParameters
+  CHECK(com_call(source2,9,PP)==0);  // GetFilterParameters
   float ffreq=0; std::memcpy(&ffreq,ctx.mem+PP+4,4); CHECK(ffreq==1.0f);
   guest_write(ctx,PP,(uint64_t)0);
   CHECK(com_call(xa,6,PP,2,44100)==0);  // CreateSubmixVoice ch/rate
   uint64_t submix=0; guest_read(ctx,PP,submix); CHECK(submix!=0);
   std::memset(ctx.mem+PP,0,16);
-  CHECK(com_call(submix,3,PP)==0);  // GetVoiceDetails
-  uint32_t sub_rate=0; guest_read(ctx,PP+4,sub_rate); CHECK(sub_rate==44100);
+  CHECK(com_call(submix,0,PP)==0);  // GetVoiceDetails (slot 0)
+  uint32_t sub_ch=0, sub_rate=0; guest_read(ctx,PP+8,sub_ch); guest_read(ctx,PP+12,sub_rate);
+  CHECK(sub_ch==2); CHECK(sub_rate==44100);
   std::memset(ctx.mem+BUF,0,64); guest_write(ctx,PP,(uint64_t)0xdead);
   CHECK(com_call(xa,5,PP,BUF,0)==0x88960001ull);  // bad source format
   guest_write(ctx,PP,(uint64_t)0xdead);

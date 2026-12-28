@@ -3140,7 +3140,18 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
                    (unsigned long long)c.gpr[9]);
   }
   if (kind == kADead) { ret(c, 0x80004005ull); return; }
-  if (slot == 0) {  // QueryInterface
+  // IXAudio2Voice does NOT derive from IUnknown (xaudio2.h): voice
+  // vtables start at GetVoiceDetails=0. Treating slot 0/1/2 as
+  // QI/AddRef/Release and every voice method as +3 shifted Wwise's
+  // SetVolume (real slot 12, float in xmm1) into GetFilterParameters,
+  // which wrote filter params over the caller's leftover rdx (the
+  // CreateSourceVoice pp slot in the Wwise sink object), corrupting
+  // the stored source-voice pointer -> app_fault sig=11
+  // addr=0x80000000000000 on the AK::EventManager thread
+  // (run_1_wfi7, 2026-12-28, presents=240 draw=1 xaudio2=1).
+  const bool is_voice = kind == kAXSource || kind == kAXMaster ||
+                        kind == kAXSubmix;
+  if (!is_voice && slot == 0) {  // QueryInterface
     AGuid g{};
     if (!c.gpr[RDX] || !c.gpr[8] || !guest_read(c, c.gpr[RDX], g)) {
       ret(c, 0x80070057ull); return;
@@ -3176,8 +3187,8 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
     log_guid("QI iid", g);
     ret(c, 0x80004002ull); return;
   }
-  if (slot == 1) { uint32_t r = afield(c, self, 8) + 1; aset(c, self, 8, r); ret(c, r); return; }
-  if (slot == 2) {
+  if (!is_voice && slot == 1) { uint32_t r = afield(c, self, 8) + 1; aset(c, self, 8, r); ret(c, r); return; }
+  if (!is_voice && slot == 2) {
     uint32_t r = afield(c, self, 8);
     r = r ? r - 1 : 0; aset(c, self, 8, r);
     if (!r) { aset(c, self, 12, kADead); audio_pump_stop(self); }
@@ -3735,23 +3746,43 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
       }
       break;
     case kAXSource: case kAXMaster: case kAXSubmix: {
-      if (slot == 3) {  // GetVoiceDetails(p)
-        if (guest_range(c, c.gpr[RDX], 8)) {
-          guest_write(c, c.gpr[RDX], afield(c, self, 16));
-          guest_write(c, c.gpr[RDX] + 4, afield(c, self, 20));
+      // Real IXAudio2Voice slots (no IUnknown prefix):
+      // 0 GetVoiceDetails 1 SetOutputVoices 2 SetEffectChain
+      // 3 EnableEffect 4 DisableEffect 5 GetEffectState
+      // 6 SetEffectParameters 7 GetEffectParameters
+      // 8 SetFilterParameters 9 GetFilterParameters
+      // 10 SetOutputFilterParameters 11 GetOutputFilterParameters
+      // 12 SetVolume 13 GetVolume 14 SetChannelVolumes
+      // 15 GetChannelVolumes 16 SetOutputMatrix 17 GetOutputMatrix
+      // 18 DestroyVoice; source: 19 Start 20 Stop 21 SubmitSourceBuffer
+      // 22 FlushSourceBuffers 23 Discontinuity 24 ExitLoop 25 GetState
+      // 26 SetFrequencyRatio 27 GetFrequencyRatio 28 SetSourceSampleRate;
+      // mastering: 19 GetChannelMask.
+      if (slot == 0) {  // GetVoiceDetails(p): {CreationFlags,ActiveFlags,InputChannels,InputSampleRate}
+        if (guest_range(c, c.gpr[RDX], 16)) {
+          guest_write(c, c.gpr[RDX], (uint32_t)0);
+          guest_write(c, c.gpr[RDX] + 4, (uint32_t)0);
+          guest_write(c, c.gpr[RDX] + 8, afield(c, self, 16));
+          guest_write(c, c.gpr[RDX] + 12, afield(c, self, 20));
         }
         ret(c, 0); return;
       }
-      if (slot == 15) { uint32_t v; std::memcpy(&v, c.ymm[1], 4); aset(c, self, 64, v); ret(c, 0); return; }  // SetVolume
-      if (slot == 16) { guest_write(c, c.gpr[RDX], afield(c, self, 64) ? afield(c, self, 64) : 0x3f800000u); ret(c, 0); return; }  // GetVolume
-      if (slot == 22 && kind == kAXMaster) { guest_write(c, c.gpr[RDX], (uint32_t)0x3); ret(c, 0); return; }  // GetChannelMask
+      if (slot == 12) { uint32_t v; std::memcpy(&v, c.ymm[1], 4); aset(c, self, 64, v);
+        std::fprintf(stderr, "checkpoint xaudio2 SetVolume kind=%u vol_bits=0x%x\n", kind, v);
+        ret(c, 0); return; }  // SetVolume(float): rdx is NOT a pointer
+      if (slot == 13) { guest_write(c, c.gpr[RDX], afield(c, self, 64) ? afield(c, self, 64) : 0x3f800000u); ret(c, 0); return; }  // GetVolume
+      if (slot == 18) {  // DestroyVoice(void): voice gone, no Release
+        std::fprintf(stderr, "checkpoint xaudio2 DestroyVoice kind=%u\n", kind);
+        aset(c, self, 12, kADead); ret(c, 0); return;
+      }
+      if (slot == 19 && kind == kAXMaster) { guest_write(c, c.gpr[RDX], (uint32_t)0x3); ret(c, 0); return; }  // GetChannelMask
       if (kind == kAXSource) {
-        if (slot == 22 || slot == 23 || slot == 25 || slot == 26 || slot == 27) {
-          aset(c, self, 36, slot == 22 ? 1 : 0);
+        if (slot == 19 || slot == 20 || slot == 22 || slot == 23 || slot == 24) {
+          aset(c, self, 36, slot == 19 ? 1 : 0);
           std::fprintf(stderr, "checkpoint xaudio2 source slot=%d\n", slot);
           ret(c, 0); return;
         }
-        if (slot == 24) {  // SubmitSourceBuffer(pBuffer, pBufferWMA)
+        if (slot == 21) {  // SubmitSourceBuffer(pBuffer, pBufferWMA)
           uint64_t buf = c.gpr[RDX];
           uint32_t bytes = 0, bflags = 0; uint64_t data = 0, ctx = 0;
           guest_read(c, buf, bflags);
@@ -3777,25 +3808,28 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
           }
           ret(c, 0); return;
         }
-        if (slot == 28) {  // GetState(pState, flags)
+        if (slot == 25) {  // GetState(pState, flags)
           if (guest_range(c, c.gpr[RDX], 24)) {
             std::memset(guest_ptr(c, c.gpr[RDX]), 0, 24);
             guest_write(c, c.gpr[RDX] + 16, g_audio_frames_submitted.load());
           }
           ret(c, 0); return;
         }
-        if (slot == 29 || slot == 31) { ret(c, 0); return; }
-        if (slot == 30) { guest_write(c, c.gpr[RDX], (uint32_t)0x3f800000u); ret(c, 0); return; }
+        if (slot == 26 || slot == 28) { ret(c, 0); return; }  // SetFrequencyRatio/SetSourceSampleRate
+        if (slot == 27) { guest_write(c, c.gpr[RDX], (uint32_t)0x3f800000u); ret(c, 0); return; }  // GetFrequencyRatio
       }
-      if (slot == 8) {  // GetEffectState(index, pEnabled)
+      if (slot == 5) {  // GetEffectState(index, pEnabled)
         if (c.gpr[8]) guest_write(c, c.gpr[8], (uint32_t)0);
         ret(c, 0); return;
       }
-      if (slot == 10 || slot == 12 || slot == 14) {
-        // GetFilterParameters[EXT](p) / GetOutputFilterParameters
-        // (dest,p): XAUDIO2_FILTER_PARAMETERS {type,freq,oneOverQ}.
-        // S_OK with the out untouched fed garbage filter params.
-        uint64_t at = slot == 14 ? c.gpr[8] : c.gpr[RDX];
+      if (slot == 7 || slot == 9 || slot == 11) {
+        // GetEffectParameters(index,p,bytes) writes caller-sized data:
+        // only filter outs (9 GetFilterParameters(p), 11
+        // GetOutputFilterParameters(dest,p)) get the 12-byte struct.
+        // XAUDIO2_FILTER_PARAMETERS {type,freq,oneOverQ}; S_OK with
+        // the out untouched fed garbage filter params.
+        if (slot == 7) { ret(c, 0); return; }
+        uint64_t at = slot == 11 ? c.gpr[8] : c.gpr[RDX];
         if (guest_range(c, at, 12)) {
           guest_write(c, at, (uint32_t)0);           // LowPassFilter
           guest_write(c, at + 4, (uint32_t)0x3f800000u);  // freq 1.0
@@ -3803,14 +3837,14 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
         }
         ret(c, 0); return;
       }
-      if (slot == 18) {  // GetChannelVolumes(channels, pVolumes)
+      if (slot == 15) {  // GetChannelVolumes(channels, pVolumes)
         uint32_t n = (uint32_t)c.gpr[RDX];
         if (n > 8) n = 8;
         for (uint32_t i = 0; i < n; i++)
           if (c.gpr[8]) guest_write(c, c.gpr[8] + i * 4, (uint32_t)0x3f800000u);
         ret(c, 0); return;
       }
-      if (slot == 20) {  // GetOutputMatrix(dest,srcCh,dstCh,pMatrix)
+      if (slot == 17) {  // GetOutputMatrix(dest,srcCh,dstCh,pMatrix)
         uint32_t src = (uint32_t)c.gpr[8], dst = (uint32_t)c.gpr[9];
         if (src > 8) src = 8;
         if (dst > 8) dst = 8;
@@ -3821,7 +3855,7 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
                                 (uint32_t)(i == j ? 0x3f800000u : 0));
         ret(c, 0); return;
       }
-      if (slot >= 4 && slot <= 21) { ret(c, 0); return; }  // voice fx/volume/matrix
+      if (slot >= 1 && slot <= 17) { ret(c, 0); return; }  // voice sends/fx/filter/volume/matrix setters
       break;
     }
     case kADInput:
