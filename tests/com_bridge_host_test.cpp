@@ -568,9 +568,10 @@ int main() {
   // Black screen (2026-12-29 run_2_lxpp: draw=365496, sound,
   // screen black, rtv_bb=0 -- counter was fake-path only).
   // CreateRTV from backbuffer must mark the RTV wrap (field224=2),
-  // binding it touches the frame (no blit fallback at Present);
-  // an offscreen-only frame gets CopyResource(bb,lastRT) before
-  // Present; Present E_FAIL (surface lost) becomes OCCLUDED, not
+  // binding it touches the frame; an offscreen-only frame gets
+  // NO fallback CopyResource (removed 2026-12-29: never fired on
+  // device, render-thread COM churn regressed stable run);
+  // Present E_FAIL (surface lost) becomes OCCLUDED, not
   // the FatalAppExitW present-failed death.
   {
     guest_write(ctx,F,(uint64_t)0);
@@ -590,8 +591,7 @@ int main() {
     CHECK(com_call(context,33,1,G+32,dsv)==0);
     CHECK(com_call(context,12,36,0,0)==0);
     CHECK(com_call(swap,8,1,0)==0);
-    CHECK(g_copy_calls==copies+1);
-    CHECK(g_copy_dst==&g_tex && g_copy_src==&g_buf);
+    CHECK(g_copy_calls==copies);  // stable restore: no blit churn
     guest_write(ctx,bb_rtv+224,(uint32_t)2);
     // Surface-lost Present failure -> DXGI_STATUS_OCCLUDED.
     g_present_hr=0x80004005u;

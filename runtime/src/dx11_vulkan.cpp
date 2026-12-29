@@ -48,16 +48,24 @@ static std::atomic<uint64_t> g_input_layout{0},g_om_rt{0},g_viewport{0},g_ia_lay
 // backbuffer or draws only offscreen. Track identity in the
 // bridge: GetBuffer wrap field224=1, RTV created from it gets
 // field224=2, OM bind / Copy / Resolve / Clear touching either
-// counts + first_* log. If a frame draws but never touches the
-// backbuffer, present-time fallback CopyResource from the last
-// bound offscreen RTV resource to the backbuffer (logged
-// bb_blit_fallback) -- decisive either way: picture appears, or
-// bb_bind>0 in draw_probe proves the guest DOES write the
-// backbuffer and black is downstream (composite/shader output).
+// counts + first_* log. Device 47cc1c5/54fbc4b proved bb_bind
+// every frame (bb_bind=374 at presents=3120, bb_clear=presents,
+// bb_copy=0, bb_blit=0): guest DOES write the backbuffer, so
+// black is downstream -- composite output black or presenter/
+// surface. The last-RT GetResource/Release tracking + blit
+// fallback added here never fired (bb_blit=0) but put extra COM
+// calls + a mutex on the render thread, and both runs after it
+// crashed at presents~3120 in 0x1424c79c0 (stable 8a5e9f8 ran
+// presents=13324 draw=365496 sound, black only). Removed
+// 2026-12-29 to restore stable timing; decisive black logger is
+// now a rare backbuffer pixel readback (bb_pixel) after the
+// loading transition, no per-bind host calls.
 static std::atomic<uint64_t> g_bb_bind{0},g_bb_copy{0},g_bb_clear{0},
     g_bb_blit{0},g_frames_no_bb{0},g_present_occluded{0};
 static std::atomic<bool> g_bb_touched_frame{false};
 static std::atomic<void*> g_bb_host{nullptr};
+static std::atomic<uint64_t> g_bb_ctx_guest{0};
+static std::atomic<uint64_t> g_bb_pixel_samples{0};
 static std::atomic<uint64_t> g_last_present_draw{0};
 // Post-backbuffer-RTV sequence trace: device proof rtv_bb=1 shader=0
 // presents=0, then Wwise Term -- what runs between RTV_BB and Term
@@ -718,12 +726,6 @@ constexpr uint64_t kHostPtrOff = 232;
 const char* com_slot_name(uint32_t kind, int slot);
 void ensure_thunks();
 std::atomic<void*> g_host_window{nullptr};
-// Last bound RTV's resource (host, ref held) + its context, for
-// the present-time bb blit fallback above.
-std::mutex g_last_rt_m;
-void* g_last_rt_res = nullptr;
-void* g_last_rt_ctx = nullptr;
-uint64_t g_last_rt_guest = 0;
 std::atomic<uint64_t> g_last_guest_hwnd{0x70000000ull};
 void* host_ptr_of(GuestCtx& c, uint64_t obj) {
   uint64_t v = 0;
@@ -1574,7 +1576,8 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
       if (ctr.load() == 0) milestone_note(name); else ctr++;
     };
     if (c && (slot==33||slot==34)) {
-      // Backbuffer bind identity + last-RT tracking for blit fallback.
+      // Backbuffer bind identity only: no host COM calls here
+      // (render-thread churn regressed stable run, see above).
       uint64_t num = c->gpr[RDX]; if (num > 8) num = 8;
       for (uint64_t i = 0; i < num; i++) {
         uint64_t rtv = 0;
@@ -1587,27 +1590,7 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
               slot, (unsigned long long)rtv,
               (unsigned long long)dx11_present_count());
           g_bb_touched_frame.store(true);
-        } else if (i == 0) {
-          std::lock_guard<std::mutex> lk(g_last_rt_m);
-          if (rtv != g_last_rt_guest) {
-            void* rtv_h = validated_host_ptr(*c, rtv);
-            void* ctx_h = validated_host_ptr(*c, self);
-            void* res_h = nullptr;
-            if (rtv_h) {
-              uint64_t ga2[11] = {(uint64_t)(uintptr_t)&res_h};
-              call_host(rtv_h, 7, ga2);  // ID3D11View::GetResource
-            }
-            if (res_h && ctx_h) {
-              if (g_last_rt_res) {
-                uint64_t ra[11] = {}; call_host(g_last_rt_res, 2, ra);
-              }
-              g_last_rt_res = res_h;  // ref from GetResource held
-              g_last_rt_ctx = ctx_h;
-              g_last_rt_guest = rtv;
-            } else if (res_h) {
-              uint64_t ra[11] = {}; call_host(res_h, 2, ra);
-            }
-          }
+          g_bb_ctx_guest.store(self);
         }
       }
     }
@@ -2141,6 +2124,78 @@ bool bridge_context_override(GuestCtx& c, int slot, uint64_t self,
   return true;
 }
 const char* com_slot_name(uint32_t kind, int slot);
+
+// Black-screen decisive logger (2026-12-29): bb_bind proved the
+// guest writes the backbuffer every frame yet screen is black.
+// Sample actual backbuffer pixels via a staging copy, rarely and
+// only after the loading transition (presents>4800, every 1200,
+// max 4): bb_pixel non-black => presenter/surface loses the
+// frame; bb_pixel black => composite shader output is black.
+// No per-frame/per-bind host calls (stable-timing restore).
+void bb_pixel_sample(GuestCtx& c) {
+  uint64_t presents = dx11_present_count();
+  if (presents <= 4800 || presents % 1200 != 0) return;
+  if (g_bb_pixel_samples.load() >= 4) return;
+  void* bb = g_bb_host.load();
+  uint64_t ctx_guest = g_bb_ctx_guest.load();
+  if (!bb || !ctx_guest) return;
+  void* ctx = validated_host_ptr(c, ctx_guest);
+  if (!ctx) return;
+  g_bb_pixel_samples++;
+  // ID3D11Texture2D::GetDesc slot 10; desc 44B host layout.
+  uint32_t desc[11] = {};
+  { uint64_t a[11] = {(uint64_t)(uintptr_t)desc}; call_host(bb, 10, a); }
+  uint32_t w = desc[0], h = desc[1], fmt = desc[4];
+  if (!w || !h || w > 8192 || h > 8192) {
+    std::fprintf(stderr,
+        "checkpoint d3d11 bb_pixel presents=%llu bad_desc w=%u h=%u fmt=%u\n",
+        (unsigned long long)presents, w, h, fmt);
+    return;
+  }
+  void* device = nullptr;
+  { uint64_t a[11] = {(uint64_t)(uintptr_t)&device};
+    call_host(bb, 3, a); }  // ID3D11DeviceChild::GetDevice
+  if (!device) return;
+  uint32_t sdesc[11] = {w, h, 1, 1, fmt, 1, 0, 3 /*STAGING*/, 0,
+                        0x20000 /*CPU_ACCESS_READ*/, 0};
+  void* staging = nullptr;
+  uint64_t create_hr;
+  { uint64_t a[11] = {(uint64_t)(uintptr_t)sdesc, 0,
+                      (uint64_t)(uintptr_t)&staging};
+    create_hr = call_host(device, 5, a); }  // CreateTexture2D
+  uint64_t map_hr = 0xffffffffull;
+  uint32_t center = 0, corner = 0, row_pitch = 0;
+  if (staging) {
+    { uint64_t a[11] = {(uint64_t)(uintptr_t)staging,
+                        (uint64_t)(uintptr_t)bb};
+      call_host(ctx, 47, a); }  // CopyResource(staging, bb)
+    struct { void* p; uint32_t row; uint32_t depth; } mapped{};
+    { uint64_t a[11] = {(uint64_t)(uintptr_t)staging, 0, 1 /*READ*/, 0,
+                        (uint64_t)(uintptr_t)&mapped};
+      map_hr = call_host(ctx, 14, a); }  // Map
+    if ((uint32_t)map_hr == 0 && mapped.p) {
+      row_pitch = mapped.row;
+      const uint8_t* base = (const uint8_t*)mapped.p;
+      if (row_pitch >= w * 4) {
+        std::memcpy(&corner, base, 4);
+        std::memcpy(&center,
+                    base + (size_t)(h / 2) * row_pitch + (w / 2) * 4, 4);
+      }
+      uint64_t a[11] = {(uint64_t)(uintptr_t)staging, 0};
+      call_host(ctx, 15, a);  // Unmap
+    }
+    uint64_t a[11] = {}; call_host(staging, 2, a);  // Release
+  }
+  { uint64_t a[11] = {}; call_host(device, 2, a); }  // Release
+  std::fprintf(stderr,
+      "checkpoint d3d11 bb_pixel presents=%llu w=%u h=%u fmt=%u "
+      "create_hr=0x%llx map_hr=0x%llx row=%u center=0x%08x corner=0x%08x\n",
+      (unsigned long long)presents, w, h, fmt,
+      (unsigned long long)(uint32_t)create_hr,
+      (unsigned long long)(uint32_t)map_hr, row_pitch, center, corner);
+  std::fflush(stderr);
+}
+
 bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
                      void* host) {
   if (slot == 0) {  // QueryInterface(riid, ppv)
@@ -2639,28 +2694,8 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
           (unsigned long long)ga[0]);
   }
   sig.is_void = void_method(kind, slot);
-  if (kind == kSwapChain && (slot == 8 || slot == 22) &&
-      g_draw.load() > g_last_present_draw.load() &&
-      !g_bb_touched_frame.load() && g_bb_host.load()) {
-    // Frame drew but never bound/copied/cleared the backbuffer:
-    // final frame is stranded offscreen (black screen). Copy the
-    // last bound RTV resource to the backbuffer before Present.
-    std::lock_guard<std::mutex> lk(g_last_rt_m);
-    if (g_last_rt_res && g_last_rt_ctx &&
-        g_last_rt_res != g_bb_host.load()) {
-      uint64_t cp[11] = {(uint64_t)(uintptr_t)g_bb_host.load(),
-                         (uint64_t)(uintptr_t)g_last_rt_res};
-      call_host(g_last_rt_ctx, 47, cp);  // CopyResource(bb,lastRT)
-      uint64_t n = g_bb_blit.fetch_add(1) + 1;
-      if (n <= 4 || n % 600 == 0)
-        std::fprintf(stderr,
-          "checkpoint d3d11 bb_blit_fallback count=%llu src_rtv=0x%llx presents=%llu\n",
-          (unsigned long long)n,
-          (unsigned long long)g_last_rt_guest,
-          (unsigned long long)dx11_present_count());
-      g_bb_touched_frame.store(true);
-    }
-  }
+  if (kind == kSwapChain && (slot == 8 || slot == 22))
+    bb_pixel_sample(c);
   uint64_t inflight = diag_inflight_begin(com_slot_name(kind, slot));
   uint64_t ret = call_host(host, slot, ha);
   if (kind == kSwapChain && (slot == 8 || slot == 22) &&
