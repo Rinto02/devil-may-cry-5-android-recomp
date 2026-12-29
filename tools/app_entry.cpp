@@ -23,6 +23,8 @@ int recomp_run_entry(void *, void *);
 uint64_t recomp_last_dispatch(void) __attribute__((weak));
 unsigned long recomp_last_dispatch_no(void) __attribute__((weak));
 void recomp_dump_dispatch_ring(void) __attribute__((weak));
+void recomp_dump_fault_forensics(long, uint64_t) __attribute__((weak));
+void recomp_dump_main_trace(void) __attribute__((weak));
 }
 
 namespace {
@@ -54,7 +56,32 @@ void on_fault(int sig, siginfo_t *si, void *uc) {
         recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0,
         recomp_last_dispatch ? (unsigned long long)recomp_last_dispatch() : 0);
     if (n > 0) { ssize_t w = write(2, line, (size_t)n); (void)w; fsync(2); }
+    // Which module pc/lr live in (lifted lib vs DXVK vs shell):
+    // device 2026-12-29 sig11 addr=0x80808080808088 pc/lr were bare
+    // host addresses, so guest-vs-DXVK fault was unprovable.
+    Dl_info di;
+    if (pc && dladdr((void *)(uintptr_t)pc, &di) && di.dli_fname)
+        fprintf(stderr, "checkpoint app_fault_pc module=%s offset=0x%llx sym=%s\n",
+                di.dli_fname,
+                (unsigned long long)(pc - (uint64_t)(uintptr_t)di.dli_fbase),
+                di.dli_sname ? di.dli_sname : "-");
+    if (lr && dladdr((void *)(uintptr_t)lr, &di) && di.dli_fname)
+        fprintf(stderr, "checkpoint app_fault_lr module=%s offset=0x%llx sym=%s\n",
+                di.dli_fname,
+                (unsigned long long)(lr - (uint64_t)(uintptr_t)di.dli_fbase),
+                di.dli_sname ? di.dli_sname : "-");
+    // Faulting-thread guest regs/rip/objects + per-thread trace.
+    // These existed for the Termux harness (link_entry.sh) but the
+    // APK handler never called them: the 2026-12-29 crash log held
+    // only the global dispatch ring, whose last entries were other
+    // threads still running during the dump (ring tid != fault
+    // tid), so the faulting guest function stayed unnamed.
+    if (recomp_dump_fault_forensics)
+        recomp_dump_fault_forensics((long)syscall(SYS_gettid),
+            si ? (uint64_t)(uintptr_t)si->si_addr : 0);
+    if (recomp_dump_main_trace) recomp_dump_main_trace();
     if (recomp_dump_dispatch_ring) recomp_dump_dispatch_ring();
+    fflush(stderr);
     fsync(2);
     // Abort/trap/sys returning would silently continue execution;
     // synchronous faults re-fault into the restored handler.

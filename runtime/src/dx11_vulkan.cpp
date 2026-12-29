@@ -180,9 +180,19 @@ void draw_probe_print() {
            dvw=vw-last_view,dil=il-last_layout;
   last_shader=sh;last_texture=tx;last_buffer=bf;last_view=vw;last_layout=il;
   bool loading = (dsh+dtx+dbf+dvw+dil)>0;
+  // One zero-delta interval is not a stall: device 2026-12-29
+  // presents=480 read loading_stalled_no_bind, presents=540 then
+  // loaded 10 textures and crashed sig11 -- the single-interval
+  // label sent the hunt after a stall that never existed. Require
+  // 3 consecutive zero intervals (~3s at 60fps present) before
+  // calling it stalled; until then it is loading_no_bind_yet.
+  static int zero_intervals = 0;
+  zero_intervals = loading ? 0 : zero_intervals + 1;
   const char* phase = g_draw.load() ? "drawing"
     : (g_om_rt.load()||g_viewport.load()) ? "binding_started"
-    : loading ? "loading_progressing" : "loading_stalled_no_bind";
+    : loading ? "loading_progressing"
+    : zero_intervals >= 3 ? "loading_stalled_no_bind"
+                          : "loading_no_bind_yet";
   std::string missing;
   auto miss=[&](bool ok,const char* n){ if(!ok){ if(!missing.empty())missing+=","; missing+=n; } };
   miss(g_om_rt.load(),"om_rt"); miss(g_viewport.load(),"viewport");
@@ -202,11 +212,11 @@ void draw_probe_print() {
   }
   int last=g_last_ctx_slot.load();
   std::fprintf(stderr,
-    "checkpoint draw_probe presents=%llu phase=%s draw=%llu dispatch=%llu "
+    "checkpoint draw_probe presents=%llu phase=%s zero_intervals=%d draw=%llu dispatch=%llu "
     "d_shader=%llu d_texture=%llu d_buffer=%llu d_view=%llu d_layout=%llu "
     "om_rt=%llu viewport=%llu ia_layout=%llu vs=%llu ps=%llu ia_vb=%llu "
     "ia_ib=%llu ia_topo=%llu missing=%s last_ctx=%s top_ctx=%s\n",
-    (unsigned long long)dx11_present_count(),phase,
+    (unsigned long long)dx11_present_count(),phase,zero_intervals,
     (unsigned long long)g_draw.load(),(unsigned long long)g_dispatch.load(),
     (unsigned long long)dsh,(unsigned long long)dtx,(unsigned long long)dbf,
     (unsigned long long)dvw,(unsigned long long)dil,
