@@ -199,54 +199,69 @@ for x in os.environ.get('EXTRA_TARGETS', '').split():
 # long-dead targets and FAILed the lib build after supplement had
 # already reported missing=0. APK runs write run.log, not
 # entry.log: unresolved 0x14438aabc existed only in the APK log.
-_latest = None
-for _elog in (os.environ.get('APP_LOG',
-                             '/sdcard/Download/dmc5-app/run.log'),
+# Seeds: last FATAL of EACH log (run, run.prev, entry) + every
+# token build_app_lib harvested/expanded into unresolved-targets.txt
+# + guest caller addresses from unresolved_stack. Device 2026-12-29:
+# prev target 0x142518a53 lifted and loading advanced presents
+# 2220->2580, then a NEW function target 0x1426f04e2 crashed --
+# seeding only the single latest target makes every new function
+# cost a crash+rebuild. Batching recent seeds + their callers'
+# containing functions lifts the upcoming paths in one pass.
+# Defined seeds cost nothing (filtered below).
+_seeds = []
+def _add_seed(v):
+    v = int(v, 16) if isinstance(v, str) else v
+    if v not in _seeds:
+        _seeds.append(v)
+_app_log = os.environ.get('APP_LOG', '/sdcard/Download/dmc5-app/run.log')
+for _elog in (_app_log, _app_log + '.prev',
               os.path.join(out, 'link-logs', 'entry.log')):
     if os.path.exists(_elog):
+        _text = open(_elog, errors='ignore').read()
         _hits = re.findall(
-            r'unresolved dispatch(?:_jmp)? target=(0x[0-9a-fA-F]+)',
-            open(_elog, errors='ignore').read())
+            r'unresolved dispatch(?:_jmp)? target=(0x[0-9a-fA-F]+)', _text)
         if _hits:
-            _latest = _hits[-1]
-            break
-if _latest is None:
-    _harv = os.path.join(out, 'unresolved-targets.txt')
-    if os.path.exists(_harv):
-        _toks = [t for t in open(_harv, errors='ignore').read().split()
-                 if re.fullmatch(r'0x[0-9a-fA-F]+', t)]
-        if _toks:
-            _latest = _toks[-1]
-if _latest is not None:
-    targets.add(int(_latest, 16))
-    # Switch-case batch (device 2026-12-28): latest FATAL was a
-    # jump-table case (0x14438a934) in the same Wwise function as
-    # the previous crash (0x14438aabc). Lifting only the latest
-    # case = one crash per case. Expand to EVERY jump-table entry
-    # (qword VA / dword RVA in non-exec sections) pointing into
-    # the containing function, plus address-taken constants in
-    # generated C inside that range, all in this one pass -- even
-    # if the latest itself is already defined.
+            _add_seed(_hits[-1])
+        for _line in _text.splitlines():
+            if 'unresolved_stack' in _line:
+                for _m in re.findall(r'(0x14[0-9a-fA-F]{7,9})\*', _line):
+                    _add_seed(_m)
+_harv = os.path.join(out, 'unresolved-targets.txt')
+if os.path.exists(_harv):
+    for _tok in open(_harv, errors='ignore').read().split():
+        if re.fullmatch(r'0x[0-9a-fA-F]+', _tok):
+            _add_seed(_tok)
+_seeds = _seeds[:64]
+for _s in _seeds:
+    targets.add(_s)
+if _seeds:
+    print('supp unresolved seeds=%d %s' % (
+        len(_seeds), ' '.join(hex(s) for s in _seeds[:8])))
+    # Switch-case batch per seed (device 2026-12-28/29): expand
+    # EVERY seed/caller to all jump-table entries in its containing
+    # function, plus address-taken constants inside that range.
     _tool = os.path.join(os.environ.get('ROOT', '.'), 'tools',
                          'switch_case_targets.py')
     if os.path.exists(_tool):
-        _r = subprocess.run(['python3', _tool, exe, _latest],
-                            capture_output=True, text=True)
-        _fn = None; _cases = 0
+        _r = subprocess.run(
+            ['python3', _tool, exe] + [hex(s) for s in _seeds],
+            capture_output=True, text=True)
+        _fns = []; _cases = 0
         for _line in _r.stdout.splitlines():
             if _line.startswith('# fn '):
                 _p = _line.split()
-                _fn = (int(_p[2], 16), int(_p[3], 16))
+                _fns.append((int(_p[2], 16), int(_p[3], 16)))
             elif _line.startswith('0x'):
                 _v = int(_line, 16)
                 if _v not in targets:
                     targets.add(_v); _cases += 1
-        if _fn:
+        for _lo, _hi in _fns:
             for _v in consts:
-                if _fn[0] < _v < _fn[1] and _v not in targets:
+                if _lo < _v < _hi and _v not in targets:
                     targets.add(_v); _cases += 1
-            print('supp switch_batch fn=0x%x-0x%x cases_added=%d'
-                  % (_fn[0], _fn[1], _cases))
+        if _fns:
+            print('supp switch_batch fns=%d cases_added=%d'
+                  % (len(_fns), _cases))
 defined = set()
 for of in sorted(glob.glob(os.path.join(out, 'obj', '*.o'))):
     st = os.stat(of)

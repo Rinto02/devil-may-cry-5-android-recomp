@@ -287,3 +287,30 @@ for sym in L_000144491d82 L_000144491d90 L_000144491da0; do
     { echo "FAIL switch batch missing $sym"; cat "$TMP7/out.txt"; exit 1; }
 done
 echo "supplement switch-batch mock OK"
+
+# Seed batch (device 2026-12-29): prev target lifted, loading
+# advanced, NEW target crashed. Supplement must seed from
+# run.log.prev (run.log FATAL-free after relaunch) AND caller
+# stack, expanding switch cases in the same pass.
+TMP8=$(mktemp -d); trap 'rm -rf "$TMP" "$TMP2" "$TMP3" "$TMP4" "$TMP5" "$TMP6" "$TMP7" "$TMP8"' EXIT
+mkdir -p "$TMP8/obj" "$TMP8/generated" "$TMP8/pcrecomp/tools/lift" \
+  "$TMP8/pcrecomp/runtime/recomp64_cpu" "$TMP8/app"
+cp "$TMP/pcrecomp/runtime/recomp64_cpu/cpu64.h" \
+   "$TMP8/pcrecomp/runtime/recomp64_cpu/"
+cp "$TMP/pcrecomp/tools/lift/lift64_cpu.py" "$TMP8/pcrecomp/tools/lift/"
+cp "$TMP7/fake.exe" "$TMP8/"
+cp "$TMP6/generated/chunk-0000.c" "$TMP8/generated/"
+cp "$TMP6/funcs.txt" "$TMP8/"
+cc -c -O0 -fPIC "$TMP8/generated/chunk-0000.c" -o "$TMP8/obj/chunk-0000.o"
+printf 'checkpoint lifecycle onResume\n' > "$TMP8/app/run.log"
+printf 'checkpoint FATAL unresolved dispatch_jmp target=0x144491d82 name=L_000144491d82\ncheckpoint unresolved_stack rsp=0x0: [0]=0x144491d50*\n' \
+  > "$TMP8/app/run.log.prev"
+LIFT_OUT="$TMP8" PCRECOMP_DIR="$TMP8/pcrecomp" APP_LOG="$TMP8/app/run.log" \
+  bash tools/supplement_lift.sh "$TMP8/fake.exe" > "$TMP8/out.txt" 2>&1 || \
+  { cat "$TMP8/out.txt"; exit 1; }
+grep -q 'unresolved seeds=' "$TMP8/out.txt" || { cat "$TMP8/out.txt"; exit 1; }
+for sym in L_000144491d82 L_000144491d90 L_000144491da0; do
+  nm -g --defined-only "$TMP8"/obj/supp-*.o | grep -qi "$sym" || \
+    { echo "FAIL seed-batch missing $sym"; cat "$TMP8/out.txt"; exit 1; }
+done
+echo "supplement seed-batch prev+stack mock OK"

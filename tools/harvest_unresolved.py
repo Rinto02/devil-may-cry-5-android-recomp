@@ -22,7 +22,16 @@ import re
 import sys
 
 
-def latest_target(paths):
+def seed_targets(paths):
+    # Last FATAL per log file (run, prev, entry): device 2026-12-29
+    # run.log FATAL was a NEW target 0x1426f04e2 (presents=2580)
+    # while run.log.prev held the previous 0x142518a53 (presents=
+    # 2220, now defined). Seeding only the newest means each new
+    # function costs a crash+rebuild; seeding the last target of
+    # every log (max 3, defined ones filtered later) batches the
+    # whole recent chain into one supplement pass. All historical
+    # targets in one file are NOT taken (170-target failure).
+    seeds = []
     for path in paths:
         try:
             text = open(path, errors='ignore').read()
@@ -30,9 +39,9 @@ def latest_target(paths):
             continue
         hits = re.findall(
             r'unresolved dispatch(?:_jmp)? target=(0x[0-9a-fA-F]+)', text)
-        if hits:
-            return hits[-1].lower(), path
-    return None, None
+        if hits and hits[-1].lower() not in [s for s, _ in seeds]:
+            seeds.append((hits[-1].lower(), path))
+    return seeds
 
 
 def main():
@@ -40,13 +49,16 @@ def main():
     paths = [os.path.join(dest, 'run.log'),
              os.path.join(dest, 'run.log.prev'),
              os.path.join(out, 'link-logs', 'entry.log')]
-    latest, source = latest_target(paths)
+    seeds = seed_targets(paths)
     with open(os.path.join(out, 'unresolved-targets.txt'), 'w') as f:
-        if latest:
-            f.write(latest + '\n')
-    if latest:
+        for seed, _src in seeds:
+            f.write(seed + '\n')
+    if seeds:
         print('app_lib: harvested latest unresolved target: %s (from %s)'
-              % (latest, os.path.basename(source)))
+              % (seeds[0][0], os.path.basename(seeds[0][1])))
+        if len(seeds) > 1:
+            print('app_lib: harvested unresolved seed batch: %s'
+                  % ' '.join(s for s, _ in seeds))
 
 
 if __name__ == '__main__':

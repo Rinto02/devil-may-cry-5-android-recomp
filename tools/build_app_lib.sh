@@ -58,8 +58,10 @@ else
     # FAILs below if undefined, as before).
     EXE_PATH="${EXE:-${GAME_DIR:-/sdcard/Download/Maglev/DevilMayCry5}/DevilMayCry5.exe}"
     if [ -s "$OUT/unresolved-targets.txt" ] && [ -f "$EXE_PATH" ]; then
+      # All seeds (run + prev + entry last-FATALs), not one quoted
+      # blob: each seed expands to its containing function's cases.
       python3 "$ROOT/tools/switch_case_targets.py" "$EXE_PATH" \
-          "$(cat "$OUT/unresolved-targets.txt")" \
+          $(cat "$OUT/unresolved-targets.txt") \
         | grep '^0x' > "$OUT/unresolved-targets.txt.tmp" || true
       if [ -s "$OUT/unresolved-targets.txt.tmp" ]; then
         mv "$OUT/unresolved-targets.txt.tmp" "$OUT/unresolved-targets.txt"
