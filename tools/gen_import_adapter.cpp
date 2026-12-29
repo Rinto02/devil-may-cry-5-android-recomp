@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -24,6 +26,13 @@ std::vector<Binding> g_bindings;
 bool g_registered = false;
 unsigned long g_import_calls = 0;
 char g_last_import[320] = "-";
+// Call histogram for the post-load stall (device 2026-12-29: presents
+// climb, draws stay 0, one last_import sample per heartbeat says
+// nothing about what the frame loop polls). Relaxed atomics only.
+constexpr int kHistN = 8192;
+std::atomic<uint32_t> g_hist_import[kHistN];
+std::atomic<uint32_t> g_hist_guest[kHistN];
+std::atomic<uint64_t> g_hist_guest_va[kHistN];
 extern "C" const char *recomp_last_import(void) { return g_last_import; }
 extern "C" uint64_t recomp_synthetic_import(const char *dll, const char *name);
 extern "C" uint64_t recomp_data_import(const char *dll, const char *name);
@@ -202,7 +211,33 @@ extern "C" void recomp_call_import(void *cpu_ptr, int index) {
     std::_Exit(134);
   }
   Binding &b = g_bindings[index];
+  if (index < kHistN)
+    g_hist_import[index].fetch_add(1, std::memory_order_relaxed);
   call_shim(cpu, b.fn, b.dll.c_str(), b.name.c_str());
+}
+
+// Top 25 imports / registered guest fns (COM slots) since the last dump.
+extern "C" void recomp_dump_import_hist(void) {
+  struct Row { uint32_t n; int index; uint64_t va; };
+  std::vector<Row> rows;
+  for (int i = 0; i < kHistN; i++) {
+    uint32_t n = g_hist_import[i].exchange(0, std::memory_order_relaxed);
+    if (n) rows.push_back({n, i, 0});
+    uint32_t m = g_hist_guest[i].exchange(0, std::memory_order_relaxed);
+    if (m) rows.push_back({m, -1, g_hist_guest_va[i].load()});
+  }
+  std::sort(rows.begin(), rows.end(),
+            [](const Row &a, const Row &b) { return a.n > b.n; });
+  for (size_t i = 0; i < rows.size() && i < 25; i++) {
+    const Row &r = rows[i];
+    if (r.index >= 0 && r.index < (int)g_bindings.size())
+      std::fprintf(stderr, "checkpoint call_hist n=%u %s!%s\n", r.n,
+                   g_bindings[r.index].dll.c_str(),
+                   g_bindings[r.index].name.c_str());
+    else
+      std::fprintf(stderr, "checkpoint call_hist n=%u guest_fn@0x%llx\n",
+                   r.n, (unsigned long long)r.va);
+  }
 }
 
 /* Registered guest-fn VAs: GetProcAddress hands out 0x7FF200000000+n*16
@@ -216,6 +251,9 @@ extern "C" int recomp_call_registered_guest_fn(void *cpu_ptr,
   if (!g_registered) { dmc5rt::register_win32_shims(); g_registered = true; }
   dmc5rt::GuestFn fn = dmc5rt::find_guest_fn(target);
   if (!fn) return 0;
+  { const int h = (int)((target >> 4) % kHistN);
+    g_hist_guest_va[h].store(target, std::memory_order_relaxed);
+    g_hist_guest[h].fetch_add(1, std::memory_order_relaxed); }
   char label[48];
   std::snprintf(label, sizeof label, "guest_fn@0x%llx",
                 (unsigned long long)target);

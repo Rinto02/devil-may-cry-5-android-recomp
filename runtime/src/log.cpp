@@ -24,6 +24,7 @@
 extern "C" __attribute__((weak)) unsigned long recomp_last_dispatch_no(void);
 extern "C" __attribute__((weak)) uint64_t recomp_last_dispatch(void);
 extern "C" __attribute__((weak)) const char* recomp_last_import(void);
+extern "C" __attribute__((weak)) void recomp_dump_import_hist(void);
 namespace dmc5rt {
 void log_line(const char* tag, const char* msg) {
 #ifdef __ANDROID__
@@ -543,6 +544,10 @@ void diag_start_heartbeat() {
                  if (!g.owns_lock()) return (size_t)0;
                  size_t n=0; for (auto& w : g_waiters) if (w.used) n++;
                  return n; }());
+        // Every 30s: what the guest has been calling.
+        { static unsigned beats = 0;
+          if (++beats % 3 == 0 && recomp_dump_import_hist)
+            recomp_dump_import_hist(); }
         std::unique_lock<std::mutex> g(g_wait_m, std::try_to_lock);
         if (!g.owns_lock()) { std::fflush(stderr); continue; }
         int shown = 0;
