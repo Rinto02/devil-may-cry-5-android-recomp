@@ -24,12 +24,12 @@ static HostObj g_factory, g_adapter, g_output, g_device, g_context,
     g_query, g_query2, g_staging;
 static int g_draw_calls = 0, g_om_calls = 0, g_vp_calls = 0;
 static float g_vp_w = 0, g_vp_h = 0;
-static uint64_t g_last_draw_args[3] = {};
+static uint64_t g_last_draw_args[3] = {}; static void* g_last_draw_self=nullptr;
 static float g_last_depth = -1, g_last_lod = -1;
 static wchar_t g_last_marker[64] = {};
 static uint8_t g_map_data[8192] = {};
-static uint64_t h_draw(void*, uint64_t a, uint64_t b, uint64_t c) {
-  g_draw_calls++; g_last_draw_args[0]=a; g_last_draw_args[1]=b;
+static uint64_t h_draw(void* self, uint64_t a, uint64_t b, uint64_t c) {
+  g_draw_calls++; g_last_draw_self=self; g_last_draw_args[0]=a; g_last_draw_args[1]=b;
   g_last_draw_args[2]=c; return 0;
 }
 static int g_ps_sr_calls=0, g_ps_samp_calls=0, g_blend_calls=0;
@@ -528,12 +528,23 @@ int main() {
     guest_write(ctx,context+232,hv | 0xb400000000000000ull);
     int draws = g_draw_calls;
     CHECK(com_call(context,12,36,0,0)==0 && g_draw_calls==draws+1);
-    // Tagged array entry unwraps to the same host object.
+    CHECK((uint64_t)(uintptr_t)g_last_draw_self==
+          (hv | 0xb400000000000000ull));  // self keeps tag too
+    // Tagged array entry forwards WITH its tag: untagging the
+    // forwarded pointer made DXVK delete its bionic heap object
+    // through an untagged pointer on Release (device 2026-12-29
+    // run_0_94pv: "Pointer tag was truncated", SIGABRT in output
+    // Release right after GetDisplayModeList). Untag is for
+    // validation checks only, never for the forwarded value.
     uint64_t bv = 0; guest_read(ctx,buf1+232,bv);
     guest_write(ctx,buf1+232,bv | 0xb400000000000000ull);
     guest_write(ctx,G+64,buf1);
     CHECK(com_call(context,8,0,1,G+64)==0);
-    CHECK(g_ps_sr_arr[0]==&g_buf);
+    CHECK((uint64_t)(uintptr_t)g_ps_sr_arr[0]==
+          (bv | 0xb400000000000000ull));
+    // Restore untagged fields for the rest of the suite.
+    guest_write(ctx,context+232,hv);
+    guest_write(ctx,buf1+232,bv);
   }
   // OMGet: array-out + second single out.
   std::memset(ctx.mem+G,0,64);

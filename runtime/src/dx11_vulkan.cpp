@@ -778,8 +778,13 @@ void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
   // value rejects EVERY real wrapper and silently demotes the
   // whole bridge to the fake path (device 2026-12-29 run_14:
   // bridge_com=0 since ac56e0c, draws counted fake, first Map
-  // died in the fake handler). Untag first; the canonical form
-  // dereferences identically.
+  // died in the fake handler). Untag ONLY for the checks below:
+  // the pointer forwarded to DXVK must keep its tag. Returning
+  // the untagged form made DXVK delete its own bionic heap
+  // object through an untagged pointer on Release -- device
+  // 2026-12-29 run_0_94pv: GetDisplayModeList ok, then output
+  // Release, "Pointer tag ... was truncated", SIGABRT before
+  // swapchain creation.
   uint64_t hv = guest_untag((uint64_t)(uintptr_t)host);
   auto demoted = [&](const char* why) {
     static std::mutex dm; static std::unordered_set<uint64_t> seen;
@@ -804,7 +809,7 @@ void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
         !guest_page_mapped(hvt))
       return demoted("hvt_canonical");
   }
-  return (void*)(uintptr_t)hv;
+  return host;  // tagged original, see above
 }
 std::atomic<uint64_t> g_array_guard{0};
 void log_array_guard(GuestCtx& c, Kind kind, int slot, int idx,
@@ -824,11 +829,18 @@ void log_array_guard(GuestCtx& c, Kind kind, int slot, int idx,
       idx, (unsigned long long)gobj, gkind, refs,
       (unsigned long long)host, action);
 }
+// Vtable read through the untagged form (host x86 test cannot
+// dereference a TBI tag; ARM can, but the read is ours either
+// way). The object pointer passed to the method stays tagged.
+void** host_vtable(void* host) {
+  return *reinterpret_cast<void***>(
+      (void*)(uintptr_t)guest_untag((uint64_t)(uintptr_t)host));
+}
 using HostFn = uint64_t (*)(void*, uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t, uint64_t);
 uint64_t call_host(void* host, int slot, const uint64_t* a) {
-  void** vt = *reinterpret_cast<void***>(host);
+  void** vt = host_vtable(host);
   auto fn = reinterpret_cast<HostFn>(vt[slot]);
   return fn(host, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8],
             a[9], a[10], 0, 0);
@@ -1680,7 +1692,7 @@ std::map<std::pair<void*,uint32_t>, MapBacking> g_maps;
 bool bridge_context_override(GuestCtx& c, int slot, uint64_t self,
                              void* host, bool* handled) {
   *handled = false;
-  void** vt = *reinterpret_cast<void***>(host);
+  void** vt = host_vtable(host);
   auto guest_com = [&](uint64_t g) -> void* {
     void* h = g ? validated_host_ptr(c, g) : nullptr;
     if (g && !h) log_array_guard(c, kContext, slot, -1, g, "skip");
