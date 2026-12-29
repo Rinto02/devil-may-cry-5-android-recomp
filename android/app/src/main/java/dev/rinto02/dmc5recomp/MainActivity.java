@@ -796,8 +796,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         File f = runLog();
         String text = (f.isFile() ? readTail(f, 65536) : "")
                 + "\n--- crash.log ---\n"
-                + (crashLog().isFile() ? readTail(crashLog(), 16384) : "(none)")
-                : "(no run log yet: Load libs, then Run test or START)";
+                + (crashLog().isFile() ? readTail(crashLog(), 16384) : "(none)");
         if (text.isEmpty()) text = "(run log is empty)";
         final String shown = text;
         TextView view = new TextView(this);
