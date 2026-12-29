@@ -14,6 +14,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <unordered_set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -705,6 +706,19 @@ struct WrapKey {
 };
 std::mutex g_wrap_m;
 std::map<WrapKey, uint64_t> g_wrappers;
+// Every guest wrapper that ever held a host pointer (wrap_host /
+// materialized lazy query). host_ptr_of alone trusts field +232 of
+// ANY guest object: a fake child, a released wrapper, or a stale
+// guest pointer into reused heap forwards whatever qword sits at
+// +232 straight into DXVK, which dereferences it (device
+// 2026-12-29 run_8: draw=1092 then app_fault sig=11 addr=0x65 in
+// libdxvk_d3d11.so during PSSetShaderResources(0,16,array), the
+// same array whose first call succeeded). Membership in this set
+// plus kind/refcount/vtable/host-vtable checks is the validity
+// proof; anything else is nulled/skipped with a guard log, never
+// forwarded. Honest bypass: why the entry went stale is still
+// guest/lifter-side unknown, the log names the exact entry.
+std::unordered_set<uint64_t> g_wrapper_objs;
 uint64_t wrap_host(GuestCtx& c, Kind kind, void* host,
                    uint32_t creation_slot = 0, uint64_t owner = 0) {
   if (!host) return 0;
@@ -721,6 +735,7 @@ uint64_t wrap_host(GuestCtx& c, Kind kind, void* host,
       if (guest_range(c, obj, 240) &&
           (Kind)field32(c, obj, 12) == kind &&
           host_ptr_of(c, obj) == host) {
+        g_wrapper_objs.insert(obj);
         add_ref(c, obj);
         return obj;
       }
@@ -735,8 +750,58 @@ uint64_t wrap_host(GuestCtx& c, Kind kind, void* host,
   {
     std::lock_guard<std::mutex> lk(g_wrap_m);
     g_wrappers[key] = obj;
+    g_wrapper_objs.insert(obj);
   }
   return obj;
+}
+// Validated unwrap for anything forwarded to the host COM object.
+// Returns nullptr for null, fake (host ptr 0), dead/released,
+// unregistered, or garbage-field guest objects.
+void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
+  if (!obj || !guest_range(c, obj, 240)) return nullptr;
+  uint32_t kind = field32(c, obj, 12);
+  uint32_t refs = field32(c, obj, 8);
+  if (kind == kDead || kind > kOutput || !refs || refs > 1000000u)
+    return nullptr;
+  uint64_t vt = 0, slot0 = 0, slot2 = 0;
+  if (!guest_read(c, obj, vt) || !vt || !guest_range(c, vt, 24) ||
+      !guest_read(c, vt, slot0) || !guest_read(c, vt + 16, slot2) ||
+      slot0 != kComBase || slot2 != kComBase + 32)
+    return nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_wrap_m);
+    if (!g_wrapper_objs.count(obj)) return nullptr;
+  }
+  void* host = host_ptr_of(c, obj);
+  uint64_t hv = (uint64_t)(uintptr_t)host;
+  if (!host || hv < 0x10000 || hv >= 0x800000000000ull) return nullptr;
+  if (c.identity_mem) {
+    // Host object + its vtable must be mapped before DXVK derefs.
+    if (!guest_page_mapped(hv)) return nullptr;
+    uint64_t hvt = 0;
+    if (!guest_read(c, hv, hvt) || hvt < 0x10000 ||
+        hvt >= 0x800000000000ull || !guest_page_mapped(hvt))
+      return nullptr;
+  }
+  return host;
+}
+std::atomic<uint64_t> g_array_guard{0};
+void log_array_guard(GuestCtx& c, Kind kind, int slot, int idx,
+                     uint64_t gobj, const char* action) {
+  uint64_t n = g_array_guard.fetch_add(1) + 1;
+  if (n > 16 && n % 1000 != 0) return;
+  uint32_t gkind = 0, refs = 0; uint64_t host = 0;
+  if (gobj && guest_range(c, gobj, 240)) {
+    gkind = field32(c, gobj, 12); refs = field32(c, gobj, 8);
+    host = (uint64_t)(uintptr_t)host_ptr_of(c, gobj);
+  }
+  std::fprintf(stderr,
+      "checkpoint sig11_guard_array count=%llu kind=%u slot=%d "
+      "name=%s idx=%d guest=0x%llx gkind=%u ref=%u host=0x%llx "
+      "action=%s\n",
+      (unsigned long long)n, kind, slot, com_slot_name(kind, slot),
+      idx, (unsigned long long)gobj, gkind, refs,
+      (unsigned long long)host, action);
 }
 using HostFn = uint64_t (*)(void*, uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
@@ -859,6 +924,7 @@ void* materialize_query(GuestCtx& c, uint64_t async_g) {
     std::lock_guard<std::mutex> lk(g_wrap_m);
     g_wrappers[WrapKey{out, (uint32_t)kChild, (uintptr_t)c.mem}] =
         async_g;
+    g_wrapper_objs.insert(async_g);
   }
   static std::atomic<uint64_t> mat_n{0};
   uint64_t n = mat_n++;
@@ -1126,7 +1192,8 @@ bool sig_for(Kind kind, int slot, uint32_t cslot, MethodSig& s) {
       if (slot == 5) return set("rsp");
       if (slot == 6) return set("rc");
       // Setters with COM arrays: (Start,Num,array)
-      if (slot==7||slot==8||slot==16||slot==22||slot==25||slot==26||
+      if (slot==7||slot==8||slot==10||slot==16||slot==22||slot==25||
+          slot==26||
           slot==31||slot==32||slot==59||slot==61||slot==62||slot==63||
           slot==65||slot==66||slot==67||slot==70||slot==71)
         return set("ssa", kChild, 0, 1);
@@ -1593,7 +1660,9 @@ bool bridge_context_override(GuestCtx& c, int slot, uint64_t self,
   *handled = false;
   void** vt = *reinterpret_cast<void***>(host);
   auto guest_com = [&](uint64_t g) -> void* {
-    return g ? host_ptr_of(c, g) : nullptr;
+    void* h = g ? validated_host_ptr(c, g) : nullptr;
+    if (g && !h) log_array_guard(c, kContext, slot, -1, g, "skip");
+    return h;
   };
   if (slot == 53) {  // ClearDepthStencilView(view,flags,float,stencil)
     *handled = true;
@@ -1866,6 +1935,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
       guest_write(c, self + kHostPtrOff, (uint64_t)0);
       set_field32(c, self, 12, kDead);
       std::lock_guard<std::mutex> lk(g_wrap_m);
+      g_wrapper_objs.erase(self);
       for (auto it = g_wrappers.begin(); it != g_wrappers.end();) {
         if (it->second == self) it = g_wrappers.erase(it);
         else ++it;
@@ -2218,8 +2288,13 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         break;
       case 'c': {
         if (!ga[i]) { ha[i] = 0; break; }
-        void* h = host_ptr_of(c, ga[i]);
-        if (!h) return fail(kEInvalidArg, "fake COM arg to bridged call");
+        void* h = validated_host_ptr(c, ga[i]);
+        if (!h) {
+          log_array_guard(c, kind, slot, i, ga[i],
+                          void_method(kind, slot) ? "skip" : "fail");
+          if (void_method(kind, slot)) { c.gpr[RAX] = 0; return true; }
+          return fail(kEInvalidArg, "fake COM arg to bridged call");
+        }
         ha[i] = (uint64_t)(uintptr_t)h;
         break;
       }
@@ -2248,8 +2323,13 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
           uint64_t gobj = 0;
           if (ga[i]) guest_read(c, ga[i] + j * 8, gobj);
           if (gobj) {
-            void* h = host_ptr_of(c, gobj);
-            if (!h) return fail(kEInvalidArg, "fake COM in array arg");
+            // Null is legal for every D3D11 setter array (SRV/
+            // sampler/CB/UAV/RTV/VB/SO): a stale/fake entry unbinds
+            // that slot instead of crashing DXVK or dropping the
+            // whole setter call.
+            void* h = validated_host_ptr(c, gobj);
+            if (!h)
+              log_array_guard(c, kind, slot, (int)j, gobj, "null");
             temp[j] = h;
           }
         }
@@ -2634,7 +2714,7 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
     c.gpr[RAX] = kEInvalidArg; return;
   }
   Kind kind = (Kind)field32(c, self, 12);
-  if (void* host = host_ptr_of(c, self)) {
+  if (void* host = validated_host_ptr(c, self)) {
     bridge_dispatch(c, kind, slot, self, host);
     return;
   }

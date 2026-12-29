@@ -32,6 +32,22 @@ static uint64_t h_draw(void*, uint64_t a, uint64_t b, uint64_t c) {
   g_draw_calls++; g_last_draw_args[0]=a; g_last_draw_args[1]=b;
   g_last_draw_args[2]=c; return 0;
 }
+static int g_ps_sr_calls=0, g_ps_samp_calls=0, g_blend_calls=0;
+static void* g_ps_sr_arr[4]={}; static uint64_t g_ps_sr_num=0;
+static void* g_ps_samp_arr[2]={}; static uint64_t g_ps_samp_num=0;
+static uint64_t h_ps_set_sr(void*, uint64_t, uint64_t num, void** arr) {
+  g_ps_sr_calls++; g_ps_sr_num=num;
+  for (uint64_t i=0;i<num&&i<4;i++) g_ps_sr_arr[i]=arr?arr[i]:nullptr;
+  return 0;
+}
+static uint64_t h_ps_set_samp(void*, uint64_t, uint64_t num, void** arr) {
+  g_ps_samp_calls++; g_ps_samp_num=num;
+  for (uint64_t i=0;i<num&&i<2;i++) g_ps_samp_arr[i]=arr?arr[i]:nullptr;
+  return 0;
+}
+static uint64_t h_blend(void*, void*, void*, uint64_t) {
+  g_blend_calls++; return 0;
+}
 static uint64_t h_vs_set_cb(void*, uint64_t, uint64_t num, void** arr) {
   return (num == 2 && arr && arr[0] == &g_buf && arr[1] == nullptr)
       ? 0 : 0x80004005u;
@@ -299,6 +315,9 @@ int main() {
   g_vts[4][12] = (void*)&h_draw;         // DrawIndexed
   g_vts[4][41] = (void*)&h_draw;         // Dispatch
   g_vts[4][7] = (void*)&h_vs_set_cb;
+  g_vts[4][8] = (void*)&h_ps_set_sr;      // PSSetShaderResources
+  g_vts[4][10] = (void*)&h_ps_set_samp;   // PSSetSamplers
+  g_vts[4][35] = (void*)&h_blend;         // OMSetBlendState
   g_vts[4][33] = (void*)&h_om_set;
   g_vts[4][44] = (void*)&h_rs_set_viewports;
   g_vts[4][34] = (void*)&h_om_set_uav;
@@ -446,6 +465,40 @@ int main() {
   // Setter array-in unwraps (buf + null).
   guest_write(ctx,G+16,buf1); guest_write(ctx,G+24,(uint64_t)0);
   CHECK(com_call(context,7,0,2,G+16)==0);
+  // Draw-crash guard (device 2026-12-29 run_8: draw=1092, then
+  // sig11 addr=0x65 inside DXVK PSSetShaderResources(0,16,array)):
+  // stale/fake array entries must unbind (null), never forward a
+  // garbage +232 host field, and never drop the whole setter.
+  {
+    // Fake child object: plausible kind/ref/vtable, garbage host.
+    std::memset(ctx.mem+G+128,0,512);
+    guest_write(ctx,G+256,(uint64_t)0x7FF100000000ull);
+    guest_write(ctx,G+256+16,(uint64_t)0x7FF100000020ull);
+    guest_write(ctx,G+128,(uint64_t)(G+256));       // vtable
+    guest_write(ctx,G+128+8,(uint32_t)1);           // refcount
+    guest_write(ctx,G+128+12,(uint32_t)6);          // kind kChild
+    guest_write(ctx,G+128+232,(uint64_t)0x65);      // garbage host
+    guest_write(ctx,G+64,buf1);
+    guest_write(ctx,G+72,(uint64_t)(G+128));        // fake entry
+    guest_write(ctx,G+80,(uint64_t)0xdf83fec650ull);// stale pointer
+    CHECK(com_call(context,8,0,3,G+64)==0);
+    CHECK(g_ps_sr_calls==1 && g_ps_sr_num==3);
+    CHECK(g_ps_sr_arr[0]==&g_buf);
+    CHECK(g_ps_sr_arr[1]==nullptr && g_ps_sr_arr[2]==nullptr);
+    // PSSetSamplers slot 10 was E_NOTIMPL (missing from the setter
+    // signature list); valid sampler entry forwards, fake nulls.
+    guest_write(ctx,G+88,buf1);
+    guest_write(ctx,G+96,(uint64_t)(G+128));
+    CHECK(com_call(context,10,0,2,G+88)==0);
+    CHECK(g_ps_samp_calls==1 && g_ps_samp_num==2);
+    CHECK(g_ps_samp_arr[0]==&g_buf && g_ps_samp_arr[1]==nullptr);
+    // Single COM arg void setter with fake object: skipped, host
+    // never called; valid wrapper forwards.
+    CHECK(com_call(context,35,buf1,0,0xffffffffu)==0);
+    CHECK(g_blend_calls==1);
+    CHECK(com_call(context,35,G+128,0,0xffffffffu)==0);
+    CHECK(g_blend_calls==1);
+  }
   // OMGet: array-out + second single out.
   std::memset(ctx.mem+G,0,64);
   CHECK(com_call(context,89,1,G,G+16)==0);
