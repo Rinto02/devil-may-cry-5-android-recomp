@@ -159,6 +159,64 @@ constexpr uint32_t kSOk = 0, kEFail = 0x80004005u, kENotImpl = 0x80004001u,
                    kEInvalidArg = 0x80070057u, kENoInterface = 0x80004002u,
                    kDxgiNotFound = 0x887A0002u, kDxgiUnsupported = 0x887A0004u;
 enum Kind : uint32_t { kDead = 0, kFactory, kAdapter, kSwapChain, kDevice, kContext, kChild, kDxgiDevice, kBlob, kMultithread, kDebug, kOutput };
+// Draw-path fault logger (2026-12-29, run.log_0_177r: presents=540
+// shader=2096 draw=0 at up=20s, reads still advancing). Before this
+// the log could not distinguish "still loading, guest has not bound
+// anything yet" from "binding/draw broken": bridge_com prints only
+// the first call per slot and milestone counters have no delta or
+// missing-prerequisite list. Track every context slot + which draw
+// prerequisites have EVER been set with a non-null value, and print
+// a draw_probe line every 60 presents naming the phase and exactly
+// what is still missing. Logger first; no behaviour change.
+static std::atomic<uint64_t> g_ctx_slot[160];
+static std::atomic<uint64_t> g_vs_set{0},g_ps_set{0},g_ia_vb{0},g_ia_ib{0},g_ia_topo{0};
+static std::atomic<int> g_last_ctx_slot{-1};
+const char* com_slot_name(uint32_t kind, int slot);
+void draw_probe_print() {
+  static uint64_t last_shader=0,last_texture=0,last_buffer=0,last_view=0,last_layout=0;
+  uint64_t sh=g_shader.load(),tx=g_texture.load(),bf=g_buffer.load(),
+           vw=g_view.load(),il=g_input_layout.load();
+  uint64_t dsh=sh-last_shader,dtx=tx-last_texture,dbf=bf-last_buffer,
+           dvw=vw-last_view,dil=il-last_layout;
+  last_shader=sh;last_texture=tx;last_buffer=bf;last_view=vw;last_layout=il;
+  bool loading = (dsh+dtx+dbf+dvw+dil)>0;
+  const char* phase = g_draw.load() ? "drawing"
+    : (g_om_rt.load()||g_viewport.load()) ? "binding_started"
+    : loading ? "loading_progressing" : "loading_stalled_no_bind";
+  std::string missing;
+  auto miss=[&](bool ok,const char* n){ if(!ok){ if(!missing.empty())missing+=","; missing+=n; } };
+  miss(g_om_rt.load(),"om_rt"); miss(g_viewport.load(),"viewport");
+  miss(g_ia_layout.load(),"ia_layout"); miss(g_vs_set.load(),"vs");
+  miss(g_ps_set.load(),"ps"); miss(g_ia_vb.load(),"ia_vb");
+  miss(g_ia_topo.load(),"ia_topology");
+  // Top context calls cumulative: names what the guest IS doing
+  // (clear/copy/compute) while draw prerequisites are missing.
+  std::vector<std::pair<uint64_t,int>> top;
+  for(int i=3;i<160;i++){ uint64_t n=g_ctx_slot[i].load(); if(n) top.emplace_back(n,i); }
+  std::sort(top.begin(),top.end(),std::greater<>());
+  std::string tops;
+  for(size_t i=0;i<top.size()&&i<5;i++){
+    if(i)tops+=",";
+    tops+=com_slot_name(5,top[i].second); tops+=":";
+    tops+=std::to_string(top[i].first);
+  }
+  int last=g_last_ctx_slot.load();
+  std::fprintf(stderr,
+    "checkpoint draw_probe presents=%llu phase=%s draw=%llu dispatch=%llu "
+    "d_shader=%llu d_texture=%llu d_buffer=%llu d_view=%llu d_layout=%llu "
+    "om_rt=%llu viewport=%llu ia_layout=%llu vs=%llu ps=%llu ia_vb=%llu "
+    "ia_ib=%llu ia_topo=%llu missing=%s last_ctx=%s top_ctx=%s\n",
+    (unsigned long long)dx11_present_count(),phase,
+    (unsigned long long)g_draw.load(),(unsigned long long)g_dispatch.load(),
+    (unsigned long long)dsh,(unsigned long long)dtx,(unsigned long long)dbf,
+    (unsigned long long)dvw,(unsigned long long)dil,
+    (unsigned long long)g_om_rt.load(),(unsigned long long)g_viewport.load(),
+    (unsigned long long)g_ia_layout.load(),(unsigned long long)g_vs_set.load(),
+    (unsigned long long)g_ps_set.load(),(unsigned long long)g_ia_vb.load(),
+    (unsigned long long)g_ia_ib.load(),(unsigned long long)g_ia_topo.load(),
+    missing.empty()?"none":missing.c_str(),
+    last>=0?com_slot_name(5,last):"none",tops.c_str());
+}
 constexpr uint64_t kComBase = 0x7FF100000000ull;
 constexpr int kSlots = 160;
 
@@ -1293,8 +1351,10 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
     // counters while presents ran to 120 (2026-12-28 log; screen
     // draw=1, log milestone draw=0). Every 60 presents keeps the
     // tail truthful without spam.
-    else if (dx11_present_count() % 60 == 0)
+    else if (dx11_present_count() % 60 == 0) {
       milestone_print("present_periodic");
+      draw_probe_print();
+    }
     if (dx11_present_count() <= 3 || dx11_present_count() % 60 == 0)
       std::fprintf(stderr, "checkpoint dxvk_bridge Present count=%llu\n",
                    (unsigned long long)dx11_present_count());
@@ -1324,6 +1384,14 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
              (slot == 10 || slot == 15 || slot == 16 || slot == 24)) {
     milestone_note("swapchain_create");
   } else if (kind == kContext) {
+    if (slot>=0 && slot<160) { g_ctx_slot[slot]++; g_last_ctx_slot.store(slot); }
+    if (c) {  // non-null prerequisite sets only; null unbind != ready
+      if (slot==11 && c->gpr[RDX]) g_vs_set++;
+      else if (slot==9 && c->gpr[RDX]) g_ps_set++;
+      else if (slot==18) g_ia_vb++;
+      else if (slot==19 && c->gpr[RDX]) g_ia_ib++;
+      else if (slot==24 && c->gpr[RDX]) g_ia_topo++;
+    }
     auto cat = [&](std::atomic<uint64_t>& ctr, const char* name) {
       if (ctr.load() == 0) milestone_note(name); else ctr++;
     };
