@@ -127,8 +127,12 @@ int dmc5_app_run(const Dmc5AppParams *p) {
     // the log carried no build identity -- rebuilt-with-seeds vs
     // old lib was unprovable from the log alone. Stamp git rev +
     // harvested seed batch at build time, print it first.
-    fprintf(stderr, "checkpoint lib_build stamp=%s\n", DMC5_LIB_STAMP);
     int rc = app_prepare(p);
+    // After app_prepare: it dup2s stderr onto run.log, so printing
+    // the stamp before it sent the line to logcat only and no
+    // device log ever carried lib identity (2026-12-29 sig11 logs).
+    fprintf(stderr, "checkpoint lib_build stamp=%s\n", DMC5_LIB_STAMP);
+    fflush(stderr);
     if (rc) return rc;
     if (!p->game_dir) return -3;
     std::string dir = p->game_dir, exe = dir + "/DevilMayCry5.exe";

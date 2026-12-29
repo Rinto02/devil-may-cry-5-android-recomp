@@ -1037,6 +1037,42 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
             return;
         }
     }
+    /* Resource-entry sig11 guard (device 2026-12-29, prev run
+     * presents~960 shader=1048): caller 0x1425888f0 passes
+     * rcx=[rdi] where rdi is a resource-table entry whose qword[0]
+     * is hash-like data (0x2b054798ef99a93), and 0x14258a760
+     * derefs [rcx+0xa0] -> sig11 addr=0xb054798ef99b33. Earlier
+     * same-region crash target=0x14258cb50 faulted on pattern
+     * 0x80808080808088. A non-canonical rcx can never be a valid
+     * object for these two entry points, so skip the call and
+     * return 0 instead of killing loading; log every skip with
+     * the entry qwords so the count/object stay visible. This is
+     * a bypass, not the root: why qword[0] holds hash data where
+     * a pointer is expected still needs the caller objdump. */
+    if ((target == 0x14258a760ULL || target == 0x14258cb50ULL) &&
+        (g[1] < 0x10000ULL || g[1] >= 0x800000000000ULL)) {
+        static unsigned long g_sig11_guards;
+        uint64_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+        if (ptr_plausible(g[7])) {
+            memcpy(&q0, (void *)(uintptr_t)g[7], 8);
+            memcpy(&q1, (void *)(uintptr_t)(g[7] + 8), 8);
+            memcpy(&q2, (void *)(uintptr_t)(g[7] + 16), 8);
+            memcpy(&q3, (void *)(uintptr_t)(g[7] + 24), 8);
+        }
+        fprintf(stderr,
+                "checkpoint sig11_guard #%lu count=%lu target=0x%llx "
+                "rcx=0x%llx rdx=0x%llx rdi=0x%llx ret=0x%llx "
+                "entry_qwords=%llx,%llx,%llx,%llx\n",
+                dispatch_no, ++g_sig11_guards,
+                (unsigned long long)target, (unsigned long long)g[1],
+                (unsigned long long)g[2], (unsigned long long)g[7],
+                (unsigned long long)ret_addr, (unsigned long long)q0,
+                (unsigned long long)q1, (unsigned long long)q2,
+                (unsigned long long)q3);
+        fflush(stderr);
+        g[0] = 0; g[4] = entry_rsp + 8; g[16] = ret_addr;
+        return;
+    }
     uint64_t last_target = target;
     if (!route_special(cpu, target))
         run_guest(resolve(target, kind), cpu, &last_target, entry_rsp);
