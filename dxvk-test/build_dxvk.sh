@@ -55,7 +55,10 @@ if "dmc5rt-suboptimal" not in s:
     # timing reference makes every present log; throttle 1/10000.
     a = '      Logger::err(str::format("Presenter: Target frame time is, ", waitDurationMs, " into the future, skipping wait."));'
     b = '      { static uint32_t dmc5rt_ft_logs = 0; if ((dmc5rt_ft_logs++ % 10000) == 0) Logger::err(str::format("Presenter: Target frame time is, ", waitDurationMs, " into the future, skipping wait.")); }'
-    assert a in s; s = s.replace(a, b)
+    if a in s:
+        s = s.replace(a, b)
+    else:
+        print("dxvk frame-time throttle patch skipped: source has no matching log line")
     open(p, "w").write(s)
 print("dxvk presenter suboptimal patch ok")
 PY
