@@ -1612,7 +1612,23 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
       uint64_t rtv = c->gpr[RDX];
       if (rtv && guest_range(*c, rtv, 240) &&
           field32(*c, rtv, 224) == 2) {
-        g_bb_clear++; g_bb_touched_frame.store(true);
+        uint64_t n = g_bb_clear.fetch_add(1) + 1;
+        g_bb_touched_frame.store(true);
+        // Clear colour (capped): bb_clear=presents every run; if
+        // the guest clears bb non-black after composite, order is
+        // the bug; black clear + bb_pixel black = composite/HDR.
+        if ((n <= 4 || n % 1200 == 0) && c->gpr[8] &&
+            guest_range(*c, c->gpr[8], 16)) {
+          float col[4] = {};
+          for (int i = 0; i < 4; i++)
+            guest_read(*c, c->gpr[8] + i * 4, col[i]);
+          std::fprintf(stderr,
+              "checkpoint d3d11 bb_clear_color count=%llu "
+              "rgba=%.3f,%.3f,%.3f,%.3f presents=%llu\n",
+              (unsigned long long)n, (double)col[0], (double)col[1],
+              (double)col[2], (double)col[3],
+              (unsigned long long)dx11_present_count());
+        }
       }
     }
     if (slot==41||slot==42) {
@@ -2128,13 +2144,17 @@ const char* com_slot_name(uint32_t kind, int slot);
 // Black-screen decisive logger (2026-12-29): bb_bind proved the
 // guest writes the backbuffer every frame yet screen is black.
 // Sample actual backbuffer pixels via a staging copy, rarely and
-// only after the loading transition (presents>4800, every 1200,
-// max 4): bb_pixel non-black => presenter/surface loses the
-// frame; bb_pixel black => composite shader output is black.
-// No per-frame/per-bind host calls (stable-timing restore).
+// only after the loading transition: bb_pixel non-black =>
+// presenter/surface loses the frame; bb_pixel black => composite
+// shader output is black. No per-frame/per-bind host calls
+// (stable-timing restore). Trigger fix (run_1_pgqt): the old
+// presents>4800 && %1200 gate first fired at 6000, but the run
+// ended at 5280 with zero bb_pixel lines -- the logger never ran.
+// First draw is ~2826, so sample at 3300/3900/4500/5100 (count is
+// pre-Present, so check the count about to be presented).
 void bb_pixel_sample(GuestCtx& c) {
-  uint64_t presents = dx11_present_count();
-  if (presents <= 4800 || presents % 1200 != 0) return;
+  uint64_t presents = dx11_present_count() + 1;
+  if (presents < 3300 || presents % 600 != 0) return;
   if (g_bb_pixel_samples.load() >= 4) return;
   void* bb = g_bb_host.load();
   uint64_t ctx_guest = g_bb_ctx_guest.load();
@@ -2165,6 +2185,8 @@ void bb_pixel_sample(GuestCtx& c) {
     create_hr = call_host(device, 5, a); }  // CreateTexture2D
   uint64_t map_hr = 0xffffffffull;
   uint32_t center = 0, corner = 0, row_pitch = 0;
+  uint64_t nonzero = 0;
+  uint32_t max_rgb = 0;
   if (staging) {
     { uint64_t a[11] = {(uint64_t)(uintptr_t)staging,
                         (uint64_t)(uintptr_t)bb};
@@ -2180,6 +2202,22 @@ void bb_pixel_sample(GuestCtx& c) {
         std::memcpy(&corner, base, 4);
         std::memcpy(&center,
                     base + (size_t)(h / 2) * row_pitch + (w / 2) * 4, 4);
+        // Whole-frame scan: center/corner can both be legitimately
+        // black on a title screen; nonzero/max cannot.
+        for (uint32_t y = 0; y < h; y++) {
+          const uint8_t* row = base + (size_t)y * row_pitch;
+          for (uint32_t x = 0; x < w; x++) {
+            uint32_t rgb = row[x * 4] | (row[x * 4 + 1] << 8) |
+                           (row[x * 4 + 2] << 16);
+            if (rgb) {
+              nonzero++;
+              uint32_t m = row[x * 4];
+              if (row[x * 4 + 1] > m) m = row[x * 4 + 1];
+              if (row[x * 4 + 2] > m) m = row[x * 4 + 2];
+              if (m > max_rgb) max_rgb = m;
+            }
+          }
+        }
       }
       uint64_t a[11] = {(uint64_t)(uintptr_t)staging, 0};
       call_host(ctx, 15, a);  // Unmap
@@ -2189,10 +2227,12 @@ void bb_pixel_sample(GuestCtx& c) {
   { uint64_t a[11] = {}; call_host(device, 2, a); }  // Release
   std::fprintf(stderr,
       "checkpoint d3d11 bb_pixel presents=%llu w=%u h=%u fmt=%u "
-      "create_hr=0x%llx map_hr=0x%llx row=%u center=0x%08x corner=0x%08x\n",
+      "create_hr=0x%llx map_hr=0x%llx row=%u center=0x%08x corner=0x%08x "
+      "nonzero=%llu/%llu max_rgb=%u\n",
       (unsigned long long)presents, w, h, fmt,
       (unsigned long long)(uint32_t)create_hr,
-      (unsigned long long)(uint32_t)map_hr, row_pitch, center, corner);
+      (unsigned long long)(uint32_t)map_hr, row_pitch, center, corner,
+      (unsigned long long)nonzero, (unsigned long long)w * h, max_rgb);
   std::fflush(stderr);
 }
 
@@ -2981,6 +3021,29 @@ const Backend* load_backend() {
   if (g_backend.tried) return g_backend.ok ? &g_backend : nullptr;
   g_backend.tried = true;
 #if defined(__unix__) || defined(__ANDROID__)
+  // Black screen on stock Qualcomm driver (run_1_pgqt, lib
+  // 84af368): presents=5280 draw=53234 bb_bind every frame, sound
+  // audible, screen black; 17 DxvkGraphicsPipeline compile fails
+  // (-13 VK_ERROR_UNKNOWN, 12x B10G11R11 HDR target) -- dropped
+  // draws leave the HDR buffer black for the composite. Known
+  // working DMC5-on-Android setups use Turnip + older DXVK; we
+  // have stock Adreno 825 (driver 0.800.75) + DXVK 3.2.1, no
+  // custom-driver loading in the shell. Lib-only lever: DXVK
+  // config before dlopen (config is read at device creation).
+  // tilerMode=False: Auto enables preferRenderPassOps on
+  // Qualcomm proprietary; explicit load/store instead of tiler
+  // render-pass ops. lowerSinCos=True: different shader codegen
+  // for sin/cos, bypasses a class of Adreno compiler failures.
+  // enableImplicitResolves=False: explicit resolve path.
+  // A user-set DXVK_CONFIG always wins.
+  if (!std::getenv("DXVK_CONFIG")) {
+    setenv("DXVK_CONFIG",
+           "dxvk.tilerMode=False;dxvk.lowerSinCos=True;"
+           "dxvk.enableImplicitResolves=False",
+           1);
+    std::fprintf(stderr,
+        "checkpoint dxvk_config env=%s\n", std::getenv("DXVK_CONFIG"));
+  }
   const char* dir = std::getenv("DMC5RT_DXVK_DIR");
   auto path = [&](const char* name) {
     if (!dir || !*dir) return std::string(name);
