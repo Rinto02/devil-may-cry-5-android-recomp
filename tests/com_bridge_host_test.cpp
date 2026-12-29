@@ -517,6 +517,24 @@ int main() {
     CHECK(com_call(context,35,G+128,0,0xffffffffu)==0);
     CHECK(g_blend_calls==1);
   }
+  // Tagged host pointer (device 2026-12-29 run_14: bionic heap
+  // 0xb400... DXVK objects failed the canonical-range check in
+  // validated_host_ptr, demoting the WHOLE bridge to the fake
+  // path -- bridge_com=0, fake draws, Map FatalAppExitW). A
+  // TBI-tagged wrapper host field must still bridge.
+  {
+    uint64_t hv = 0; guest_read(ctx,context+232,hv);
+    CHECK(hv == (uint64_t)(uintptr_t)&g_context);
+    guest_write(ctx,context+232,hv | 0xb400000000000000ull);
+    int draws = g_draw_calls;
+    CHECK(com_call(context,12,36,0,0)==0 && g_draw_calls==draws+1);
+    // Tagged array entry unwraps to the same host object.
+    uint64_t bv = 0; guest_read(ctx,buf1+232,bv);
+    guest_write(ctx,buf1+232,bv | 0xb400000000000000ull);
+    guest_write(ctx,G+64,buf1);
+    CHECK(com_call(context,8,0,1,G+64)==0);
+    CHECK(g_ps_sr_arr[0]==&g_buf);
+  }
   // OMGet: array-out + second single out.
   std::memset(ctx.mem+G,0,64);
   CHECK(com_call(context,89,1,G,G+16)==0);

@@ -773,17 +773,38 @@ void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
     if (!g_wrapper_objs.count(obj)) return nullptr;
   }
   void* host = host_ptr_of(c, obj);
-  uint64_t hv = (uint64_t)(uintptr_t)host;
-  if (!host || hv < 0x10000 || hv >= 0x800000000000ull) return nullptr;
+  // Bionic heap pointers are TBI-tagged (0xb400...): DXVK host
+  // objects carry the tag, so a canonical-range check on the raw
+  // value rejects EVERY real wrapper and silently demotes the
+  // whole bridge to the fake path (device 2026-12-29 run_14:
+  // bridge_com=0 since ac56e0c, draws counted fake, first Map
+  // died in the fake handler). Untag first; the canonical form
+  // dereferences identically.
+  uint64_t hv = guest_untag((uint64_t)(uintptr_t)host);
+  auto demoted = [&](const char* why) {
+    static std::mutex dm; static std::unordered_set<uint64_t> seen;
+    { std::lock_guard<std::mutex> lk(dm);
+      if (!seen.insert(obj).second) return nullptr; }
+    std::fprintf(stderr,
+        "checkpoint bridge_demoted obj=0x%llx kind=%u why=%s "
+        "host=0x%llx\n",
+        (unsigned long long)obj, kind, why,
+        (unsigned long long)(uintptr_t)host);
+    return nullptr;
+  };
+  if (!host || hv < 0x10000 || hv >= 0x800000000000ull)
+    return demoted("host_canonical");
   if (c.identity_mem) {
     // Host object + its vtable must be mapped before DXVK derefs.
-    if (!guest_page_mapped(hv)) return nullptr;
+    if (!guest_page_mapped(hv)) return demoted("host_unmapped");
     uint64_t hvt = 0;
-    if (!guest_read(c, hv, hvt) || hvt < 0x10000 ||
-        hvt >= 0x800000000000ull || !guest_page_mapped(hvt))
-      return nullptr;
+    if (!guest_read(c, hv, hvt)) return demoted("hvt_read");
+    hvt = guest_untag(hvt);
+    if (hvt < 0x10000 || hvt >= 0x800000000000ull ||
+        !guest_page_mapped(hvt))
+      return demoted("hvt_canonical");
   }
-  return host;
+  return (void*)(uintptr_t)hv;
 }
 std::atomic<uint64_t> g_array_guard{0};
 void log_array_guard(GuestCtx& c, Kind kind, int slot, int idx,
@@ -3618,9 +3639,14 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
       if (slot >= 4 && slot <= 6) {
         c.gpr[RAX] = private_data(c, self, slot == 4); return;
       }
-      if (slot == 14) {  // Map(resource,sub,type,flags,pMapped@stack0)
+      if (slot == 14) {  // Map(resource,sub,type,flags,pMapped)
+        // Thunk-entry rsp: 5th arg (flags) at +0x28, 6th
+        // (pMapped) at +0x30. Reading +0x28 took flags=0 as the
+        // out pointer and failed every fake-path Map with
+        // E_INVALIDARG (device 2026-12-29 run_14 FatalAppExitW
+        // mapresource after bridge demotion, see validated_host_ptr).
         uint64_t mapped = 0;
-        guest_read(c, c.gpr[RSP] + 0x28, mapped);
+        guest_read(c, c.gpr[RSP] + 0x30, mapped);
         if (!mapped || !guest_range(c, mapped, 24)) {
           c.gpr[RAX] = kEInvalidArg; return;
         }
