@@ -86,6 +86,10 @@ static uint64_t h_marker(void*, const wchar_t* w, int64_t) {
 static uint64_t h_generic(void*) { return 0; }
 static int g_flush_calls = 0, g_getdata_calls = 0;
 static int g_create_query_calls = 0;
+static void* g_create_init = (void*)1;
+static uint64_t h_create_tex2d(void*, void*, void* init, void** pp) {
+  g_create_init = init; *pp = &g_tex; return 0;
+}
 static uint64_t h_create_query(void*, uint32_t* desc, void** pp) {
   g_create_query_calls++;
   if (!desc) return 0x80070057u;
@@ -318,6 +322,7 @@ int main() {
   g_vts[2][24] = (void*)&h_check_overlay;
   g_vts[3][10] = (void*)&h_set_priority;
   g_vts[3][24] = (void*)&h_create_query;  // device CreateQuery
+  g_vts[3][5] = (void*)&h_create_tex2d;   // device CreateTexture2D
   g_vts[4][29] = (void*)&h_getdata;       // context GetData
   g_vts[4][111] = (void*)&h_flush;        // context Flush
   DxvkBackendFns be{};
@@ -416,6 +421,22 @@ int main() {
   CHECK(com_call(context,50,bb,G)==0);     // ClearRenderTargetView
   CHECK(com_call(context,47,bb,bb)==0);  // CopyResource
   CHECK(com_call(context,110)==0);           // ClearState
+  // DXVK copy-fault guard: unmapped initial-data pSysMem must be
+  // dropped before the host call (device 2026-12-29 run_5 sig11
+  // inside DXVK memcpy), mapped pSysMem forwarded untouched.
+  {
+    std::memset(ctx.mem+G,0,64);
+    guest_write(ctx,G,(uint64_t)0xdf83fec650ull);  // garbage pSysMem
+    guest_write(ctx,G+8,(uint32_t)4096);
+    CHECK(com_call(device,5,A,G,F)==0);
+    CHECK(g_create_init==nullptr);
+    guest_write(ctx,G,(uint64_t)(A));              // mapped pSysMem
+    CHECK(com_call(device,5,A,G,F)==0);
+    CHECK(g_create_init!=nullptr);
+    // Unmapped UpdateSubresource source: skipped, void hr=0.
+    stack(0,0); stack(1,0); stack(2,0);
+    CHECK(com_call(context,48,bb,0,0xdf83fec650ull)==0);
+  }
   // Getter array-out wraps host objects.
   std::memset(ctx.mem+G,0,64);
   CHECK(com_call(context,72,0,2,G)==0);

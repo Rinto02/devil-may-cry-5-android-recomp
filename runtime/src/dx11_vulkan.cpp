@@ -2159,6 +2159,55 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     c.gpr[RAX] = hr;
     return true;
   };
+  {  // DXVK copy-fault guard (2026-12-29 run_5, stamp 1e2f6fa):
+     // presents=2760 shader=2596 draw=0, then app_fault sig=11
+     // addr=0xdf83fec650, pc=bionic libc, lr=libdxvk_d3d11.so --
+     // DXVK memcpy from an unmapped guest source pointer during a
+     // resource create (faulting synthetic slot 5 = CreateTexture2D,
+     // initial-data pSysMem on the guest stack). The bridge only
+     // validated the desc/init struct pointers, never pSysMem
+     // itself, so garbage reached DXVK and killed the process.
+     // Validate the source pointer here: unmapped initial data is
+     // dropped (resource created empty, guest can UpdateSubresource
+     // later) and unmapped UpdateSubresource source is skipped --
+     // both logged with count, never silent. Honest bypass: why
+     // pSysMem is garbage is still guest/lifter-side unknown.
+    auto src_mapped = [&](uint64_t a) {
+      if (!a) return false;
+      return c.identity_mem ? guest_page_mapped(a)
+                            : guest_range(c, a, 1);
+    };
+    static std::atomic<uint64_t> dxvk_guard{0};
+    if (kind == kDevice && slot >= 3 && slot <= 6 && ga[1]) {
+      uint64_t psys = 0; uint32_t row = 0, slice = 0;
+      guest_read(c, ga[1], psys);
+      guest_read(c, ga[1] + 8, row);
+      guest_read(c, ga[1] + 12, slice);
+      if (psys && !src_mapped(psys)) {
+        uint64_t n = dxvk_guard.fetch_add(1) + 1;
+        if (n <= 16 || n % 1000 == 0)
+          std::fprintf(stderr,
+              "checkpoint sig11_guard_dxvk count=%llu slot=%d "
+              "name=%s psys=0x%llx row=%u slice=%u desc=0x%llx "
+              "init_dropped=1\n",
+              (unsigned long long)n, slot, com_slot_name(kind, slot),
+              (unsigned long long)psys, row, slice,
+              (unsigned long long)ga[0]);
+        ga[1] = 0;  // create empty instead of memcpy from garbage
+      }
+    }
+    if (kind == kContext && (slot == 48 || slot == 116) && ga[2] &&
+        !src_mapped(ga[2])) {
+      uint64_t n = dxvk_guard.fetch_add(1) + 1;
+      if (n <= 16 || n % 1000 == 0)
+        std::fprintf(stderr,
+            "checkpoint sig11_guard_dxvk count=%llu slot=%d "
+            "name=%s src=0x%llx skipped=1\n",
+            (unsigned long long)n, slot, com_slot_name(kind, slot),
+            (unsigned long long)ga[2]);
+      c.gpr[RAX] = 0; return true;  // void method
+    }
+  }
   for (int i = 0; i < argc; i++) {
     switch (args[i]) {
       case 's': ha[i] = ga[i]; break;
