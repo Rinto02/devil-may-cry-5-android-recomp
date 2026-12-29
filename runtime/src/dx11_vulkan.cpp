@@ -35,7 +35,7 @@ void dx11_present() { if (g_init) g_presents++; }
 void dx11_shutdown() { g_init = false; }
 uint64_t dx11_present_count() { return g_presents.load(); }
 static std::atomic<uint64_t> g_swapchains{0},g_devices{0},g_fatals{0},g_quits{0},g_destroys{0},g_exits{0};
-static std::atomic<uint64_t> g_getbuffer{0},g_rtv{0},g_dsv{0},g_shader{0},g_buffer{0},g_texture{0},g_view{0},g_state{0},g_create_fail{0},g_draw{0},g_clear{0};
+static std::atomic<uint64_t> g_getbuffer{0},g_rtv{0},g_dsv{0},g_shader{0},g_buffer{0},g_texture{0},g_view{0},g_state{0},g_create_fail{0},g_draw{0},g_dispatch{0},g_clear{0};
 static std::atomic<uint64_t> g_rtv_bb{0},g_compile_dxbc{0},g_compile_fail{0},g_shader_bytes{0};
 static std::atomic<uint64_t> g_input_layout{0},g_om_rt{0},g_viewport{0},g_ia_layout{0},g_flush{0};
 // Post-backbuffer-RTV sequence trace: device proof rtv_bb=1 shader=0
@@ -134,7 +134,7 @@ void milestone_note(const char* why){
   else if(w=="dsv")g_dsv++; else if(w=="shader")g_shader++;
   else if(w=="buffer")g_buffer++; else if(w=="texture")g_texture++;
   else if(w=="view")g_view++; else if(w=="state")g_state++;
-  else if(w=="create_fail")g_create_fail++; else if(w=="draw")g_draw++;
+  else if(w=="create_fail")g_create_fail++; else if(w=="draw")g_draw++; else if(w=="dispatch")g_dispatch++;
   else if(w=="clear")g_clear++; else if(w=="rtv_bb")g_rtv_bb++;
   else if(w=="compile_dxbc")g_compile_dxbc++; else if(w=="compile_fail")g_compile_fail++;
   else if(w=="input_layout")g_input_layout++; else if(w=="om_rt")g_om_rt++;
@@ -143,12 +143,12 @@ void milestone_note(const char* why){
   milestone_print(why);
 }
 void milestone_print(const char* why){
-  std::fprintf(stderr,"checkpoint milestone_summary why=%s devices=%llu swapchains=%llu presents=%llu getbuffer=%llu rtv=%llu dsv=%llu shader=%llu buffer=%llu texture=%llu view=%llu state=%llu create_fail=%llu draw=%llu clear=%llu rtv_bb=%llu compile_dxbc=%llu compile_fail=%llu shader_bytes=%llu input_layout=%llu om_rt=%llu viewport=%llu ia_layout=%llu flush=%llu post_rtv=%llu fatals=%llu quits=%llu destroys=%llu exits=%llu\n",why,
+  std::fprintf(stderr,"checkpoint milestone_summary why=%s devices=%llu swapchains=%llu presents=%llu getbuffer=%llu rtv=%llu dsv=%llu shader=%llu buffer=%llu texture=%llu view=%llu state=%llu create_fail=%llu draw=%llu dispatch=%llu clear=%llu rtv_bb=%llu compile_dxbc=%llu compile_fail=%llu shader_bytes=%llu input_layout=%llu om_rt=%llu viewport=%llu ia_layout=%llu flush=%llu post_rtv=%llu fatals=%llu quits=%llu destroys=%llu exits=%llu\n",why,
    (unsigned long long)g_devices.load(),(unsigned long long)g_swapchains.load(),(unsigned long long)g_presents.load(),
    (unsigned long long)g_getbuffer.load(),(unsigned long long)g_rtv.load(),(unsigned long long)g_dsv.load(),
    (unsigned long long)g_shader.load(),(unsigned long long)g_buffer.load(),(unsigned long long)g_texture.load(),
    (unsigned long long)g_view.load(),(unsigned long long)g_state.load(),(unsigned long long)g_create_fail.load(),
-   (unsigned long long)g_draw.load(),(unsigned long long)g_clear.load(),
+   (unsigned long long)g_draw.load(),(unsigned long long)g_dispatch.load(),(unsigned long long)g_clear.load(),
    (unsigned long long)g_rtv_bb.load(),(unsigned long long)g_compile_dxbc.load(),(unsigned long long)g_compile_fail.load(),(unsigned long long)g_shader_bytes.load(),
    (unsigned long long)g_input_layout.load(),(unsigned long long)g_om_rt.load(),(unsigned long long)g_viewport.load(),(unsigned long long)g_ia_layout.load(),(unsigned long long)g_flush.load(),(unsigned long long)g_post_rtv_n.load(),
    (unsigned long long)g_fatals.load(),(unsigned long long)g_quits.load(),(unsigned long long)g_destroys.load(),(unsigned long long)g_exits.load());
@@ -1327,8 +1327,14 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
     auto cat = [&](std::atomic<uint64_t>& ctr, const char* name) {
       if (ctr.load() == 0) milestone_note(name); else ctr++;
     };
-    if (slot==12||slot==13||slot==20||slot==21||slot==38||slot==39||
-        slot==40||slot==41||slot==42) {
+    if (slot==41||slot==42) {
+      // Dispatch/DispatchIndirect are compute, not graphics draw:
+      // draw=1 in run_0_44ef was one Dispatch, graphics draw was 0
+      // (om_rt=0 viewport=0). Count them separately, honestly.
+      cat(g_dispatch, "dispatch");
+    }
+    else if (slot==12||slot==13||slot==20||slot==21||slot==38||slot==39||
+        slot==40) {
       if (g_draw.load()==0)
         std::fprintf(stderr,"checkpoint d3d11 first_draw slot=%d presents=%llu\n",
           slot,(unsigned long long)dx11_present_count());
@@ -1359,7 +1365,7 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
     }
     else if (slot==17) cat(g_ia_layout, "ia_layout");
     else if (slot==111) cat(g_flush, "flush");
-    if ((slot==12||slot==41) && g_draw.load() <= 3)
+    if (slot==12 && g_draw.load() <= 3)
       std::fprintf(stderr, "checkpoint dxvk_bridge context slot=%d draw=%llu\n",
                    slot, (unsigned long long)g_draw.load());
   } else if (kind == kDevice && slot >= 3 && slot <= 28) {
@@ -3298,8 +3304,12 @@ void com_dispatch_inner(GuestCtx& c, int slot) {
           c.gpr[RAX]=kEInvalidArg; return; }
         c.gpr[RAX]=kSOk; return;
       }
+      if (slot==41||slot==42) {  // Dispatch: compute, not draw
+        if (!g_dispatch.load()) milestone_note("dispatch");
+        else g_dispatch++;
+      }
       if (slot==12||slot==13||slot==20||slot==21||slot==38||slot==39||
-          slot==40||slot==41||slot==42) {  // all Draw*/Dispatch variants
+          slot==40) {  // graphics Draw* variants only
         uint64_t d=g_draw.load();
         if (!d) { milestone_note("draw");
           std::lock_guard<std::mutex> lk(g_ctx_m); CtxState& st=ctx_state(self);

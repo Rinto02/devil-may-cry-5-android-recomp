@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <set>
@@ -2858,7 +2859,6 @@ std::atomic<uint64_t>& xaudio_samples_clock() {
 }
 void xvoice_register(uint64_t engine, uint64_t voice, uint64_t cb,
                      uint32_t ch, uint32_t rate, uint32_t bits) {
-  if (!cb) return;
   std::lock_guard<std::mutex> l(xvoice_mu());
   for (auto& v : xvoices()) if (v.voice == voice) { v = {engine, voice, cb, ch, rate, bits}; return; }
   xvoices().push_back({engine, voice, cb, ch, rate, bits});
@@ -2868,6 +2868,26 @@ void xvoice_unregister(uint64_t voice) {
   auto& v = xvoices();
   v.erase(std::remove_if(v.begin(), v.end(),
           [&](const XVoice& x) { return x.voice == voice; }), v.end());
+}
+// Real source-voice queue (run_0_44ef, 403,793 lines): Submit used
+// to consume synchronously, firing OnBufferStart/End inside the
+// Submit call, and GetState always reported BuffersQueued=0. Wwise
+// refilled instantly: 191,475 buffers in 190s (~21x realtime) and
+// 382,951 xaudio2_cb log lines. Real XAudio2 queues buffers and
+// consumes them at realtime pace; do that. Pump thread consumes
+// one 10ms quantum per pass, callbacks fire paced, GetState tells
+// the truth, BytesRequired is only the deficit.
+struct XBuf { uint64_t data, ctx; uint32_t frames, left, flags; bool started; };
+struct XQueue { std::deque<XBuf> q; uint64_t played = 0; };
+std::map<uint64_t, XQueue>& xqueues() {
+  static std::map<uint64_t, XQueue> m; return m;
+}
+uint32_t xqueue_queued_bytes(uint64_t voice, uint32_t block) {
+  std::lock_guard<std::mutex> l(xvoice_mu());
+  auto it = xqueues().find(voice);
+  if (it == xqueues().end()) return 0;
+  uint64_t f = 0; for (auto& b : it->second.q) f += b.left;
+  return (uint32_t)(f * block);
 }
 void xaudio_pump_stop(uint64_t obj) {
   std::lock_guard<std::mutex> l(g_mu);
@@ -2900,12 +2920,47 @@ void xaudio_pump_start(GuestCtx& c, uint64_t obj, uint64_t cb) {
         if (!started || kind == kADead) continue;
         any_started = true;
         uint32_t frames = v.rate ? v.rate / 100 : 480;
-        uint32_t bytes = frames * (v.ch ? v.ch : 2) * ((v.bits ? v.bits : 32) / 8);
-        if (passes == 0)
+        uint32_t block = (v.ch ? v.ch : 2) * ((v.bits ? v.bits : 32) / 8);
+        uint32_t quantum = frames * block;
+        // Consume up to one quantum from the queue at realtime pace.
+        struct Seg { uint64_t data, ctx; uint32_t frames, flags;
+                     bool began, ended; };
+        std::vector<Seg> segs;
+        { std::lock_guard<std::mutex> l(xvoice_mu());
+          auto& qq = xqueues()[v.voice];
+          uint32_t budget = frames;
+          while (budget && !qq.q.empty()) {
+            XBuf& b = qq.q.front();
+            uint32_t take = std::min(budget, b.left);
+            uint32_t off = b.frames - b.left;
+            Seg sg{b.data + (uint64_t)off * block, b.ctx, take,
+                   b.flags, !b.started, false};
+            b.started = true; b.left -= take; qq.played += take;
+            budget -= take;
+            if (!b.left) { sg.ended = true; qq.q.pop_front(); }
+            segs.push_back(sg);
+          } }
+        for (auto& sg : segs) {
+          if (sg.began && v.cb)
+            call_guest_com(pc, v.cb, 3, sg.ctx, 0, 0, "xaudio2_cb");
+          uint32_t is_float = 0; guest_read(pc, v.voice + 28, is_float);
+          audio_submit_pcm(pc, sg.data, sg.frames, v.ch, v.bits,
+                           is_float != 0);
+          if (sg.ended && v.cb) {
+            call_guest_com(pc, v.cb, 4, sg.ctx, 0, 0, "xaudio2_cb");
+            if (sg.flags & 0x40)  // END_OF_STREAM
+              call_guest_com(pc, v.cb, 2, 0, 0, 0, "xaudio2_cb");
+          }
+        }
+        uint32_t queued = xqueue_queued_bytes(v.voice, block);
+        uint32_t bytes = queued >= quantum ? 0 : quantum - queued;
+        if (passes == 0 && v.cb)
           std::fprintf(stderr, "checkpoint xaudio2 voice_pump cb=0x%llx bytes_required=%u frames=%u\n",
                        (unsigned long long)v.cb, bytes, frames);
-        call_guest_com(pc, v.cb, 0, bytes, 0, 0, "xaudio2_voice");  // OnVoiceProcessingPassStart
-        call_guest_com(pc, v.cb, 1, 0, 0, 0, "xaudio2_voice");      // OnVoiceProcessingPassEnd
+        if (v.cb) {
+          call_guest_com(pc, v.cb, 0, bytes, 0, 0, "xaudio2_voice");
+          call_guest_com(pc, v.cb, 1, 0, 0, 0, "xaudio2_voice");
+        }
       }
       if (any_started) xaudio_samples_clock() += 480;
       call_guest_com(pc, cb, 1, 0, 0, 0, "xaudio2_engine");  // OnProcessingPassEnd
@@ -3021,7 +3076,8 @@ bool call_guest_com(GuestCtx& c, uint64_t obj, int slot,
   }
   { static std::atomic<int> engine_logs{0};
     if ((std::strcmp(tag, "xaudio2_engine") != 0 &&
-         std::strcmp(tag, "xaudio2_voice") != 0) ||
+         std::strcmp(tag, "xaudio2_voice") != 0 &&
+         std::strcmp(tag, "xaudio2_cb") != 0) ||
         engine_logs.fetch_add(1) < 8)
       std::fprintf(stderr, "checkpoint %s sink call obj=0x%llx slot=%d fn=0x%llx a2=0x%llx a3=0x%llx\n",
                    tag, (unsigned long long)obj, slot, (unsigned long long)fn,
@@ -3875,13 +3931,32 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
       if (slot == 18) {  // DestroyVoice(void): voice gone, no Release
         std::fprintf(stderr, "checkpoint xaudio2 DestroyVoice kind=%u\n", kind);
         xvoice_unregister(self);
+        { std::lock_guard<std::mutex> l(xvoice_mu());
+          xqueues().erase(self); }
         aset(c, self, 12, kADead); ret(c, 0); return;
       }
       if (slot == 19 && kind == kAXMaster) { guest_write(c, c.gpr[RDX], (uint32_t)0x3); ret(c, 0); return; }  // GetChannelMask
       if (kind == kAXSource) {
         if (slot == 19 || slot == 20 || slot == 22 || slot == 23 || slot == 24) {
-          aset(c, self, 36, slot == 19 ? 1 : 0);
-          std::fprintf(stderr, "checkpoint xaudio2 source slot=%d\n", slot);
+          if (slot == 19) aset(c, self, 36, 1);       // Start
+          if (slot == 20) aset(c, self, 36, 0);       // Stop
+          if (slot == 22) {  // FlushSourceBuffers: drop queue, end cbs
+            std::vector<uint64_t> ctxs;
+            { std::lock_guard<std::mutex> l(xvoice_mu());
+              auto it = xqueues().find(self);
+              if (it != xqueues().end()) {
+                for (auto& b : it->second.q) ctxs.push_back(b.ctx);
+                it->second.q.clear();
+              } }
+            uint64_t cb = 0; guest_read(c, self + 80, cb);
+            if (cb) for (uint64_t ctx : ctxs)
+              call_guest_com(c, cb, 4, ctx, 0, 0, "xaudio2_cb");
+          }
+          // 23 Discontinuity / 24 ExitLoop: accepted, queue model
+          // has no loop region to exit.
+          static std::atomic<int> slot_logs{0};
+          if (slot_logs.fetch_add(1) < 16)
+            std::fprintf(stderr, "checkpoint xaudio2 source slot=%d\n", slot);
           ret(c, 0); return;
         }
         if (slot == 21) {  // SubmitSourceBuffer(pBuffer, pBufferWMA)
@@ -3892,34 +3967,31 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
           guest_read(c, buf + 40, ctx);  // pContext
           uint32_t block = afield(c, self, 16) * (afield(c, self, 24) / 8);
           uint32_t frames = block ? bytes / block : 0;
+          size_t queued = 0;
+          { std::lock_guard<std::mutex> l(xvoice_mu());
+            auto& qq = xqueues()[self];
+            if (qq.q.size() < 64)
+              qq.q.push_back({data, ctx, frames, frames, bflags, false});
+            queued = qq.q.size(); }
           { static std::atomic<int> submit_logs{0};
             if (submit_logs.fetch_add(1) < 4)
-              std::fprintf(stderr, "checkpoint xaudio2 SubmitSourceBuffer bytes=%u frames=%u ctx=0x%llx\n",
-                           bytes, frames, (unsigned long long)ctx); }
-          audio_submit_pcm(c, data, frames, afield(c, self, 16),
-                           afield(c, self, 24), afield(c, self, 28) != 0);
-          uint64_t cb = 0; guest_read(c, self + 80, cb);
-          if (cb) {
-            // Buffer consumed synchronously: fire OnBufferStart(3)/
-            // OnBufferEnd(4) (+OnStreamEnd(2) on END_OF_STREAM).
-            static thread_local int depth = 0;
-            if (depth < 64) {
-              depth++;
-              call_guest_com(c, cb, 3, ctx, 0, 0, "xaudio2_cb");
-              call_guest_com(c, cb, 4, ctx, 0, 0, "xaudio2_cb");
-              if (bflags & 0x40)
-                call_guest_com(c, cb, 2, 0, 0, 0, "xaudio2_cb");
-              depth--;
-            }
-          }
+              std::fprintf(stderr, "checkpoint xaudio2 SubmitSourceBuffer bytes=%u frames=%u ctx=0x%llx queued=%zu\n",
+                           bytes, frames, (unsigned long long)ctx, queued); }
           ret(c, 0); return;
         }
         if (slot == 25) {  // GetState(pState, flags)
           if (guest_range(c, c.gpr[RDX], 24)) {
             std::memset(guest_ptr(c, c.gpr[RDX]), 0, 24);
-            uint64_t played = g_audio_frames_submitted.load();
-            uint64_t clocked = xaudio_samples_clock().load();
-            if (clocked > played) played = clocked;
+            uint64_t ctx = 0, played = 0; uint32_t queued = 0;
+            { std::lock_guard<std::mutex> l(xvoice_mu());
+              auto it = xqueues().find(self);
+              if (it != xqueues().end()) {
+                queued = (uint32_t)it->second.q.size();
+                played = it->second.played;
+                if (queued) ctx = it->second.q.front().ctx;
+              } }
+            guest_write(c, c.gpr[RDX], ctx);
+            guest_write(c, c.gpr[RDX] + 8, queued);
             guest_write(c, c.gpr[RDX] + 16, played);
           }
           ret(c, 0); return;

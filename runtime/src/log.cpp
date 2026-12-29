@@ -40,6 +40,7 @@ struct Waiter { const char* what; uint64_t handle; uint32_t timeout_ms;
                 uint64_t dispatch; uint64_t tid; uint64_t tok; bool used;
                 uint32_t guest_tid;
                 uint64_t ret;  // guest return address of the wait call
+                char handles[192];  // WaitMultiple full set, else empty
                 std::chrono::steady_clock::time_point since; };
 std::mutex g_wait_m;
 // Fixed slots, no per-wait unordered_map node/string alloc: SRW
@@ -84,11 +85,26 @@ uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t ms,
     if (w.used) continue;
     w = {what, handle, ms,
          recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0,
-         host_tid(), tok, true, guest_current_tid(), ret_addr,
+         host_tid(), tok, true, guest_current_tid(), ret_addr, {0},
          std::chrono::steady_clock::now()};
     return tok;
   }
   g_waiters_dropped++;
+  return tok;
+}
+uint64_t diag_wait_begin_multi(const char* what, const uint64_t* handles,
+                               size_t count, uint32_t ms, uint64_t ret_addr) {
+  uint64_t tok = diag_wait_begin(what, count ? handles[0] : 0, ms, ret_addr);
+  std::lock_guard<std::mutex> g(g_wait_m);
+  for (auto& w : g_waiters) {
+    if (!w.used || w.tok != tok) continue;
+    size_t off = 0;
+    for (size_t i = 0; i < count && off + 20 < sizeof w.handles; i++)
+      off += (size_t)std::snprintf(w.handles + off,
+              sizeof w.handles - off, "%s0x%llx", i ? "," : "",
+              (unsigned long long)handles[i]);
+    break;
+  }
   return tok;
 }
 size_t diag_waiter_count() {
@@ -536,10 +552,11 @@ void diag_start_heartbeat() {
           auto age = std::chrono::duration_cast<std::chrono::seconds>(
               std::chrono::steady_clock::now() - w.since).count();
           std::fprintf(stderr,
-              "checkpoint heartbeat waiter what=%s handle=0x%llx timeout=%u "
+              "checkpoint heartbeat waiter what=%s handle=0x%llx handles=%s timeout=%u "
               "age=%llds dispatch_at_wait=%llu ret=0x%llx guest_tid=%u\n",
               w.what,
-              (unsigned long long)w.handle, w.timeout_ms,
+              (unsigned long long)w.handle,
+              w.handles[0] ? w.handles : "-", w.timeout_ms,
               (long long)age, (unsigned long long)w.dispatch,
               (unsigned long long)w.ret, w.guest_tid);
         }

@@ -19,6 +19,11 @@ int diag_thread_count();  // live guest threads (teardown wait)
 void diag_msgq(uint64_t depth);
 uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t timeout_ms,
                          uint64_t ret_addr = 0);
+// WaitMultiple: register every handle so heartbeat names the whole
+// wait set (AK IOThread set was invisible, only handles[0] showed).
+uint64_t diag_wait_begin_multi(const char* what, const uint64_t* handles,
+                               size_t count, uint32_t timeout_ms,
+                               uint64_t ret_addr = 0);
 void diag_wait_end(uint64_t token, const char* result);
 // In-flight host-call registry: bridge_com logs only after the host
 // call returns, so a thread stuck inside DXVK (shader compile /

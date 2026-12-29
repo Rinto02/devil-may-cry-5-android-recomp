@@ -656,7 +656,14 @@ int main() {
   guest_write(ctx,BUF+4,(uint32_t)(480*8)); guest_write(ctx,BUF+8,pcm);
   ring_before = audio_buffered_frames();
   CHECK(com_call(source,21,BUF,0)==0);  // SubmitSourceBuffer (voice slot 21, no IUnknown)
-  CHECK(audio_buffered_frames() >= ring_before + 480);
+  // Real queue (run_0_44ef flood): Submit queues, does not consume
+  // synchronously; GetState tells the truth.
+  CHECK(audio_buffered_frames() == ring_before);
+  std::memset(ctx.mem+PP,0,24);
+  CHECK(com_call(source,25,PP)==0);  // GetState
+  { uint32_t queued=0; uint64_t played=1;
+    guest_read(ctx,PP+8,queued); guest_read(ctx,PP+16,played);
+    CHECK(queued==1); CHECK(played==0); }
   CHECK(com_call(source,19)==0);  // Start
   // SetVolume is voice slot 12 (float in xmm1): regression for
   // run_1_wfi7 where +3 slot shift turned it into
@@ -698,8 +705,16 @@ int main() {
     guest_write(ctx,PP,(uint64_t)0);
     CHECK(com_call(xa,5,PP,mix,0)==0);  // CreateSourceVoice w/ cb
     uint64_t vsource=0; guest_read(ctx,PP,vsource); CHECK(vsource!=0);
+    std::memset(ctx.mem+BUF,0,64);
+    guest_write(ctx,BUF+4,(uint32_t)(480*8)); guest_write(ctx,BUF+8,pcm);
+    CHECK(com_call(vsource,21,BUF,0)==0);  // Submit 480 frames
     CHECK(com_call(vsource,19)==0);  // Start
     std::this_thread::sleep_for(std::chrono::milliseconds(65));
+    std::memset(ctx.mem+PP,0,24);
+    CHECK(com_call(vsource,25,PP)==0);  // GetState after pump
+    { uint32_t queued=9; uint64_t played=0;
+      guest_read(ctx,PP+8,queued); guest_read(ctx,PP+16,played);
+      CHECK(queued==0); CHECK(played>=480); }
     CHECK(passes >= 4);
     CHECK(voice_passes >= 4);
     CHECK(voice_bytes == 3840 || voice_bytes == 0);  // start/end alternate

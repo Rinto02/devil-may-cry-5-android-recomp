@@ -2106,8 +2106,9 @@ static void wait_multiple_impl(GuestCtx& c, bool ex) {
   bool wait_all = c.gpr[8] != 0;
   if (alertable && run_pending_apcs(c)) { c.gpr[RAX] = 0xc0; return; }
   for (auto& o : objs) { std::lock_guard<std::mutex> g(o->m); o->waiters++; }
-  uint64_t tok = diag_wait_begin(wait_all ? "WaitMultipleAll" : "WaitMultipleAny",
-                                 handles[0], timeout, guest_ret(c));
+  uint64_t tok = diag_wait_begin_multi(
+      wait_all ? "WaitMultipleAll" : "WaitMultipleAny",
+      handles.data(), handles.size(), timeout, guest_ret(c));
   auto deadline = std::chrono::steady_clock::now() +
       std::chrono::milliseconds(timeout == 0xffffffffu ? 0 : timeout);
   uint32_t result = 0x102;
