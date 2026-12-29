@@ -170,6 +170,7 @@ enum Kind : uint32_t { kDead = 0, kFactory, kAdapter, kSwapChain, kDevice, kCont
 // what is still missing. Logger first; no behaviour change.
 static std::atomic<uint64_t> g_ctx_slot[160];
 static std::atomic<uint64_t> g_vs_set{0},g_ps_set{0},g_ia_vb{0},g_ia_ib{0},g_ia_topo{0};
+static std::atomic<uint64_t> g_sync_override{0};
 static std::atomic<int> g_last_ctx_slot{-1};
 const char* com_slot_name(uint32_t kind, int slot);
 void draw_probe_print() {
@@ -211,13 +212,29 @@ void draw_probe_print() {
     tops+=std::to_string(top[i].first);
   }
   int last=g_last_ctx_slot.load();
+  // Rate logger (2026-12-29 run_3: presents=1440 shader=2474 draw=0,
+  // still loading_progressing, no crash -- prev run crashed sig11 at
+  // presents~540, this run passed it). Guest Present sync=1 + DXVK
+  // reported refresh 60Hz enabled a 60 FPS limiter, so loading
+  // batches tied to the frame tick ran at 60/s on a 120Hz panel.
+  // interval_ms/shader_per_sec prove whether lifting sync during
+  // loading actually speeds loading or just spins clear faster.
+  static auto last_t = std::chrono::steady_clock::now();
+  auto now_t = std::chrono::steady_clock::now();
+  uint64_t interval_ms = (uint64_t)std::chrono::duration_cast<
+      std::chrono::milliseconds>(now_t - last_t).count();
+  last_t = now_t;
+  uint64_t shader_per_sec = interval_ms ? dsh * 1000 / interval_ms : 0;
   std::fprintf(stderr,
     "checkpoint draw_probe presents=%llu phase=%s zero_intervals=%d draw=%llu dispatch=%llu "
+    "interval_ms=%llu shader_per_sec=%llu sync_override=%llu "
     "d_shader=%llu d_texture=%llu d_buffer=%llu d_view=%llu d_layout=%llu "
     "om_rt=%llu viewport=%llu ia_layout=%llu vs=%llu ps=%llu ia_vb=%llu "
     "ia_ib=%llu ia_topo=%llu missing=%s last_ctx=%s top_ctx=%s\n",
     (unsigned long long)dx11_present_count(),phase,zero_intervals,
     (unsigned long long)g_draw.load(),(unsigned long long)g_dispatch.load(),
+    (unsigned long long)interval_ms,(unsigned long long)shader_per_sec,
+    (unsigned long long)g_sync_override.load(),
     (unsigned long long)dsh,(unsigned long long)dtx,(unsigned long long)dbf,
     (unsigned long long)dvw,(unsigned long long)dil,
     (unsigned long long)g_om_rt.load(),(unsigned long long)g_viewport.load(),
@@ -2213,6 +2230,29 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
       }
       default: return fail(kEFail, "bad signature");
     }
+  }
+  // Loading-phase Present sync override (2026-12-29 run_3):
+  // presents=1440 shader=2474 draw=0 phase=loading_progressing,
+  // missing=om_rt,viewport,ia_layout,vs,ps,ia_vb,ia_topology --
+  // guest still in shader/texture prewarm, nothing bound, screen
+  // is clear-only. Guest Present sync=1 made DXVK enable its
+  // 60 FPS limiter (reported refresh 60Hz, panel is 120Hz), so
+  // per-frame loading batches tick at 60/s. While nothing is
+  // bound and no graphics draw has happened, forward sync=0 so
+  // loading is not frame-rate capped; the moment binding/draw
+  // starts, guest sync is forwarded untouched again. draw_probe
+  // interval_ms/shader_per_sec prove the effect on device; if
+  // shader_per_sec does not rise, loading is time-tied, not
+  // frame-tied, and this override should be reverted.
+  if (kind == kSwapChain && (slot == 8 || slot == 22) && argc > 0 &&
+      ga[0] > 0 && g_draw.load() == 0 && g_om_rt.load() == 0 &&
+      g_viewport.load() == 0) {
+    ha[0] = 0;
+    if (g_sync_override.fetch_add(1) == 0)
+      std::fprintf(stderr,
+          "checkpoint present_sync_override guest_sync=%llu -> 0 "
+          "(loading, draw=0 om_rt=0 viewport=0)\n",
+          (unsigned long long)ga[0]);
   }
   sig.is_void = void_method(kind, slot);
   uint64_t inflight = diag_inflight_begin(com_slot_name(kind, slot));
