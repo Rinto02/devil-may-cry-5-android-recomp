@@ -3035,11 +3035,30 @@ const Backend* load_backend() {
   // render-pass ops. lowerSinCos=True: different shader codegen
   // for sin/cos, bypasses a class of Adreno compiler failures.
   // enableImplicitResolves=False: explicit resolve path.
+  // Run_0_wxz0 (lib ff67b3f) proved that batch insufficient:
+  // config applied, bb_pixel nonzero=0/921600 at presents
+  // 3600/4200/4800, still 17 pipeline compile fails (-13).
+  // Research batch (RE Engine HDR R11G11B10 -> composite;
+  // DXVK 3.x does not support Android/mobile drivers; RE3
+  // Android black screen on stock Adreno fixed by older/Sarek
+  // DXVK): numCompilerThreads=1 serializes pipeline compile
+  // (log: 8 compiler threads hammering the stock Adreno shader
+  // compiler), enableUnifiedImageLayouts=False drops the
+  // DXVK 3.x unified-layout path stock drivers mishandle.
+  // enableGraphicsPipelineLibrary=False / dxgi.enableHDR=False
+  // / d3d11.relaxedBarriers=False are explicit-off guards only:
+  // log already shows GPL unsupported, SRGB swapchain, and
+  // relaxedBarriers defaults False -- no-ops kept so a future
+  // driver/DXVK change cannot silently enable them.
   // A user-set DXVK_CONFIG always wins.
   if (!std::getenv("DXVK_CONFIG")) {
     setenv("DXVK_CONFIG",
            "dxvk.tilerMode=False;dxvk.lowerSinCos=True;"
-           "dxvk.enableImplicitResolves=False",
+           "dxvk.enableImplicitResolves=False;"
+           "dxvk.numCompilerThreads=1;"
+           "dxvk.enableUnifiedImageLayouts=False;"
+           "dxvk.enableGraphicsPipelineLibrary=False;"
+           "dxgi.enableHDR=False;d3d11.relaxedBarriers=False",
            1);
     std::fprintf(stderr,
         "checkpoint dxvk_config env=%s\n", std::getenv("DXVK_CONFIG"));
