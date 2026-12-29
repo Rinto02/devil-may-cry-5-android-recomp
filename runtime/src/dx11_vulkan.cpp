@@ -219,21 +219,30 @@ void draw_probe_print() {
   // batches tied to the frame tick ran at 60/s on a 120Hz panel.
   // interval_ms/shader_per_sec prove whether lifting sync during
   // loading actually speeds loading or just spins clear faster.
-  static auto last_t = std::chrono::steady_clock::now();
+  static auto first_t = std::chrono::steady_clock::now();
+  static auto last_t = first_t;
   auto now_t = std::chrono::steady_clock::now();
+  // Elapsed since first probe: run_1 exported at presents=2280
+  // (~13s of presents, heartbeat up=20s) before the prev FATAL
+  // point presents=2580 -- without elapsed in the probe line the
+  // wait was guesswork. presents_per_sec proves frame-tied rate.
+  uint64_t elapsed_ms = (uint64_t)std::chrono::duration_cast<
+      std::chrono::milliseconds>(now_t - first_t).count();
   uint64_t interval_ms = (uint64_t)std::chrono::duration_cast<
       std::chrono::milliseconds>(now_t - last_t).count();
   last_t = now_t;
   uint64_t shader_per_sec = interval_ms ? dsh * 1000 / interval_ms : 0;
   std::fprintf(stderr,
     "checkpoint draw_probe presents=%llu phase=%s zero_intervals=%d draw=%llu dispatch=%llu "
-    "interval_ms=%llu shader_per_sec=%llu sync_override=%llu "
+    "elapsed_ms=%llu interval_ms=%llu presents_per_sec=%llu shader_per_sec=%llu sync_override=%llu "
     "d_shader=%llu d_texture=%llu d_buffer=%llu d_view=%llu d_layout=%llu "
     "om_rt=%llu viewport=%llu ia_layout=%llu vs=%llu ps=%llu ia_vb=%llu "
     "ia_ib=%llu ia_topo=%llu missing=%s last_ctx=%s top_ctx=%s\n",
     (unsigned long long)dx11_present_count(),phase,zero_intervals,
     (unsigned long long)g_draw.load(),(unsigned long long)g_dispatch.load(),
-    (unsigned long long)interval_ms,(unsigned long long)shader_per_sec,
+    (unsigned long long)elapsed_ms,(unsigned long long)interval_ms,
+    (unsigned long long)(interval_ms ? 60000 / interval_ms : 0),
+    (unsigned long long)shader_per_sec,
     (unsigned long long)g_sync_override.load(),
     (unsigned long long)dsh,(unsigned long long)dtx,(unsigned long long)dbf,
     (unsigned long long)dvw,(unsigned long long)dil,

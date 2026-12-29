@@ -15,6 +15,9 @@
 #ifndef DMC5_ENTRY_SYMBOL
 #define DMC5_ENTRY_SYMBOL "L_000144492134"
 #endif
+#ifndef DMC5_LIB_STAMP
+#define DMC5_LIB_STAMP "unstamped"
+#endif
 
 extern "C" {
 void recomp_set_self_handle(void *);
@@ -118,6 +121,13 @@ void *run_thread(void *arg) {
 
 extern "C" __attribute__((visibility("default")))
 int dmc5_app_run(const Dmc5AppParams *p) {
+    // Which lib is actually running? Device 2026-12-29 run_1:
+    // presents=2280 shader=2596 draw=0, exported before the prev
+    // run's FATAL point (presents=2580 target=0x1426f04e2), and
+    // the log carried no build identity -- rebuilt-with-seeds vs
+    // old lib was unprovable from the log alone. Stamp git rev +
+    // harvested seed batch at build time, print it first.
+    fprintf(stderr, "checkpoint lib_build stamp=%s\n", DMC5_LIB_STAMP);
     int rc = app_prepare(p);
     if (rc) return rc;
     if (!p->game_dir) return -3;

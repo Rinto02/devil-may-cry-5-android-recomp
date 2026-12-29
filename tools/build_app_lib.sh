@@ -111,6 +111,15 @@ else
   echo "app_lib: entry=$sym objects=${#objs[@]}"
 fi
 
+# Lib build stamp (git rev + harvested unresolved seeds), printed
+# as checkpoint lib_build at START so a device log proves which
+# lib ran and which seeds it was built to lift.
+STAMP="git-$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo nogit)"
+if [ "$TEST" != 1 ] && [ -s "$OUT/unresolved-targets.txt" ]; then
+  STAMP="$STAMP+seeds-$(paste -sd, "$OUT/unresolved-targets.txt")"
+fi
+defs="$defs -DDMC5_LIB_STAMP=\"$STAMP\""
+echo "app_lib: stamp=$STAMP"
 rt_objs=()
 for f in $srcs; do
   o="$WORK/$(basename "$f").o"; rt_objs+=("$o")

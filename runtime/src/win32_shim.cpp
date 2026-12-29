@@ -502,12 +502,19 @@ static void create_event_impl(GuestCtx& c, bool manual, bool initial,
     o->kind = kEvent; o->manual_reset = manual; o->signaled = initial;
     o->created_ret = guest_ret(c); o->created_tid = guest_current_tid();
   }
-  std::fprintf(stderr,
-      "checkpoint sync_create kind=event handle=0x%llx manual=%d "
-      "initial=%d ret=0x%llx tid=%u name=%s\n",
-      (unsigned long long)h, manual ? 1 : 0, initial ? 1 : 0,
-      (unsigned long long)o->created_ret, o->created_tid,
-      name.empty() ? "-" : name.c_str());
+  // Log cap (device 2026-12-29 run_1: 630 sync_create of 5252
+  // lines, tail was pure event creation at ret=0x1425338cd while
+  // loading progressed presents=2280). Named objects always log;
+  // unnamed first 64 + every 1000th with running count.
+  { static std::atomic<int> create_logs{0};
+    int n = create_logs.fetch_add(1) + 1;
+    if (!name.empty() || n <= 64 || n % 1000 == 0)
+      std::fprintf(stderr,
+          "checkpoint sync_create kind=event handle=0x%llx manual=%d "
+          "initial=%d ret=0x%llx tid=%u name=%s count=%d\n",
+          (unsigned long long)h, manual ? 1 : 0, initial ? 1 : 0,
+          (unsigned long long)o->created_ret, o->created_tid,
+          name.empty() ? "-" : name.c_str(), n); }
   named_store(key, h);
   diag_wait_event(manual ? "CreateEventManual" : "CreateEventAuto", h,
                   initial ? "signaled" : "nonsignaled");
@@ -634,7 +641,8 @@ static void wait_single_impl(GuestCtx& c, bool alertable) {
   { // Discriminator (trio 195/195/195, run_3): state+signals+consumed
     // at wait entry separates lost-latch from producer-stopped.
     static std::atomic<int> entry_logs{0};
-    if (entry_logs.fetch_add(1) < 512) {
+    int entry_n = entry_logs.fetch_add(1) + 1;
+    if (entry_n <= 64 || entry_n % 1000 == 0) {
       std::lock_guard<std::mutex> g(o->m);
       std::fprintf(stderr,
           "checkpoint wait_entry handle=0x%llx kind=%d state=%d "
@@ -698,12 +706,15 @@ static void create_sem_impl(GuestCtx& c, long initial, long maximum,
   { std::lock_guard<std::mutex> g(o->m);
     o->kind = kSemaphore; o->count = initial; o->sem_max = maximum;
     o->created_ret = guest_ret(c); o->created_tid = guest_current_tid(); }
-  std::fprintf(stderr,
-      "checkpoint sync_create kind=semaphore handle=0x%llx initial=%ld "
-      "max=%ld ret=0x%llx tid=%u name=%s\n",
-      (unsigned long long)h, initial, maximum,
-      (unsigned long long)o->created_ret, o->created_tid,
-      name.empty() ? "-" : name.c_str());
+  { static std::atomic<int> sem_create_logs{0};
+    int n = sem_create_logs.fetch_add(1) + 1;
+    if (!name.empty() || n <= 64 || n % 1000 == 0)
+      std::fprintf(stderr,
+          "checkpoint sync_create kind=semaphore handle=0x%llx initial=%ld "
+          "max=%ld ret=0x%llx tid=%u name=%s count=%d\n",
+          (unsigned long long)h, initial, maximum,
+          (unsigned long long)o->created_ret, o->created_tid,
+          name.empty() ? "-" : name.c_str(), n); }
   named_store(key, h);
   diag_wait_event("CreateSemaphore", h, "created");
   c.gpr[RAX] = h;
@@ -797,12 +808,17 @@ static void s_release_sem(GuestCtx& c) {  // (handle, release_count, prev_out)
     prev = o->count; o->count += release;
   }
   if (c.gpr[8]) guest_write(c, c.gpr[8], (int32_t)prev);
-  if (g_signal_log.fetch_add(1) < 4096)
-    std::fprintf(stderr,
-                 "checkpoint release_semaphore handle=0x%llx prev=%ld now=%ld "
-                 "tid=%u ret=0x%llx\n",
-                 (unsigned long long)c.gpr[RCX], prev, prev + release,
-                 guest_current_tid(), (unsigned long long)guest_ret(c));
+  // Own counter (was sharing g_signal_log with signal_event, so
+  // the two caps ate each other) + cap: run_1 had 727
+  // release_semaphore lines. First 64 + every 1000th.
+  { static std::atomic<int> release_logs{0};
+    int n = release_logs.fetch_add(1) + 1;
+    if (n <= 64 || n % 1000 == 0)
+      std::fprintf(stderr,
+                   "checkpoint release_semaphore handle=0x%llx prev=%ld now=%ld "
+                   "tid=%u ret=0x%llx count=%d\n",
+                   (unsigned long long)c.gpr[RCX], prev, prev + release,
+                   guest_current_tid(), (unsigned long long)guest_ret(c), n); }
   diag_wait_event("ReleaseSemaphore", c.gpr[RCX], "released");
   o->cv.notify_all();
   c.gpr[RAX] = 1;

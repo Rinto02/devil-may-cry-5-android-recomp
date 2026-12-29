@@ -13,6 +13,8 @@ CC="${CC:-cc}" CXX="${CXX:-c++}"
 CC="$CC" CXX="$CXX" LIFT_OUT="$TMP" APP_OUT="$TMP/app" \
   bash "$ROOT/tools/build_app_lib.sh" >"$TMP/build.log" 2>&1 || { cat "$TMP/build.log"; exit 1; }
 grep -q 'entry=L_000144492134 objects=1' "$TMP/build.log"
+grep -q 'app_lib: stamp=git-' "$TMP/build.log"
+strings "$TMP/app/libdmc5game.so" | grep -q 'checkpoint lib_build stamp=%s'
 nm -D --defined-only "$TMP/app/libdmc5game.so" | grep ' dmc5_app_run$' >/dev/null
 python3 -c 'import ctypes,sys; ctypes.CDLL(sys.argv[1], mode=2).dmc5_app_run' "$TMP/app/libdmc5game.so"
 echo "app lib mock: OK"
