@@ -94,6 +94,14 @@ void dmc5rt_dxvk_set_instance_proc_addr(void* entry) {
     open(p, "w").write(s)
 print("dxvk custom-driver gipa patch ok")
 PYEOF
+# Version scripts hide everything not listed: export the setter.
+for sym in "$WORK/dxvk/src/d3d11/d3d11.sym" "$WORK/dxvk/src/dxgi/dxgi.sym"; do
+  grep -q dmc5rt_dxvk_set_instance_proc_addr "$sym" || \
+    sed -i 's/^    D3D11CreateDevice;/    D3D11CreateDevice;\n    dmc5rt_dxvk_set_instance_proc_addr;/' "$sym"
+  grep -q dmc5rt_dxvk_set_instance_proc_addr "$sym" || \
+    sed -i 's/^    CreateDXGIFactory;/    CreateDXGIFactory;\n    dmc5rt_dxvk_set_instance_proc_addr;/' "$sym"
+  grep -q dmc5rt_dxvk_set_instance_proc_addr "$sym" || { echo "FAIL cannot export setter in $sym"; cat "$sym"; exit 1; }
+done
 # SDL3 headers only: the library itself is replaced by shim/sdl3_shim.c.
 [ -d "$WORK/SDL" ] || git clone -q --depth 1 -b "$SDL_TAG" https://github.com/libsdl-org/SDL "$WORK/SDL"
 cat > "$WORK/pc/sdl3.pc" <<PC
