@@ -392,6 +392,26 @@ int main() {
   call(S,"__stdio_common_vsprintf",0,E,256,A);
   CHECK(std::strcmp((const char*)ctx.mem+E,
                      "hp=42 name=Nero pi=3.14 hex=dead")==0);
+  // %s/%S/%hs/%ls/%ws: width of the string argument per MSVC rules.
+  {
+    put8(B,"narrow"); put16(C,"wide");
+    put8(A,"%s|%hs|%ls|%ws|%S");
+    const uint64_t na[5]={B,B,C,C,C};
+    for(int i=0;i<5;i++) guest_write(ctx,G+8*i,na[i]);
+    stack(0,0); stack(1,G);
+    call(S,"__stdio_common_vsprintf",0,E,256,A);
+    CHECK(std::strcmp((const char*)ctx.mem+E,"narrow|narrow|wide|wide|wide")==0);
+    put16(A,"%s|%hs|%ls|%ws|%S");
+    const uint64_t wa[5]={C,B,C,C,B};
+    for(int i=0;i<5;i++) guest_write(ctx,G+8*i,wa[i]);
+    stack(0,0); stack(1,G);
+    const char* want="wide|narrow|wide|wide|narrow";
+    CHECK(call(S,"__stdio_common_vswprintf",0,E,256,A)==std::strlen(want));
+    bool same=true;
+    for(size_t i=0;i<=std::strlen(want);i++){
+      uint16_t u=0; guest_read(ctx,E+2*i,u); if(u!=(uint8_t)want[i]) same=false; }
+    CHECK(same);
+  }
   // vswscanf
   put16(A," 17 2.5");
   put16(B,"%d %f");

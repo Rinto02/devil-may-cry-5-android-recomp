@@ -2554,7 +2554,7 @@ std::string format_core(GuestCtx& c, const std::string& fmt, uint64_t va,
       }
     }
     std::string length;
-    while (i < fmt.size() && std::strchr("hlztj", fmt[i])) length.push_back(fmt[i++]);
+    while (i < fmt.size() && std::strchr("hlztjw", fmt[i])) length.push_back(fmt[i++]);
     if (fmt.compare(i, 3, "I64") == 0) { length = "ll"; i += 3; }
     else if (fmt.compare(i, 3, "I32") == 0) { length = ""; i += 3; }
     if (i >= fmt.size()) { out += fmt.substr(start); break; }
@@ -2592,10 +2592,15 @@ std::string format_core(GuestCtx& c, const std::string& fmt, uint64_t va,
         out += buf;
         break;
       }
-      case 's': {
+      case 's': case 'S': {
         uint64_t v = args.next();
-        bool arg_wide = wide != (length == "h");
-        if (length == "l") arg_wide = true;
+        // MSVC: %hs is always narrow and %ls/%ws always wide; bare %s
+        // follows the function and %S is the opposite. "%hs" used to
+        // read wide in narrow sprintf, so every type name the engine
+        // built that way was garbled (device 2026-12-29).
+        const bool arg_wide = length == "h" ? false
+            : (length == "l" || length == "w") ? true
+            : (conv == 'S') != wide;
         std::string s = !v ? "(null)"
                         : arg_wide ? wide_to_utf8(read_wide(c, v, 8192))
                                    : read_narrow(c, v, 8192);
