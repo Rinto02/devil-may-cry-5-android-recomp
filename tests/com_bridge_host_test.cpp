@@ -206,6 +206,12 @@ static uint64_t h_set_priority(void*, int64_t p) {
 static uint64_t h_getbuffer(void*, uint64_t, void*, void** pp) {
   g_tex.refs++; *pp = &g_tex; return 0;
 }
+static uint64_t h_create_rtv(void*, void*, void*, void** pp) {
+  g_rtv.refs++; *pp = &g_rtv; return 0;
+}
+static uint64_t h_get_resource(void*, void** pp) {
+  g_buf.refs++; *pp = &g_buf; return 0;  // offscreen RT resource
+}
 static uint64_t mock_factory1(void*, void** pp) {
   g_factory.refs++; *pp = &g_factory; return 0;
 }
@@ -358,6 +364,8 @@ int main() {
   g_vts[0][24] = (void*)&h_composition;
   g_vts[2][24] = (void*)&h_check_overlay;
   g_vts[3][10] = (void*)&h_set_priority;
+  g_vts[3][9] = (void*)&h_create_rtv;   // device CreateRenderTargetView
+  g_vts[8][7] = (void*)&h_get_resource; // RTV GetResource
   g_vts[3][24] = (void*)&h_create_query;  // device CreateQuery
   g_vts[3][5] = (void*)&h_create_tex2d;   // device CreateTexture2D
   g_vts[4][29] = (void*)&h_getdata;       // context GetData
@@ -557,6 +565,40 @@ int main() {
   CHECK(com_call(context,33,1,G+32,dsv)==0 && g_om_calls==1);
   // OMSet num=0/null array/null DSV (unbind-all) must forward clean.
   CHECK(com_call(context,33,0,0,0)==0 && g_om_calls==2);
+  // Black screen (2026-12-29 run_2_lxpp: draw=365496, sound,
+  // screen black, rtv_bb=0 -- counter was fake-path only).
+  // CreateRTV from backbuffer must mark the RTV wrap (field224=2),
+  // binding it touches the frame (no blit fallback at Present);
+  // an offscreen-only frame gets CopyResource(bb,lastRT) before
+  // Present; Present E_FAIL (surface lost) becomes OCCLUDED, not
+  // the FatalAppExitW present-failed death.
+  {
+    guest_write(ctx,F,(uint64_t)0);
+    CHECK(com_call(device,9,bb,0,F)==0);
+    uint64_t bb_rtv=0; guest_read(ctx,F,bb_rtv);
+    CHECK(bb_rtv && com_bridge_host_ptr(ctx,bb_rtv)==&g_rtv);
+    uint32_t mark=0; guest_read(ctx,bb_rtv+224,mark);
+    CHECK(mark==2);
+    guest_write(ctx,G+32,bb_rtv);
+    CHECK(com_call(context,33,1,G+32,dsv)==0);
+    CHECK(com_call(context,12,36,0,0)==0);
+    int copies=g_copy_calls;
+    CHECK(com_call(swap,8,1,0)==0);
+    CHECK(g_copy_calls==copies);  // bb bound: no fallback blit
+    // Offscreen-only frame: unmark to simulate a non-bb RTV.
+    guest_write(ctx,bb_rtv+224,(uint32_t)0);
+    CHECK(com_call(context,33,1,G+32,dsv)==0);
+    CHECK(com_call(context,12,36,0,0)==0);
+    CHECK(com_call(swap,8,1,0)==0);
+    CHECK(g_copy_calls==copies+1);
+    CHECK(g_copy_dst==&g_tex && g_copy_src==&g_buf);
+    guest_write(ctx,bb_rtv+224,(uint32_t)2);
+    // Surface-lost Present failure -> DXGI_STATUS_OCCLUDED.
+    g_present_hr=0x80004005u;
+    CHECK(com_call(swap,8,1,0)==0x087a0001u);
+    g_present_hr=0;
+    CHECK(com_call(swap,8,1,0)==0);
+  }
   // RSSetViewports: num + guest viewport array pointer translated;
   // host reads w/h floats at +8/+12 (24B D3D11_VIEWPORT).
   std::memset(ctx.mem+G,0,64);

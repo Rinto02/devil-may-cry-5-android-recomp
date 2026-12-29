@@ -14,6 +14,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <unordered_set>
 #include <string>
 #include <utility>
@@ -39,6 +40,25 @@ static std::atomic<uint64_t> g_swapchains{0},g_devices{0},g_fatals{0},g_quits{0}
 static std::atomic<uint64_t> g_getbuffer{0},g_rtv{0},g_dsv{0},g_shader{0},g_buffer{0},g_texture{0},g_view{0},g_state{0},g_create_fail{0},g_draw{0},g_dispatch{0},g_clear{0};
 static std::atomic<uint64_t> g_rtv_bb{0},g_compile_dxbc{0},g_compile_fail{0},g_shader_bytes{0};
 static std::atomic<uint64_t> g_input_layout{0},g_om_rt{0},g_viewport{0},g_ia_layout{0},g_flush{0};
+// Backbuffer identity (2026-12-29 run_2_lxpp: presents=13324
+// shader=3650 draw=365496 sound audible, screen black, rtv_bb=0
+// post_rtv=0 whole run). rtv_bb only ever counted in the FAKE
+// CreateRenderTargetView path, so the bridge log could not prove
+// whether the final frame ever binds/copies to the swapchain
+// backbuffer or draws only offscreen. Track identity in the
+// bridge: GetBuffer wrap field224=1, RTV created from it gets
+// field224=2, OM bind / Copy / Resolve / Clear touching either
+// counts + first_* log. If a frame draws but never touches the
+// backbuffer, present-time fallback CopyResource from the last
+// bound offscreen RTV resource to the backbuffer (logged
+// bb_blit_fallback) -- decisive either way: picture appears, or
+// bb_bind>0 in draw_probe proves the guest DOES write the
+// backbuffer and black is downstream (composite/shader output).
+static std::atomic<uint64_t> g_bb_bind{0},g_bb_copy{0},g_bb_clear{0},
+    g_bb_blit{0},g_frames_no_bb{0},g_present_occluded{0};
+static std::atomic<bool> g_bb_touched_frame{false};
+static std::atomic<void*> g_bb_host{nullptr};
+static std::atomic<uint64_t> g_last_present_draw{0};
 // Post-backbuffer-RTV sequence trace: device proof rtv_bb=1 shader=0
 // presents=0, then Wwise Term -- what runs between RTV_BB and Term
 // was invisible (context setup slots are silent S_OK no-ops, COM
@@ -238,7 +258,8 @@ void draw_probe_print() {
     "elapsed_ms=%llu interval_ms=%llu presents_per_sec=%llu shader_per_sec=%llu sync_override=%llu "
     "d_shader=%llu d_texture=%llu d_buffer=%llu d_view=%llu d_layout=%llu "
     "om_rt=%llu viewport=%llu ia_layout=%llu vs=%llu ps=%llu ia_vb=%llu "
-    "ia_ib=%llu ia_topo=%llu missing=%s last_ctx=%s top_ctx=%s\n",
+    "ia_ib=%llu ia_topo=%llu missing=%s last_ctx=%s top_ctx=%s "
+    "bb_rtv=%llu bb_bind=%llu bb_copy=%llu bb_clear=%llu bb_blit=%llu frames_no_bb=%llu present_occluded=%llu\n",
     (unsigned long long)dx11_present_count(),phase,zero_intervals,
     (unsigned long long)g_draw.load(),(unsigned long long)g_dispatch.load(),
     (unsigned long long)elapsed_ms,(unsigned long long)interval_ms,
@@ -252,7 +273,14 @@ void draw_probe_print() {
     (unsigned long long)g_ps_set.load(),(unsigned long long)g_ia_vb.load(),
     (unsigned long long)g_ia_ib.load(),(unsigned long long)g_ia_topo.load(),
     missing.empty()?"none":missing.c_str(),
-    last>=0?com_slot_name(5,last):"none",tops.c_str());
+    last>=0?com_slot_name(5,last):"none",tops.c_str(),
+    (unsigned long long)g_rtv_bb.load(),
+    (unsigned long long)g_bb_bind.load(),
+    (unsigned long long)g_bb_copy.load(),
+    (unsigned long long)g_bb_clear.load(),
+    (unsigned long long)g_bb_blit.load(),
+    (unsigned long long)g_frames_no_bb.load(),
+    (unsigned long long)g_present_occluded.load());
 }
 constexpr uint64_t kComBase = 0x7FF100000000ull;
 constexpr int kSlots = 160;
@@ -690,6 +718,12 @@ constexpr uint64_t kHostPtrOff = 232;
 const char* com_slot_name(uint32_t kind, int slot);
 void ensure_thunks();
 std::atomic<void*> g_host_window{nullptr};
+// Last bound RTV's resource (host, ref held) + its context, for
+// the present-time bb blit fallback above.
+std::mutex g_last_rt_m;
+void* g_last_rt_res = nullptr;
+void* g_last_rt_ctx = nullptr;
+uint64_t g_last_rt_guest = 0;
 std::atomic<uint64_t> g_last_guest_hwnd{0x70000000ull};
 void* host_ptr_of(GuestCtx& c, uint64_t obj) {
   uint64_t v = 0;
@@ -1448,6 +1482,9 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
     // surface-lost/device-removed.
     if (c && self) { uint64_t ev = 0; guest_read(*c, self + 224, ev);
       if (ev && !release_semaphore_handle(ev)) signal_event_handle(ev); }
+    if (hr == 0x087a0001u) g_present_occluded++;
+    g_bb_touched_frame.store(false);
+    g_last_present_draw.store(g_draw.load());
     signal_status_regs(hr == 0x087a0001u ? "present_occluded"
                                          : "present_failed");
     std::fprintf(stderr,
@@ -1474,6 +1511,11 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
   }
   if (kind == kSwapChain && (slot == 8 || slot == 22)) {
     if (!g_init) dx11_init(nullptr);
+    if (g_draw.load() > g_last_present_draw.load() &&
+        !g_bb_touched_frame.load())
+      g_frames_no_bb++;
+    g_bb_touched_frame.store(false);
+    g_last_present_draw.store(g_draw.load());
     dx11_present();
     // Frame-latency waitable (slot 33 override below): Present
     // re-signals it like the fake path. Bridge Present never did,
@@ -1531,6 +1573,65 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
     auto cat = [&](std::atomic<uint64_t>& ctr, const char* name) {
       if (ctr.load() == 0) milestone_note(name); else ctr++;
     };
+    if (c && (slot==33||slot==34)) {
+      // Backbuffer bind identity + last-RT tracking for blit fallback.
+      uint64_t num = c->gpr[RDX]; if (num > 8) num = 8;
+      for (uint64_t i = 0; i < num; i++) {
+        uint64_t rtv = 0;
+        if (c->gpr[8]) guest_read(*c, c->gpr[8] + i * 8, rtv);
+        if (!rtv || !guest_range(*c, rtv, 240)) continue;
+        if (field32(*c, rtv, 224) == 2) {
+          if (g_bb_bind.fetch_add(1) == 0)
+            std::fprintf(stderr,
+              "checkpoint d3d11 first_bb_bind slot=%d rtv=0x%llx presents=%llu\n",
+              slot, (unsigned long long)rtv,
+              (unsigned long long)dx11_present_count());
+          g_bb_touched_frame.store(true);
+        } else if (i == 0) {
+          std::lock_guard<std::mutex> lk(g_last_rt_m);
+          if (rtv != g_last_rt_guest) {
+            void* rtv_h = validated_host_ptr(*c, rtv);
+            void* ctx_h = validated_host_ptr(*c, self);
+            void* res_h = nullptr;
+            if (rtv_h) {
+              uint64_t ga2[11] = {(uint64_t)(uintptr_t)&res_h};
+              call_host(rtv_h, 7, ga2);  // ID3D11View::GetResource
+            }
+            if (res_h && ctx_h) {
+              if (g_last_rt_res) {
+                uint64_t ra[11] = {}; call_host(g_last_rt_res, 2, ra);
+              }
+              g_last_rt_res = res_h;  // ref from GetResource held
+              g_last_rt_ctx = ctx_h;
+              g_last_rt_guest = rtv;
+            } else if (res_h) {
+              uint64_t ra[11] = {}; call_host(res_h, 2, ra);
+            }
+          }
+        }
+      }
+    }
+    if (c && (slot==46||slot==47||slot==57)) {
+      // CopySubresourceRegion/CopyResource/ResolveSubresource dst=rdx.
+      uint64_t dst = c->gpr[RDX];
+      if (dst && guest_range(*c, dst, 240) &&
+          field32(*c, dst, 224) == 1) {
+        if (g_bb_copy.fetch_add(1) == 0)
+          std::fprintf(stderr,
+            "checkpoint d3d11 first_bb_copy slot=%d dst=0x%llx src=0x%llx presents=%llu\n",
+            slot, (unsigned long long)dst,
+            (unsigned long long)c->gpr[8],
+            (unsigned long long)dx11_present_count());
+        g_bb_touched_frame.store(true);
+      }
+    }
+    if (c && slot==50) {  // ClearRenderTargetView(rtv,color)
+      uint64_t rtv = c->gpr[RDX];
+      if (rtv && guest_range(*c, rtv, 240) &&
+          field32(*c, rtv, 224) == 2) {
+        g_bb_clear++; g_bb_touched_frame.store(true);
+      }
+    }
     if (slot==41||slot==42) {
       // Dispatch/DispatchIndirect are compute, not graphics draw:
       // draw=1 in run_0_44ef was one Dispatch, graphics draw was 0
@@ -2538,8 +2639,48 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
           (unsigned long long)ga[0]);
   }
   sig.is_void = void_method(kind, slot);
+  if (kind == kSwapChain && (slot == 8 || slot == 22) &&
+      g_draw.load() > g_last_present_draw.load() &&
+      !g_bb_touched_frame.load() && g_bb_host.load()) {
+    // Frame drew but never bound/copied/cleared the backbuffer:
+    // final frame is stranded offscreen (black screen). Copy the
+    // last bound RTV resource to the backbuffer before Present.
+    std::lock_guard<std::mutex> lk(g_last_rt_m);
+    if (g_last_rt_res && g_last_rt_ctx &&
+        g_last_rt_res != g_bb_host.load()) {
+      uint64_t cp[11] = {(uint64_t)(uintptr_t)g_bb_host.load(),
+                         (uint64_t)(uintptr_t)g_last_rt_res};
+      call_host(g_last_rt_ctx, 47, cp);  // CopyResource(bb,lastRT)
+      uint64_t n = g_bb_blit.fetch_add(1) + 1;
+      if (n <= 4 || n % 600 == 0)
+        std::fprintf(stderr,
+          "checkpoint d3d11 bb_blit_fallback count=%llu src_rtv=0x%llx presents=%llu\n",
+          (unsigned long long)n,
+          (unsigned long long)g_last_rt_guest,
+          (unsigned long long)dx11_present_count());
+      g_bb_touched_frame.store(true);
+    }
+  }
   uint64_t inflight = diag_inflight_begin(com_slot_name(kind, slot));
   uint64_t ret = call_host(host, slot, ha);
+  if (kind == kSwapChain && (slot == 8 || slot == 22) &&
+      (uint32_t)ret == kEFail) {
+    // Only E_FAIL (DXVK presenter surface-lost). DEVICE_REMOVED/
+    // HUNG/RESET pass through: guest must see real device loss.
+    // Surface lost (hide/recents, run_2_lxpp tail): DXVK Present
+    // E_FAIL -> guest FatalAppExitW present failed, game dies in
+    // background instead of holding. DXGI contract for a hidden
+    // window is DXGI_STATUS_OCCLUDED; report that, throttle the
+    // occluded loop, guest resumes presenting when surface returns
+    // (process restart on surface recreate is shell-side).
+    uint64_t n = g_present_occluded.load() + 1;
+    if (n <= 4 || n % 600 == 0)
+      std::fprintf(stderr,
+        "checkpoint dxvk_bridge present_occluded_swallow count=%llu hr=0x%x -> 0x087a0001\n",
+        (unsigned long long)n, (uint32_t)ret);
+    ret = 0x087a0001u;
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+  }
   diag_inflight_end(inflight);
   uint32_t hr = sig.is_void ? 0 : (uint32_t)ret;
   {  // Bridge calls were silent: a host hr failure (EnumOutputs /
@@ -2674,8 +2815,28 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
           store_swapchain_state(c, wrap, ga[1], w, h, fmt, cnt);
         }
       }
-      if (kind == kSwapChain && slot == 9)
+      if (kind == kSwapChain && slot == 9) {
         set_field32(c, wrap, 224, 1);  // backbuffer mark (RTV check)
+        g_bb_host.store(out_host);
+        static std::atomic<uint64_t> bb_n{0};
+        uint64_t n = bb_n.fetch_add(1) + 1;
+        if (n <= 4)
+          std::fprintf(stderr,
+            "checkpoint d3d11 getbuffer_bb count=%llu wrap=0x%llx host=%p\n",
+            (unsigned long long)n, (unsigned long long)wrap, out_host);
+      }
+      if (kind == kDevice && slot == 9 && ga[0] &&
+          guest_range(c, ga[0], 240) &&
+          field32(c, ga[0], 224) == 1) {
+        // RTV created from the backbuffer: mark it so OM bind /
+        // Clear identity counts in the bridge (was fake-path only,
+        // rtv_bb=0 whole drawing run, black screen unproven).
+        set_field32(c, wrap, 224, 2);
+        if (g_rtv_bb.fetch_add(1) == 0)
+          std::fprintf(stderr,
+            "checkpoint d3d11 first_bb_rtv res=0x%llx rtv=0x%llx\n",
+            (unsigned long long)ga[0], (unsigned long long)wrap);
+      }
       if (wk == kContext) guest_write(c, wrap + 16, self);
       if (!write_out(c, pp, wrap, "bridge COM out"))
         return fail(kEInvalidArg, "bad COM out pointer");
