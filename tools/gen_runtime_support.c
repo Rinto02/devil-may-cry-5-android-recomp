@@ -1102,6 +1102,53 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                     kind, dispatch_no, (unsigned long long)target,
                     (unsigned long long)ret_addr);
     }
+    /* Null-return sig11 guard (device 2026-12-29 run_6, lib
+     * 47cc1c5): backbuffer binds (bb_bind=374, presents=3120,
+     * draw=6367), then 0x1424c79c0 faults at +0xae dereferencing
+     * [rax+8] with rax=0, rcx=-1, rdx=0. Its last subcall is
+     * 0x1424c8f50 returning to 0x1424c7a34 (alloc + memcpy +
+     * 0x142d3c320 inside), so a null rax there is the lookup/
+     * create result the caller uses unchecked. Log every such
+     * return (cap 64) so the log proves whether rax was null;
+     * when it is, substitute a zeroed dummy object carrying the
+     * entry object's vtable/qwords instead of killing the run.
+     * Bypass, not root: why the lookup returns null (shim
+     * return, alloc, or guest container state) still needs the
+     * 0x1424c79c0 objdump; sig11_guard_nullret count/object in
+     * the log keeps the substitution visible. */
+    if (target == 0x1424c8f50ULL && ret_addr == 0x1424c7a34ULL) {
+        static unsigned long g_nullret_logs, g_nullret_guards;
+        if (g_nullret_logs++ < 64) {
+            fprintf(stderr,
+                    "checkpoint c79c0_subret #%lu rax=0x%llx rcx=0x%llx "
+                    "rdx=0x%llx rdi=0x%llx entry_rcx=0x%llx "
+                    "entry_rdx=0x%llx\n",
+                    dispatch_no, (unsigned long long)g[0],
+                    (unsigned long long)g[1], (unsigned long long)g[2],
+                    (unsigned long long)g[7],
+                    (unsigned long long)entry_rcx,
+                    (unsigned long long)entry_rdx);
+            fflush(stderr);
+        }
+        if (!g[0]) {
+            static __thread unsigned char dummy[0x1000];
+            memset(dummy, 0, sizeof dummy);
+            if (ptr_plausible(saved[3]))
+                memcpy(dummy, (void *)(uintptr_t)saved[3], 0x80);
+            fprintf(stderr,
+                    "checkpoint sig11_guard_nullret #%lu count=%lu "
+                    "target=0x%llx ret=0x%llx rcx=0x%llx rdx=0x%llx "
+                    "obj=0x%llx dummy=0x%llx\n",
+                    dispatch_no, ++g_nullret_guards,
+                    (unsigned long long)target,
+                    (unsigned long long)ret_addr,
+                    (unsigned long long)g[1], (unsigned long long)g[2],
+                    (unsigned long long)saved[3],
+                    (unsigned long long)(uintptr_t)dummy);
+            fflush(stderr);
+            g[0] = (uint64_t)(uintptr_t)dummy;
+        }
+    }
     /* Normalize underflow guard (device #5341..#5372, same fault
      * every run): memmove call at 0x14253352f, next insn
      * mov [rsp+rbx+0x20],0 at 0x142533534. Empty input buffer makes
