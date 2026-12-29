@@ -4,13 +4,14 @@
 #   ANDROID_NDK=/path build_dxvk.sh android <outdir>
 set -euo pipefail
 MODE=$1; OUT=$(mkdir -p "$2" && cd "$2" && pwd); HERE=$(cd "$(dirname "$0")" && pwd)
-DXVK_REV=104cf5c72298db77b12e86bb5159b1b6c077c1dc
+DXVK_REPO=https://github.com/zeyadadev/DXVK-Sarek
+DXVK_REV=b6653094a2b8f3b824ffcf8f50aaa3b3da41263b
 SDL_TAG=release-3.2.0
 WORK=$OUT/work; mkdir -p "$WORK/pc"
 
 if [ ! -d "$WORK/dxvk" ]; then
   git init -q "$WORK/dxvk"
-  git -C "$WORK/dxvk" fetch -q --depth 1 https://github.com/doitsujin/dxvk "$DXVK_REV"
+  git -C "$WORK/dxvk" fetch -q --depth 1 $DXVK_REPO "$DXVK_REV"
   git -C "$WORK/dxvk" checkout -q FETCH_HEAD
   git -C "$WORK/dxvk" submodule update -q --init --recursive --depth 1
   # APKs only package unversioned lib*.so names.
@@ -54,7 +55,10 @@ if "dmc5rt-suboptimal" not in s:
     # timing reference makes every present log; throttle 1/10000.
     a = '      Logger::err(str::format("Presenter: Target frame time is, ", waitDurationMs, " into the future, skipping wait."));'
     b = '      { static uint32_t dmc5rt_ft_logs = 0; if ((dmc5rt_ft_logs++ % 10000) == 0) Logger::err(str::format("Presenter: Target frame time is, ", waitDurationMs, " into the future, skipping wait.")); }'
-    assert a in s; s = s.replace(a, b)
+    if a in s:
+        s = s.replace(a, b)
+    else:
+        print("dxvk frame-time throttle patch skipped: source has no matching log line")
     open(p, "w").write(s)
 print("dxvk presenter suboptimal patch ok")
 PY
@@ -69,7 +73,7 @@ PC
 
 MESON_ARGS=(-Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false
   -Dnative_sdl3=enabled -Dnative_sdl2=disabled -Dnative_glfw=disabled
-  -Dnative_wayland=disabled -Dnative_xcb=disabled --buildtype=release)
+  --buildtype=release)
 if [ "$MODE" = android ]; then
   TC=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
   CC=$TC/aarch64-linux-android29-clang; CXX=$TC/aarch64-linux-android29-clang++
