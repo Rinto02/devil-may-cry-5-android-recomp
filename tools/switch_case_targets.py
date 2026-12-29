@@ -6,7 +6,8 @@ Device 2026-12-28: Wwise event switch dispatched to 0x14438aabc
 function, another jump-table case. Harvesting only the latest FATAL
 target means one crash + lib rebuild per case. Given the seed target
 and the owner's exe, find its containing .pdata function and scan
-non-exec sections for jump-table entries pointing into that function:
+for jump-table entries pointing into that function (non-exec sections
+everywhere, plus .text around the function):
 qword VAs and dword RVAs (MSVC/LLVM jump tables store RVA dwords).
 Every hit is a case entry that must be lifted in the same batch.
 
@@ -60,10 +61,33 @@ def containing(sizes, seed):
     return None
 
 
-def case_targets(data, base, secs, lo, hi):
+# MSVC x64 puts switch tables in .text, inside the function or right after
+# it, as dword RVAs (lea rdx,[__ImageBase]; mov ecx,[rdx+rax*4+table];
+# add rcx,rdx; jmp rcx). Skipping exec sections missed them all, so every
+# case cost one crash and one rebuild (device 2026-12-29: 0x142ba4444,
+# then 0x142b603f3, both with rdx = image base).
+TEXT_TABLE_WINDOW = 0x4000
+
+
+def text_table_targets(data, base, secs, lo, hi):
     hits = set()
+    lo_rva, hi_rva = lo - base, hi - base
     for va, vs, rp, rs, ch in secs:
-        if ch & 0x20000000 or not rs:  # skip exec sections
+        if not ch & 0x20000000 or not va <= lo_rva < va + rs:
+            continue
+        start = (lo_rva + 3) & ~3
+        end = min(va + rs, hi_rva + TEXT_TABLE_WINDOW)
+        for rva in range(start, end - 3, 4):
+            v = struct.unpack_from('<I', data, rp + (rva - va))[0]
+            if lo_rva < v < hi_rva:
+                hits.add(base + v)
+    return hits
+
+
+def case_targets(data, base, secs, lo, hi):
+    hits = text_table_targets(data, base, secs, lo, hi)
+    for va, vs, rp, rs, ch in secs:
+        if ch & 0x20000000 or not rs:  # exec sections handled above
             continue
         blob = data[rp:rp + rs]
         for off in range(0, len(blob) - 7, 8):
