@@ -358,6 +358,16 @@ if os.environ.get('SUPP_BATCH_TARGETS', '1') != '0':
                 targets.add(v); _batch += 1
     print('supp batch_skipped_mid=%d (mid-function labels, not starts)' % _skipped_mid)
 print('supp batch_targets=%d (vtable/const candidates added)' % _batch)
+# SPLIT_SWITCHES=1: every .text switch case, each cut at the next entry
+# (tools/switch_split.py), so later cases never cost a crash each.
+_pieces = {}
+if os.environ.get('SPLIT_SWITCHES') == '1':
+    sys.path.insert(0, os.path.join(os.environ.get('ROOT', '.'), 'tools'))
+    import switch_split
+    _pieces = switch_split.pieces(data)
+    targets.update(_pieces)
+    print('supp split_switches entries=%d code_mb=%.1f'
+          % (len(_pieces), sum(_pieces.values()) / 1e6))
 missing = sorted(t for t in targets
                  if t not in defined and 0x140001000 <= t < 0x145200000)
 # Mid-function targets (jump-table / bnd-jcc labels inside a defined
@@ -388,7 +398,9 @@ import bisect
 lines = []
 for t in missing:
     sz = sizes.get(t)
-    if t in mid_map:
+    if t in _pieces:
+        sz = _pieces[t]
+    elif t in mid_map:
         c = mid_map[t]
         sz = (c + sizes[c]) - t  # exact tail to containing end
     if not sz:
@@ -523,7 +535,7 @@ for round in $(seq 1 "$MAX_ROUNDS"); do
       complete=1
       for a in $(awk "{print \$1}" "$cf"); do
         name=$(printf "L_%012x" "$a")
-        grep -qi "$name" "$out_c" || { complete=0; break; }
+        grep -qi "void $name(" "$out_c" || { complete=0; break; }
       done
       [ "$complete" -eq 1 ] && { progress resume-skip; exit 0; }
       hash=$(cksum "$cf" | awk "{printf \"%08x\", \$1}")
@@ -532,7 +544,7 @@ for round in $(seq 1 "$MAX_ROUNDS"); do
         complete=1
         for a in $(awk "{print \$1}" "$cf"); do
           name=$(printf "L_%012x" "$a")
-          grep -qi "$name" "$out_c" || { complete=0; break; }
+          grep -qi "void $name(" "$out_c" || { complete=0; break; }
         done
         [ "$complete" -eq 1 ] && { progress resume-skip; exit 0; }
       fi
@@ -557,6 +569,9 @@ for round in $(seq 1 "$MAX_ROUNDS"); do
     exit 1
   fi
   quarantine_stale_supp
+  if [ "${SPLIT_SWITCHES:-0}" = 1 ]; then
+    python3 "$ROOT/tools/jumps_to_trampoline.py" "$GEN"/supp-r$round*.c
+  fi
   SUPP_EXISTING_ONLY=0 compile_supp "supp-r$round*.c"
 done
 # Final rescan: summary must reflect post-lift state, not the
