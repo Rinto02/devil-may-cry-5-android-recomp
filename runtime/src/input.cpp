@@ -53,6 +53,23 @@ void input_clear() {
   std::lock_guard<std::mutex> lock(g_input_mutex);
   g_physical = {}; g_touch = {};
 }
+XInputGamepad xinput_from_pad(const PadState& s) {
+  // PadButton bit -> XINPUT_GAMEPAD_* mask (triggers are analog).
+  static const struct { uint32_t pad; uint16_t xi; } map[] = {
+      {PAD_DPAD_UP, 0x0001}, {PAD_DPAD_DOWN, 0x0002}, {PAD_DPAD_LEFT, 0x0004},
+      {PAD_DPAD_RIGHT, 0x0008}, {PAD_START, 0x0010}, {PAD_SELECT, 0x0020},
+      {PAD_L3, 0x0040}, {PAD_R3, 0x0080}, {PAD_LB, 0x0100}, {PAD_RB, 0x0200},
+      {PAD_A, 0x1000}, {PAD_B, 0x2000}, {PAD_X, 0x4000}, {PAD_Y, 0x8000}};
+  XInputGamepad out{};
+  for (const auto& m : map)
+    if (s.buttons & m.pad) out.buttons |= m.xi;
+  out.lt = (s.buttons & PAD_LT) ? 255 : 0;
+  out.rt = (s.buttons & PAD_RT) ? 255 : 0;
+  auto axis = [](float v) { return static_cast<int16_t>(v * 32767.0f); };
+  out.lx = axis(s.lx); out.ly = axis(s.ly);
+  out.rx = axis(s.rx); out.ry = axis(s.ry);
+  return out;
+}
 bool input_set_remap(const uint32_t map[16]) {
   if (!map) return false;
   uint32_t used = 0;

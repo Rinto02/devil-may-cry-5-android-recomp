@@ -1,5 +1,6 @@
 // Phase F batch 3: KERNEL32 file/module + CRT math/heap/stdio/runtime
 // + CONCRT queue + DXGI/D3D11 COM prep. Guest FS in a temp root.
+#include "dmc5rt/input.h"
 #include "dmc5rt/guest.h"
 #include "dmc5rt/win32_shim.h"
 #include "dmc5rt/log.h"
@@ -190,7 +191,21 @@ int main() {
   CHECK(call("d3dcompiler_47.dll","D3DCompile",0,0,0,0)==0x80004001ull);
   uint64_t pp=1; guest_read(ctx,E,pp); CHECK(pp==0);
   CHECK(call("nvapi64.dll","nvapi_QueryInterface",0x1234)==0);
-  CHECK(call("xinput1_4.dll","XInputGetState",0,A)==1167);
+  // One virtual pad at index 0, driven by the on-screen buttons.
+  CHECK(call("xinput1_4.dll","XInputGetState",1,E)==1167);
+  { PadState touch; touch.buttons = PAD_A | PAD_START | PAD_RT;
+    input_set_touch_pad_state(touch);
+    CHECK(call("xinput1_4.dll","XInputGetState",0,E)==0);
+    XInputState st{}; guest_read(ctx,E,st);
+    CHECK(st.pad.buttons==0x1010 && st.pad.rt==255 && st.pad.lt==0);
+    const uint32_t first = st.packet;
+    CHECK(call("xinput1_3.dll","ordinal:2",0,E)==0);
+    guest_read(ctx,E,st); CHECK(st.packet==first);   // unchanged
+    input_clear();
+    CHECK(call("xinput1_4.dll","XInputGetState",0,E)==0);
+    guest_read(ctx,E,st); CHECK(st.packet==first+1 && st.pad.buttons==0);
+    CHECK(call("xinput1_4.dll","XInputGetCapabilities",0,1,E)==0);
+    CHECK(call("xinput1_4.dll","XInputSetState",0,E)==0); }
   // winmm scheduler/device surface.
   CHECK(call("winmm.dll","timeBeginPeriod",1)==0);
   CHECK(call("winmm.dll","timeBeginPeriod",0)==97);

@@ -19,6 +19,12 @@ PadState pad_state();
 void input_set_pad_state(const PadState& state);       // physical gamepad
 void input_set_touch_pad_state(const PadState& state); // on-screen controls
 void input_clear();  // physical + touch (focus loss / disconnect)
+// XINPUT_GAMEPAD / XINPUT_STATE as the guest reads them.
+struct XInputGamepad {
+  uint16_t buttons; uint8_t lt, rt; int16_t lx, ly, rx, ry;
+};
+struct XInputState { uint32_t packet; XInputGamepad pad; };
+XInputGamepad xinput_from_pad(const PadState& s);
 // Remap: map[i] = destination bit for source bit i (0 = unbound).
 // Each destination must be 0 or a single PAD_* bit, no duplicates;
 // invalid maps are rejected whole (previous map kept). Identity default.

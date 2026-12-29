@@ -1,5 +1,6 @@
 #include "dmc5rt/win32_shim.h"
 #include "dmc5rt/dx11_vulkan.h"
+#include "dmc5rt/input.h"
 #include "dmc5rt/log.h"
 #include <algorithm>
 #include <atomic>
@@ -31,6 +32,7 @@
 #include <sys/statvfs.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
+#include <dlfcn.h>
 #endif
 // Phase F batch 3: KERNEL32 file/module/misc + CRT math/heap/stdio/
 // runtime + VCRUNTIME strings + CONCRT queue + DXGI/D3D11 COM prep.
@@ -3290,6 +3292,61 @@ void s_imm_get_default_ime_wnd(GuestCtx& c) { c.gpr[RAX] = 0; }
 void s_xinput_not_connected(GuestCtx& c) {
   c.gpr[RAX] = 1167;  // ERROR_DEVICE_NOT_CONNECTED (no pad bound yet)
 }
+// The APK (libdmc5recomp_shell) and the game lib each link their own
+// input.cpp, so the on-screen buttons only update the APK's copy. Read it
+// from there; fall back to the local state (host tests, no APK).
+PadState app_pad_state() {
+  using Fn = PadState (*)();
+  static const Fn shell = [] {
+    Fn f = nullptr;
+    if (void* h = dlopen("libdmc5recomp_shell.so", RTLD_NOW | RTLD_NOLOAD))
+      f = reinterpret_cast<Fn>(dlsym(h, "_ZN6dmc5rt9pad_stateEv"));
+    std::fprintf(stderr, "checkpoint input_bridge app_pad=%s\n",
+                 f ? "found" : "missing");
+    return f;
+  }();
+  return shell ? shell() : pad_state();
+}
+// One virtual controller at index 0, fed by the on-screen buttons.
+void s_xinput_get_state(GuestCtx& c) {
+  if ((uint32_t)c.gpr[RCX] != 0 || !c.gpr[RDX]) { s_xinput_not_connected(c); return; }
+  const XInputGamepad pad = xinput_from_pad(app_pad_state());
+  static std::mutex m;
+  static XInputGamepad last{};
+  static uint32_t packet = 0;
+  XInputState out{};
+  {
+    std::lock_guard<std::mutex> lock(m);
+    if (std::memcmp(&pad, &last, sizeof pad) != 0) {
+      last = pad;
+      if (++packet <= 40)
+        std::fprintf(stderr, "checkpoint input_pad buttons=0x%x lt=%u rt=%u\n",
+                     pad.buttons, pad.lt, pad.rt);
+    }
+    out.packet = packet;
+  }
+  out.pad = pad;
+  c.gpr[RAX] = guest_write(c, c.gpr[RDX], out) ? 0u : 87u;
+}
+void s_xinput_set_state(GuestCtx& c) {
+  if ((uint32_t)c.gpr[RCX] != 0) { s_xinput_not_connected(c); return; }
+  c.gpr[RAX] = 0;  // vibration accepted, not played
+}
+void s_xinput_get_capabilities(GuestCtx& c) {
+  if ((uint32_t)c.gpr[RCX] != 0 || !c.gpr[8]) { s_xinput_not_connected(c); return; }
+  struct { uint8_t type, subtype; uint16_t flags; XInputGamepad pad;
+           uint16_t left_motor, right_motor; } caps{};
+  caps.type = 1;     // XINPUT_DEVTYPE_GAMEPAD
+  caps.subtype = 1;  // XINPUT_DEVSUBTYPE_GAMEPAD
+  caps.pad = {0xF3FF, 255, 255, -64, -64, -64, -64};
+  static_assert(sizeof caps == 20, "XINPUT_CAPABILITIES is 20 bytes");
+  c.gpr[RAX] = guest_write(c, c.gpr[8], caps) ? 0u : 87u;
+}
+void s_xinput_keystroke(GuestCtx& c) {
+  c.gpr[RAX] = (uint32_t)c.gpr[RCX] == 0 || (uint32_t)c.gpr[RCX] == 255
+                   ? 4306u /* ERROR_EMPTY */ : 1167u;
+}
+void s_xinput_enable(GuestCtx& c) { c.gpr[RAX] = 0; }
 // Dynamic-probe exports: real documented failure, out-params nulled.
 // D3DCompile: no HLSL compiler in the runtime yet (game ships DXBC;
 // a compile request fails E_NOTIMPL instead of fake success).
@@ -3980,16 +4037,17 @@ void register_batch3_shims() {
     register_shim("gdi32.dll", n, s_d3dkmt_not_supported);
   register_shim("imm32.dll", "ImmAssociateContext", s_imm_associate_context);
   register_shim("imm32.dll", "ImmGetDefaultIMEWnd", s_imm_get_default_ime_wnd);
-  register_shim("xinput1_3.dll", "ordinal:2", s_xinput_not_connected);
-  register_shim("xinput1_3.dll", "ordinal:3", s_xinput_not_connected);
-  register_shim("xinput1_3.dll", "ordinal:4", s_xinput_not_connected);
-  register_shim("xinput1_3.dll", "ordinal:5", s_xinput_not_connected);
-  for (const char* dll : {"xinput1_4.dll", "xinput9_1_0.dll"})
-    for (const char* n : {"XInputGetState", "XInputSetState",
-                          "XInputGetCapabilities", "XInputGetKeystroke",
-                          "XInputGetBatteryInformation", "ordinal:2",
-                          "ordinal:3", "ordinal:4", "ordinal:5"})
-      register_shim(dll, n, s_xinput_not_connected);
+  for (const char* dll : {"xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll"}) {
+    for (const char* n : {"XInputGetState", "ordinal:2"})
+      register_shim(dll, n, s_xinput_get_state);
+    for (const char* n : {"XInputSetState", "ordinal:3"})
+      register_shim(dll, n, s_xinput_set_state);
+    for (const char* n : {"XInputGetCapabilities", "ordinal:4"})
+      register_shim(dll, n, s_xinput_get_capabilities);
+    register_shim(dll, "XInputGetKeystroke", s_xinput_keystroke);
+    register_shim(dll, "XInputGetBatteryInformation", s_xinput_not_connected);
+    register_shim(dll, "ordinal:5", s_xinput_enable);
+  }
   for (const char* dll : {"d3dcompiler_47.dll", "d3dcompiler_43.dll"})
     for (const char* n : {"D3DCompile", "D3DCompile2", "D3DCompileFromFile"})
       register_shim(dll, n, s_d3d_compile_notimpl);
