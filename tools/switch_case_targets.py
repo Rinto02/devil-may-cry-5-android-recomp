@@ -101,7 +101,42 @@ def case_targets(data, base, secs, lo, hi):
     return hits
 
 
+def all_text_cases(data, base, secs, sizes):
+    """Every .text switch-table target in the exe, in one pass.
+
+    A dword counts when it points inside (not at the start of) a .pdata
+    function that begins before the dword and ends at most
+    TEXT_TABLE_WINDOW before it. Returns {target: tail_bytes}."""
+    import bisect
+    starts = sorted(sizes)
+    rvas = [s - base for s in starts]
+    out = {}
+    for va, vs, rp, rs, ch in secs:
+        if not ch & 0x20000000 or not rs:
+            continue
+        hi_sec = va + max(vs, rs)
+        words = memoryview(data)[rp:rp + (rs & ~3)].cast('I')
+        for i, v in enumerate(words):
+            if not va <= v < hi_sec:
+                continue
+            k = bisect.bisect_right(rvas, v) - 1
+            if k < 0:
+                continue
+            lo, pos = rvas[k], va + 4 * i
+            end = lo + sizes[starts[k]]
+            if lo < v < end and lo < pos < end + TEXT_TABLE_WINDOW:
+                out[base + v] = end - v
+    return out
+
+
 def main(argv):
+    if len(argv) == 3 and argv[2] == '--count':
+        data = open(argv[1], 'rb').read()
+        base, secs, sizes = parse_pe(data)
+        cases = all_text_cases(data, base, secs, sizes)
+        print('switch_count functions=%d cases=%d tail_mb=%.1f'
+              % (len(sizes), len(cases), sum(cases.values()) / 1e6))
+        return 0
     if len(argv) < 3:
         print('usage: switch_case_targets.py <exe> <seed-va>...',
               file=sys.stderr)

@@ -23,6 +23,8 @@ def main():
     lo, hi = BASE + 0x1000, BASE + 0x1080
     got = sct.case_targets(bytes(data), BASE, secs, lo, hi)
     assert got == {BASE + c for c in cases}, sorted(map(hex, got))
+    every = sct.all_text_cases(bytes(data), BASE, secs, {lo: hi - lo})
+    assert every == {BASE + c: hi - BASE - c for c in cases}, every
     print('switch_case_targets test OK')
 
 
