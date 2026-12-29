@@ -47,28 +47,10 @@ else
   # SKIP_SUPPLEMENT=1 opts out (lib then still lacks the symbol).
   if [ "${SKIP_SUPPLEMENT:-0}" != 1 ]; then
     mkdir -p "$OUT"
-    python3 - "$OUT" "$DEST/run.log" <<'PY'
-import os, re, sys
-out, app_log = sys.argv[1], sys.argv[2]
-latest = None
-for path in (app_log, os.path.join(out, 'link-logs', 'entry.log')):
-    try:
-        text = open(path, errors='ignore').read()
-    except OSError:
-        continue
-    hits = re.findall(
-        r'unresolved dispatch(?:_jmp)? target=(0x[0-9a-fA-F]+)', text)
-    if hits:
-        latest = hits[-1].lower()
-        break
-harv = os.path.join(out, 'unresolved-targets.txt')
-# Overwrite, never accumulate: stale targets must not gate rebuilds.
-with open(harv, 'w') as f:
-    if latest:
-        f.write(latest + '\n')
-if latest:
-    print('app_lib: harvested latest unresolved target: ' + latest)
-PY
+    # Scan run.log AND run.log.prev: START rotates the crash run to
+    # .prev, so harvesting run.log alone missed 0x142518a53 twice
+    # (device 2026-12-29, status=134 both runs).
+    python3 "$ROOT/tools/harvest_unresolved.py" "$OUT" "$DEST"
     # Switch-case batch: expand the latest FATAL to every jump-table
     # case in its containing function (see switch_case_targets.py),
     # so sibling cases lift in THIS rebuild instead of crashing one
