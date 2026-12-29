@@ -140,6 +140,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // keep a session marker, and on the next launch ask Android
     // why the previous process exited (getHistoricalProcessExit
     // Reasons: LOW_MEMORY / CRASH_NATIVE / SIGNALED / ...).
+    private boolean prevSessionDied;
+    private String lastExitText;
     private File crashLog() { return new File(getFilesDir(), "crash.log"); }
     private File sessionMarker() {
         return new File(getFilesDir(), "session.alive");
@@ -182,9 +184,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         } catch (IOException | RuntimeException ignored) { }
         boolean sameProcess = prevSession.startsWith(
                 "pid=" + android.os.Process.myPid() + " ");
-        if (!prevSession.isEmpty() && !sameProcess)
+        if (!prevSession.isEmpty() && !sameProcess) {
+            prevSessionDied = true;
             appendCrash("prev_session_died " + prevSession
                     + " (no clean close recorded)");
+        }
         logExitReasons();
         try (FileWriter w = new FileWriter(marker)) {
             w.write("pid=" + android.os.Process.myPid()
@@ -207,6 +211,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     am.getHistoricalProcessExitReasons(
                             getPackageName(), 0, 5)) {
                 long ts = info.getTimestamp();
+                if (lastExitText == null)
+                    lastExitText = "reason=" + info.getReason()
+                            + " status=" + info.getStatus()
+                            + " importance=" + info.getImportance()
+                            + "\nrss=" + info.getRss() / 1024 + "MB pss="
+                            + info.getPss() / 1024 + "MB"
+                            + "\ntime=" + new java.util.Date(ts)
+                            + "\ndescription=" + info.getDescription();
                 if (ts <= seen) continue;
                 newest = Math.max(newest, ts);
                 appendCrash("prev_exit reason=" + info.getReason()
@@ -223,6 +235,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         } catch (RuntimeException e) {
             appendCrash("prev_exit query_failed " + e);
         }
+    }
+
+    // Why did the previous process die? Android records this even
+    // for kills that never reach our signal handler (Android 11+).
+    // Shown as a dialog on relaunch after an unclean close, so the
+    // reason (LOW_MEMORY kill vs native crash vs user) is visible
+    // on screen, not only in crash.log.
+    private void showLastExit() {
+        if (!prevSessionDied || lastExitText == null) return;
+        Log.i(TAG, "[last-exit] " + lastExitText);
+        appendCrash("last_exit_dialog " + lastExitText.replace('\n', ' '));
+        new AlertDialog.Builder(this).setTitle("Last exit")
+                .setMessage(lastExitText)
+                .setPositiveButton("OK", null).show();
     }
 
     private void markCleanClose(String reason) {
@@ -305,6 +331,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         logButton = buildLogButton(); root.addView(logButton);
         setContentView(root);
         surfaceView.requestFocus();
+        showLastExit();
     }
 
     @Override protected void onStart() { super.onStart(); lifecycle("onStart"); }
