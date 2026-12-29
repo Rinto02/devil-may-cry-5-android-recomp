@@ -26,13 +26,14 @@ void recomp_dump_dispatch_ring(void) __attribute__((weak));
 }
 
 namespace {
-const int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
-struct sigaction g_old[5];
+const int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT,
+                        SIGTRAP, SIGSYS};
+struct sigaction g_old[7];
 
 /* Record where it died, then hand the signal back to the previous
  * handler (ART / debuggerd) so Android still writes its tombstone. */
 void on_fault(int sig, siginfo_t *si, void *uc) {
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 7; i++)
         if (kSignals[i] == sig) sigaction(sig, &g_old[i], nullptr);
     // tid + host pc/lr: which thread died and whether the fault is
     // in lifted guest code, the runtime, or DXVK (2026-12-28 crash
@@ -46,14 +47,19 @@ void on_fault(int sig, siginfo_t *si, void *uc) {
 #endif
     char line[256];
     int n = snprintf(line, sizeof line,
-        "checkpoint app_fault sig=%d addr=%p tid=%ld pc=0x%llx "
+        "checkpoint app_fault sig=%d code=%d addr=%p tid=%ld pc=0x%llx "
         "lr=0x%llx last_dispatch=#%lu target=0x%llx\n",
-        sig, si ? si->si_addr : nullptr,
+        sig, si ? si->si_code : 0, si ? si->si_addr : nullptr,
         (long)syscall(SYS_gettid), pc, lr,
         recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0,
         recomp_last_dispatch ? (unsigned long long)recomp_last_dispatch() : 0);
-    if (n > 0) { ssize_t w = write(2, line, (size_t)n); (void)w; }
+    if (n > 0) { ssize_t w = write(2, line, (size_t)n); (void)w; fsync(2); }
     if (recomp_dump_dispatch_ring) recomp_dump_dispatch_ring();
+    fsync(2);
+    // Abort/trap/sys returning would silently continue execution;
+    // synchronous faults re-fault into the restored handler.
+    if (sig == SIGABRT || sig == SIGTRAP || sig == SIGSYS)
+        raise(sig);
 }
 
 struct Run { void *fn; void *cpu; int ret; };
@@ -96,7 +102,7 @@ int dmc5_app_run(const Dmc5AppParams *p) {
     sa.sa_sigaction = on_fault;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
-    for (int i = 0; i < 5; i++) sigaction(kSignals[i], &sa, &g_old[i]);
+    for (int i = 0; i < 7; i++) sigaction(kSignals[i], &sa, &g_old[i]);
 
     Dl_info info;
     void *self = dladdr((void *)dmc5_app_run, &info) && info.dli_fname

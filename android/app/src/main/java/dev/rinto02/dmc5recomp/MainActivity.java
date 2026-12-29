@@ -1,6 +1,11 @@
 package dev.rinto02.dmc5recomp;
 
+import android.app.ActivityManager;
 import android.app.AlertDialog;
+import android.app.ApplicationExitInfo;
+import java.io.FileWriter;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.os.Environment;
@@ -126,14 +131,115 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     };
 
+
+    // ---- Crash logger (2026-12-29: app closed, exported log had
+    // no fault line). Lifecycle/restart exits went only to logcat,
+    // Java crashes had no handler, and a SIGKILL (low-memory) can
+    // never write anything itself. So: append every lifecycle /
+    // close / Java crash to crash.log (never truncated, fsynced),
+    // keep a session marker, and on the next launch ask Android
+    // why the previous process exited (getHistoricalProcessExit
+    // Reasons: LOW_MEMORY / CRASH_NATIVE / SIGNALED / ...).
+    private File crashLog() { return new File(getFilesDir(), "crash.log"); }
+    private File sessionMarker() {
+        return new File(getFilesDir(), "session.alive");
+    }
+
+    private synchronized void appendCrash(String line) {
+        String stamped = "checkpoint " + line + " t="
+                + System.currentTimeMillis() + " pid="
+                + android.os.Process.myPid() + "\n";
+        for (File f : new File[]{crashLog(), runLog()}) {
+            try (FileOutputStream out = new FileOutputStream(f, true)) {
+                out.write(stamped.getBytes(StandardCharsets.UTF_8));
+                out.getFD().sync();
+            } catch (IOException | RuntimeException ignored) { }
+        }
+        Log.i(TAG, "[crash-log] " + line);
+    }
+
+    private void installCrashLogger() {
+        Thread.UncaughtExceptionHandler prev =
+                Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, err) -> {
+            StringWriter sw = new StringWriter();
+            err.printStackTrace(new PrintWriter(sw));
+            appendCrash("java_crash thread=" + thread.getName()
+                    + " error=" + err + "\n" + sw);
+            if (prev != null) prev.uncaughtException(thread, err);
+            else { android.os.Process.killProcess(
+                    android.os.Process.myPid()); System.exit(10); }
+        });
+        // Previous session: marker left behind = process died
+        // without a clean finish (crash, SIGKILL, force-stop).
+        File marker = sessionMarker();
+        String prevSession = "";
+        try (FileInputStream in = new FileInputStream(marker)) {
+            byte[] buf = new byte[128];
+            int n = in.read(buf);
+            if (n > 0) prevSession = new String(buf, 0, n,
+                    StandardCharsets.UTF_8).trim();
+        } catch (IOException | RuntimeException ignored) { }
+        boolean sameProcess = prevSession.startsWith(
+                "pid=" + android.os.Process.myPid() + " ");
+        if (!prevSession.isEmpty() && !sameProcess)
+            appendCrash("prev_session_died " + prevSession
+                    + " (no clean close recorded)");
+        logExitReasons();
+        try (FileWriter w = new FileWriter(marker)) {
+            w.write("pid=" + android.os.Process.myPid()
+                    + " started=" + System.currentTimeMillis() + "\n");
+        } catch (IOException | RuntimeException ignored) { }
+        appendCrash("session_start sdk=" + Build.VERSION.SDK_INT
+                + " device=" + Build.MANUFACTURER + " " + Build.MODEL);
+    }
+
+    private void logExitReasons() {
+        if (Build.VERSION.SDK_INT < 30) return;
+        try {
+            ActivityManager am = (ActivityManager)
+                    getSystemService(ACTIVITY_SERVICE);
+            if (am == null) return;
+            long seen = getSharedPreferences("dmc5", MODE_PRIVATE)
+                    .getLong("last_exit_ts", 0);
+            long newest = seen;
+            for (ApplicationExitInfo info :
+                    am.getHistoricalProcessExitReasons(
+                            getPackageName(), 0, 5)) {
+                long ts = info.getTimestamp();
+                if (ts <= seen) continue;
+                newest = Math.max(newest, ts);
+                appendCrash("prev_exit reason=" + info.getReason()
+                        + " status=" + info.getStatus()
+                        + " pid=" + info.getPid()
+                        + " importance=" + info.getImportance()
+                        + " pss_kb=" + info.getPss()
+                        + " rss_kb=" + info.getRss()
+                        + " ts=" + ts
+                        + " desc=" + info.getDescription());
+            }
+            getSharedPreferences("dmc5", MODE_PRIVATE).edit()
+                    .putLong("last_exit_ts", newest).apply();
+        } catch (RuntimeException e) {
+            appendCrash("prev_exit query_failed " + e);
+        }
+    }
+
+    private void markCleanClose(String reason) {
+        appendCrash("app_close reason=" + reason);
+        sessionMarker().delete();
+    }
+
     private void lifecycle(String event) {
         Log.i(TAG, "[shell-v1] lifecycle " + event);
+        appendCrash("lifecycle " + event);
         if (nativeLoaded) nativeLifecycle(event);
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        installCrashLogger();
         lifecycle("onCreate sdk=" + Build.VERSION.SDK_INT
                 + " device=" + Build.MANUFACTURER + " " + Build.MODEL
                 + " abi=" + Build.SUPPORTED_ABIS[0]);
@@ -217,12 +323,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         lifecycle("onPause");
         if (nativeLoaded) nativePause();
         handler.removeCallbacks(statusTick);
+        lastMirrorAt = 0; mirrorLogMaybe();
         super.onPause();
     }
 
     @Override protected void onStop() { lifecycle("onStop"); super.onStop(); }
     @Override protected void onDestroy() {
-        lifecycle("onDestroy");
+        lifecycle("onDestroy finishing=" + isFinishing());
+        if (isFinishing()) markCleanClose("onDestroy_finishing");
         if (inputManager != null)
             inputManager.unregisterInputDeviceListener(deviceListener);
         super.onDestroy();
@@ -274,6 +382,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         | Intent.FLAG_ACTIVITY_CLEAR_TASK);
                 startActivity(i);
             }
+            markCleanClose("surface_restart");
             finish();
             Runtime.getRuntime().exit(0);
         }
@@ -567,7 +676,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (line.contains("dxvk_bridge Present count="))
                 bridgePresents = fieldValue(line, "count");
             if (line.contains("checkpoint")) lastCheckpoint = line;
-            if (line.contains("app_fault") || line.contains("guest_exit")
+            if (line.contains("app_fault") || line.contains("app_crash")
+                    || line.contains("java_crash")
+                    || line.contains("prev_session_died")
+                    || line.contains("prev_exit")
+                    || line.contains("guest_exit")
                     || line.contains("apptest RESULT")
                     || line.contains("unresolved")
                     || line.contains("FATAL"))
@@ -628,6 +741,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 copyFile(src, tmp);
                 if (tmp.renameTo(dst)) lastMirrorSize = size;
                 else tmp.delete();
+                File crash = crashLog();
+                if (crash.isFile()) copyFile(crash, new File(
+                        dst.getParentFile(), "crash.log"));
+                File prevLog = new File(runLog().getAbsolutePath()
+                        + ".prev");
+                if (prevLog.isFile()) copyFile(prevLog, new File(
+                        dst.getParentFile(), "run.log.prev"));
             } catch (IOException | RuntimeException e) {
                 Log.i(TAG, "[app-lib] log mirror: " + e);
             } finally {
@@ -674,7 +794,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // access is granted.
     private void showRunLog() {
         File f = runLog();
-        String text = f.isFile() ? readTail(f, 65536)
+        String text = (f.isFile() ? readTail(f, 65536) : "")
+                + "\n--- crash.log ---\n"
+                + (crashLog().isFile() ? readTail(crashLog(), 16384) : "(none)")
                 : "(no run log yet: Load libs, then Run test or START)";
         if (text.isEmpty()) text = "(run log is empty)";
         final String shown = text;

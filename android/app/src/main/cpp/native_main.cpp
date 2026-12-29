@@ -39,6 +39,11 @@
 #include <filesystem>
 #include <fstream>
 #include <vector>
+#include <csignal>
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
 
 #include "dmc5rt/audio.h"
 #include "dmc5rt/com_bridge.h"
@@ -93,6 +98,67 @@ std::atomic<uint32_t> g_touch_buttons{0};
 // A player-built library (tools/build_app_lib.sh) runs once per process.
 std::atomic<bool> g_app_started{false};
 std::atomic<bool> g_surface_lost_after_start{false};
+
+// ---- Crash logger (2026-12-29: app closed, exported log had no
+// fault line). The game library installs its own handler only
+// after START and writes app_fault to run.log; a crash in the
+// shell/DXVK/Java side, before START, or after the log mirror
+// went stale left NO record. This handler is installed at
+// nativeInit, appends to crash.log (never truncated) with a raw
+// write+fsync, then restores the previous handler and re-raises
+// so ART/debuggerd still get the crash. The game lib saves this
+// handler as its "old" one, so both lines land.
+int g_crash_fd = -1;
+const int kCrashSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE,
+                             SIGABRT, SIGTRAP, SIGSYS};
+struct sigaction g_crash_old[7];
+void on_shell_fault(int sig, siginfo_t* si, void* uc) {
+  struct sigaction old {};
+  for (int i = 0; i < 7; i++)
+    if (kCrashSignals[i] == sig) { old = g_crash_old[i];
+      sigaction(sig, &old, nullptr); }
+  unsigned long long pc = 0, lr = 0;
+#if defined(__aarch64__)
+  if (uc) { auto* m = &static_cast<ucontext_t*>(uc)->uc_mcontext;
+            pc = m->pc; lr = m->regs[30]; }
+#endif
+  char line[320];
+  int n = std::snprintf(line, sizeof line,
+      "checkpoint app_crash sig=%d code=%d addr=%p tid=%ld "
+      "pc=0x%llx lr=0x%llx app_started=%d\n",
+      sig, si ? si->si_code : 0, si ? si->si_addr : nullptr,
+      (long)syscall(SYS_gettid), pc, lr,
+      g_app_started.load() ? 1 : 0);
+  if (n > 0) {
+    if (g_crash_fd >= 0) { ssize_t w = write(g_crash_fd, line, n);
+                           (void)w; fsync(g_crash_fd); }
+    ssize_t w = write(2, line, (size_t)n); (void)w;
+  }
+  // Synchronous faults re-fault on return into the restored
+  // handler; abort/trap/sys would silently continue, so re-raise.
+  if (sig == SIGABRT || sig == SIGTRAP || sig == SIGSYS)
+    raise(sig);
+}
+void install_crash_logger(const std::string& files_dir) {
+  static std::once_flag once;
+  std::call_once(once, [&] {
+    std::string path = files_dir + "/crash.log";
+    g_crash_fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    struct sigaction sa = {};
+    sa.sa_sigaction = on_shell_fault;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    for (int i = 0; i < 7; i++)
+      sigaction(kCrashSignals[i], &sa, &g_crash_old[i]);
+    std::atexit([] {
+      static const char m[] = "checkpoint app_close reason=atexit\n";
+      if (g_crash_fd >= 0) { ssize_t w = write(g_crash_fd, m, sizeof(m) - 1);
+                             (void)w; fsync(g_crash_fd); }
+    });
+    shell_log("[crash-log] installed fd=" +
+              std::to_string(g_crash_fd) + " path=" + path);
+  });
+}
 
 struct Renderer {
   VkInstance instance = VK_NULL_HANDLE;
@@ -555,6 +621,7 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeInit(JNIEnv* env, jobject,
   g_lib_dir = read(lib_dir);
   g_files_dir = read(files_dir);
   g_dxvk_mode = (int)dxvk_mode;
+  install_crash_logger(g_files_dir);
   shell_log(fmt("[dxvk-shell-v1] init mode=%d lib_dir=%s files_dir=%s "
                 "libs_present=%d",
                 g_dxvk_mode, g_lib_dir.c_str(), g_files_dir.c_str(),
@@ -681,6 +748,7 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeRunApp(
     Dmc5AppParams p = {DMC5_APP_ABI, window, dxvk.c_str(), files.c_str(),
                        game.empty() ? nullptr : game.c_str(), log.c_str()};
     int rc = run(&p);
+    std::fprintf(stderr, "checkpoint app_close reason=library_finished rc=%d\n", rc); std::fflush(stderr);
     set_status(fmt("library finished rc=%d (LOG top-right)", rc));
   }).detach();
   set_status("library running (LOG top-right)");

@@ -12,11 +12,16 @@
 static inline int app_prepare(const Dmc5AppParams *p) {
     if (!p || p->abi != DMC5_APP_ABI || !p->files_dir || !p->dxvk_dir) return -1;
     if (p->log_path) {
+        // Keep the previous run: truncating in place destroyed the
+        // crash log when the app was reopened and START pressed
+        // again before exporting (2026-12-29 app-closed report).
+        std::string prev = std::string(p->log_path) + ".prev";
+        rename(p->log_path, prev.c_str());
         int fd = open(p->log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (fd >= 0) {
             dup2(fd, 1); dup2(fd, 2); close(fd);
             setvbuf(stdout, nullptr, _IOLBF, 0);
-            setvbuf(stderr, nullptr, _IOLBF, 0);
+            setvbuf(stderr, nullptr, _IONBF, 0);
         }
     }
     fprintf(stderr,
