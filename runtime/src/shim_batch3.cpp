@@ -20,6 +20,8 @@
 #include <memory>
 #include <mutex>
 #include <condition_variable>
+#include <set>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -1149,12 +1151,13 @@ void s_lstrcmpi_a(GuestCtx& c) {
   int r = a.compare(b);
   c.gpr[RAX] = (uint64_t)(int64_t)(r < 0 ? -1 : r > 0 ? 1 : 0);
 }
+void guest_msg(const char* src, const std::string& text);
 void s_output_debug_string_a(GuestCtx& c) {
-  DMC5RT_LOG("guest", read_narrow(c, c.gpr[RCX], 1024).c_str());
+  guest_msg("debug", read_narrow(c, c.gpr[RCX], 1024));
   c.gpr[RAX] = 0;
 }
 void s_output_debug_string_w(GuestCtx& c) {
-  DMC5RT_LOG("guest", wide_to_utf8(read_wide(c, c.gpr[RCX], 1024)).c_str());
+  guest_msg("debug", wide_to_utf8(read_wide(c, c.gpr[RCX], 1024)));
   c.gpr[RAX] = 0;
 }
 void s_debug_break(GuestCtx& c) {
@@ -2627,6 +2630,31 @@ bool printf_log_on(std::atomic<uint64_t>& seq, uint64_t& n) {
   n = seq.fetch_add(1) + 1;
   return n <= 8 || (n % 65536) == 0;
 }
+// The engine's own messages. DMC5RT_LOG goes to logcat on Android, which
+// the exported log does not contain, so these were never seen. Each new
+// text is printed once; capped, so a hot format loop cannot flood.
+void guest_msg(const char* src, const std::string& text) {
+  static std::mutex m;
+  static std::set<size_t> seen;
+  static int plain = 0, alarming = 0;
+  if (text.size() < 4) return;
+  std::string low = text.substr(0, 600);
+  for (auto& ch : low) ch = (char)std::tolower((uint8_t)ch);
+  const bool bad = low.find("error") != std::string::npos ||
+                   low.find("fail") != std::string::npos ||
+                   low.find("warn") != std::string::npos ||
+                   low.find("assert") != std::string::npos;
+  std::lock_guard<std::mutex> l(m);
+  if (!seen.insert(std::hash<std::string>{}(low)).second) return;
+  if (bad ? alarming >= 200 : (plain >= 300 || text.size() < 24)) {
+    seen.erase(std::hash<std::string>{}(low));
+    return;
+  }
+  (bad ? alarming : plain)++;
+  std::string line = text.substr(0, 600);
+  for (auto& ch : line) if (ch == '\n' || ch == '\r') ch = ' ';
+  std::fprintf(stderr, "checkpoint guest_msg src=%s %s\n", src, line.c_str());
+}
 void s_stdio_vsprintf(GuestCtx& c) {  // (buffer, format, va) via options arg
   // __stdio_common_vsprintf(options, buffer, count, format, locale, va)
   std::string fmt = read_narrow(c, c.gpr[9]);
@@ -2639,6 +2667,7 @@ void s_stdio_vsprintf(GuestCtx& c) {  // (buffer, format, va) via options arg
                  "checkpoint printf fn=vsprintf seq=%llu count=%llu out=%zu buf=0x%llx\n",
                  (unsigned long long)log_n, (unsigned long long)count,
                  out.size(), (unsigned long long)c.gpr[RDX]);
+  guest_msg("sprintf", out);
   if (c.gpr[RDX] && count) {
     size_t n = std::min<size_t>(out.size(), count - 1);
     write_narrow(c, c.gpr[RDX], out.substr(0, n));
@@ -2648,6 +2677,7 @@ void s_stdio_vsprintf(GuestCtx& c) {  // (buffer, format, va) via options arg
 void s_stdio_vswprintf(GuestCtx& c) {
   std::string fmt = wide_to_utf8(read_wide(c, c.gpr[9]));
   std::string out = format_core(c, fmt, stack_arg(c, 1), true);
+  guest_msg("swprintf", out);
   std::u16string w = utf8_to_wide(out);
   uint64_t count = c.gpr[8];
   static std::atomic<uint64_t> log_seq{0};
@@ -2671,7 +2701,7 @@ void s_stdio_vfprintf(GuestCtx& c) {
   if (o && o->f) {
     std::fwrite(out.data(), 1, out.size(), o->f);
     std::fflush(o->f);
-  } else DMC5RT_LOG("guest", out.c_str());
+  } else guest_msg("fprintf", out);
   c.gpr[RAX] = out.size();
 }
 void s_stdio_vswscanf(GuestCtx& c) {
