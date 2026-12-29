@@ -4,13 +4,14 @@
 #   ANDROID_NDK=/path build_dxvk.sh android <outdir>
 set -euo pipefail
 MODE=$1; OUT=$(mkdir -p "$2" && cd "$2" && pwd); HERE=$(cd "$(dirname "$0")" && pwd)
-DXVK_REV=104cf5c72298db77b12e86bb5159b1b6c077c1dc
+DXVK_REPO=https://github.com/zeyadadev/DXVK-Sarek
+DXVK_REV=b6653094a2b8f3b824ffcf8f50aaa3b3da41263b
 SDL_TAG=release-3.2.0
 WORK=$OUT/work; mkdir -p "$WORK/pc"
 
 if [ ! -d "$WORK/dxvk" ]; then
   git init -q "$WORK/dxvk"
-  git -C "$WORK/dxvk" fetch -q --depth 1 https://github.com/doitsujin/dxvk "$DXVK_REV"
+  git -C "$WORK/dxvk" fetch -q --depth 1 $DXVK_REPO "$DXVK_REV"
   git -C "$WORK/dxvk" checkout -q FETCH_HEAD
   git -C "$WORK/dxvk" submodule update -q --init --recursive --depth 1
   # APKs only package unversioned lib*.so names.
