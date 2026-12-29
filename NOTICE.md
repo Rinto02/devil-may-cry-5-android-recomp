@@ -43,3 +43,16 @@ MIT License text (PocketKiln):
   from upstream dxvk-native; credit to Philip Rebohle and
   contributors. See the upstream repository for the full licence
   text.
+
+## libadrenotools + linkernsbypass (BSD-2-Clause)
+
+- Project: https://github.com/bylaws/libadrenotools
+- Licence: BSD 2-Clause, Copyright (c) 2021, Billy Laws.
+  Vendored under `third_party/libadrenotools/` (with its
+  `lib/linkernsbypass`, same licence) to load a user-picked
+  custom Turnip Vulkan driver rootless; stock driver is the
+  fallback. Full licence text in
+  `third_party/libadrenotools/LICENSE`.
+- The Turnip driver itself is NOT bundled: the user picks their
+  own driver zip in the app (Mesa, MIT, credit to Mesa/The412Banner
+  A8xx builds).

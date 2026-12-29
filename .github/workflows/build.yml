@@ -146,7 +146,7 @@ jobs:
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs \
             app/build/outputs/apk/release/*.apk | head -5
           unzip -l app/build/outputs/apk/release/*.apk > "$RUNNER_TEMP/apk.txt"
-          for lib in libdxvk_d3d11.so libdxvk_dxgi.so libSDL3.so libdmc5recomp_shell.so; do
+          for lib in libdxvk_d3d11.so libdxvk_dxgi.so libSDL3.so libdmc5recomp_shell.so libmain_hook.so libhook_impl.so; do
             grep "lib/arm64-v8a/$lib" "$RUNNER_TEMP/apk.txt" || { echo "FAIL APK missing $lib"; exit 1; }
           done
           echo "signed=true" >> "$GITHUB_OUTPUT"

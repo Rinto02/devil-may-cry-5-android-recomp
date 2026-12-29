@@ -53,6 +53,8 @@
 #include "dmc5rt/save.h"
 #include "dmc5rt/log.h"
 #include "dmc5rt/vulkan_clear.h"
+#include <adrenotools/driver.h>
+#include <adrenotools/priv.h>
 
 namespace {
 using namespace dmc5rt;
@@ -96,7 +98,92 @@ ANativeWindow* g_dxvk_window = nullptr;  // owned here in DXVK mode
 std::string g_private_dir;          // app-private files dir (saves/prepare)
 std::atomic<uint32_t> g_touch_buttons{0};
 // A player-built library (tools/build_app_lib.sh) runs once per process.
+
 std::atomic<bool> g_app_started{false};
+// ---- Custom GPU driver (Turnip) loader, 2026-12-30 black screen:
+// stock Adreno 825 driver fails 17 DXVK pipeline compiles (-13,
+// B10G11R11 HDR), bb_pixel nonzero=0 on DXVK 3.2.1 and Sarek
+// 3.0.2 alike. libadrenotools (BSD-2, bylaws) loads a user-picked
+// Turnip zip rootless; its vkGetInstanceProcAddr is handed to DXVK
+// via DMC5RT_VK_GIPA env (same process, game-lib runtime copy
+// reads it in load_backend and calls the DXVK setter export).
+// Any failure = loud stock fallback, never silent.
+void* g_gpu_driver_handle = nullptr;
+std::string g_gpu_driver_summary = "System (stock)";
+bool probe_gpu_driver(void* gipa_raw, std::string& device_name,
+                      std::string& driver_info) {
+  auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(gipa_raw);
+  if (!gipa) return false;
+  auto create = reinterpret_cast<PFN_vkCreateInstance>(
+      gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+  if (!create) return false;
+  VkApplicationInfo app{};
+  app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+  app.apiVersion = VK_API_VERSION_1_1;
+  VkInstanceCreateInfo ici{};
+  ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+  ici.pApplicationInfo = &app;
+  VkInstance inst = VK_NULL_HANDLE;
+  if (create(&ici, nullptr, &inst) != VK_SUCCESS || !inst) return false;
+  auto enum_devs = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+      gipa(inst, "vkEnumeratePhysicalDevices"));
+  auto props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+      gipa(inst, "vkGetPhysicalDeviceProperties2"));
+  auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(
+      gipa(inst, "vkDestroyInstance"));
+  bool ok = false;
+  uint32_t count = 1;
+  VkPhysicalDevice dev = VK_NULL_HANDLE;
+  if (enum_devs && props2 &&
+      enum_devs(inst, &count, &dev) == VK_SUCCESS && count > 0 && dev) {
+    VkPhysicalDeviceDriverProperties drv{};
+    drv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    VkPhysicalDeviceProperties2 props{};
+    props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props.pNext = &drv;
+    props2(dev, &props);
+    device_name = props.properties.deviceName;
+    driver_info = std::string(drv.driverName) + " " + drv.driverInfo;
+    ok = !device_name.empty();
+  }
+  if (destroy) destroy(inst, nullptr);
+  return ok;
+}
+std::string set_gpu_driver(const std::string& mode, const std::string& dir,
+                           const std::string& lib, const std::string& name) {
+  if (g_app_started.load())
+    return "FAIL driver change needs app restart (game already started)";
+  unsetenv("DMC5RT_VK_GIPA");
+  if (mode != "custom") {
+    g_gpu_driver_summary = "System (stock)";
+    shell_log("checkpoint gpu_driver mode=system fallback=stock");
+    return "GPU driver: System (stock). START when ready.";
+  }
+  void* h = adrenotools_open_libvulkan(
+      RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, g_files_dir.c_str(),
+      g_lib_dir.c_str(), dir.c_str(), lib.c_str(), nullptr, nullptr);
+  void* gipa = h ? dlsym(h, "vkGetInstanceProcAddr") : nullptr;
+  std::string device, driver;
+  if (!gipa || !probe_gpu_driver(gipa, device, driver)) {
+    shell_log(fmt("checkpoint gpu_driver mode=custom FAIL name=%s dir=%s "
+                  "lib=%s handle=%p gipa=%p fallback=stock",
+                  name.c_str(), dir.c_str(), lib.c_str(), h, gipa));
+    g_gpu_driver_summary = "System fallback (custom load failed: " + name + ")";
+    return "GPU driver FAIL: " + name +
+           " did not load/probe; stock fallback. Log has gpu_driver line.";
+  }
+  g_gpu_driver_handle = h;  // keep for process life
+  char ptr[32];
+  std::snprintf(ptr, sizeof(ptr), "%p", gipa);
+  setenv("DMC5RT_VK_GIPA", ptr, 1);
+  setenv("DMC5RT_GPU_DRIVER", name.c_str(), 1);
+  g_gpu_driver_summary = name + " / " + device + " / " + driver;
+  shell_log(fmt("checkpoint gpu_driver mode=custom ok=1 name=%s lib=%s "
+                "device=%s driver=%s gipa=%s",
+                name.c_str(), lib.c_str(), device.c_str(),
+                driver.c_str(), ptr));
+  return "GPU driver: " + g_gpu_driver_summary + ". START when ready.";
+}
 std::atomic<bool> g_surface_lost_after_start{false};
 
 // ---- Crash logger (2026-12-29: app closed, exported log had no
@@ -626,6 +713,24 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeInit(JNIEnv* env, jobject,
                 "libs_present=%d",
                 g_dxvk_mode, g_lib_dir.c_str(), g_files_dir.c_str(),
                 dxvk_libs_present(g_lib_dir.c_str()) ? 1 : 0));
+}
+
+
+JNIEXPORT jstring JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeSetGpuDriver(
+    JNIEnv* env, jobject, jstring mode, jstring dir, jstring lib,
+    jstring name) {
+  auto read = [&](jstring v) {
+    if (!v) return std::string();
+    const char* t = env->GetStringUTFChars(v, nullptr);
+    std::string out = t ? t : "";
+    if (t) env->ReleaseStringUTFChars(v, t);
+    return out;
+  };
+  std::string result = set_gpu_driver(read(mode), read(dir), read(lib),
+                                      read(name));
+  set_status(result);
+  return env->NewStringUTF(result.c_str());
 }
 
 JNIEXPORT void JNICALL

@@ -3103,6 +3103,32 @@ const Backend* load_backend() {
         dir ? dir : "(unset)", err ? err : "?");
     return nullptr;
   }
+  // Custom GPU driver (Turnip via libadrenotools in the shell):
+  // DMC5RT_VK_GIPA holds the proven vkGetInstanceProcAddr pointer
+  // (same process). Hand it to BOTH DXVK libs before any device
+  // creation; absent env = stock driver, unchanged. Setter
+  // missing with env set = loud fail in log, stock would silently
+  // black-screen again.
+  if (const char* gipa_env = std::getenv("DMC5RT_VK_GIPA");
+      gipa_env && *gipa_env) {
+    void* gipa = reinterpret_cast<void*>(
+        std::strtoull(gipa_env, nullptr, 0));
+    using Setter = void (*)(void*);
+    auto set_dxgi = reinterpret_cast<Setter>(
+        dlsym(dxgi, "dmc5rt_dxvk_set_instance_proc_addr"));
+    auto set_d3d = reinterpret_cast<Setter>(
+        dlsym(d3d, "dmc5rt_dxvk_set_instance_proc_addr"));
+    if (set_dxgi) set_dxgi(gipa);
+    if (set_d3d) set_d3d(gipa);
+    const char* drv = std::getenv("DMC5RT_GPU_DRIVER");
+    std::fprintf(stderr,
+        "checkpoint gpu_driver_dxvk name=%s gipa=%p setter_dxgi=%d "
+        "setter_d3d11=%d%s\n",
+        drv ? drv : "custom", gipa, set_dxgi ? 1 : 0, set_d3d ? 1 : 0,
+        (set_dxgi && set_d3d) ? "" : " FAIL setter missing, stock path");
+  } else {
+    std::fprintf(stderr, "checkpoint gpu_driver_dxvk name=stock gipa=none\n");
+  }
   g_backend.create_device = dlsym(d3d, "D3D11CreateDevice");
   g_backend.create_device_and_swapchain =
       dlsym(d3d, "D3D11CreateDeviceAndSwapChain");

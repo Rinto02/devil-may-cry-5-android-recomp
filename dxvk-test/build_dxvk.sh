@@ -62,6 +62,38 @@ if "dmc5rt-suboptimal" not in s:
     open(p, "w").write(s)
 print("dxvk presenter suboptimal patch ok")
 PY
+# Custom GPU driver (Turnip): DXVK loader only dlopens system
+# libvulkan.so, which on stock Adreno 825 fails 17 pipeline
+# compiles (-13) and black-screens DMC5. Export a setter so the
+# shell (libadrenotools) can hand DXVK the custom driver's
+# vkGetInstanceProcAddr before device creation. Zlib DXVK, patch ours.
+python3 - "$WORK/dxvk/src/vulkan/vulkan_loader.cpp" <<'PYEOF'
+import sys
+p = sys.argv[1]; s = open(p).read()
+if "dmc5rt_dxvk_set_instance_proc_addr" not in s:
+    a = "namespace dxvk::vk {"
+    b = """namespace dxvk::vk {
+
+  static PFN_vkGetInstanceProcAddr g_dmc5rt_gipa_override = nullptr;
+"""
+    assert a in s; s = s.replace(a, b, 1)
+    a = """  static std::pair<HMODULE, PFN_vkGetInstanceProcAddr> loadVulkanLibrary() {"""
+    b = """  static std::pair<HMODULE, PFN_vkGetInstanceProcAddr> loadVulkanLibrary() {
+    if (g_dmc5rt_gipa_override) {
+      Logger::info("Vulkan: using dmc5rt custom-driver vkGetInstanceProcAddr");
+      return std::make_pair(nullptr, g_dmc5rt_gipa_override);
+    }"""
+    assert a in s; s = s.replace(a, b, 1)
+    s += """
+extern "C" __attribute__((visibility("default")))
+void dmc5rt_dxvk_set_instance_proc_addr(void* entry) {
+  dxvk::vk::g_dmc5rt_gipa_override =
+    reinterpret_cast<PFN_vkGetInstanceProcAddr>(entry);
+}
+"""
+    open(p, "w").write(s)
+print("dxvk custom-driver gipa patch ok")
+PYEOF
 # SDL3 headers only: the library itself is replaced by shim/sdl3_shim.c.
 [ -d "$WORK/SDL" ] || git clone -q --depth 1 -b "$SDL_TAG" https://github.com/libsdl-org/SDL "$WORK/SDL"
 cat > "$WORK/pc/sdl3.pc" <<PC
@@ -103,4 +135,8 @@ ninja -C "$WORK/build"
   -Wl,-soname,libSDL3.so "$HERE/shim/sdl3_shim.c" -o "$OUT/libSDL3.so" $SHIM_LIBS
 cp -L "$WORK/build/src/d3d11/libdxvk_d3d11.so" "$OUT/libdxvk_d3d11.so"
 cp -L "$WORK/build/src/dxgi/libdxvk_dxgi.so" "$OUT/libdxvk_dxgi.so"
+for lib in libdxvk_d3d11.so libdxvk_dxgi.so; do
+  nm -D "$OUT/$lib" 2>/dev/null | grep -q dmc5rt_dxvk_set_instance_proc_addr \
+    || { echo "FAIL $lib missing dmc5rt_dxvk_set_instance_proc_addr"; exit 1; }
+done
 echo "built: $(ls "$OUT"/*.so | xargs -n1 basename | tr '\n' ' ')"

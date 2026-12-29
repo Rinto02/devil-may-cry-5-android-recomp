@@ -40,6 +40,8 @@ import java.io.OutputStream;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
@@ -69,6 +71,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     // Native entry points (android/app/src/main/cpp/native_main.cpp).
     private native void nativeInit(String libDir, String filesDir, int dxvkMode);
+    private native String nativeSetGpuDriver(String mode, String dir,
+                                             String lib, String name);
     private native void nativeSurfaceCreated(Surface surface);
     private native void nativeSurfaceChanged(int width, int height);
     private native void nativeSurfaceDestroyed();
@@ -94,6 +98,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final int REQ_IMPORT = 43;
     private static final int REQ_LIBS = 44;
     private static final int REQ_EXPORT_LOG = 45;
+    private static final int REQ_DRIVER = 46;
     // Libraries built in Termux by tools/build_app_lib.sh.
     private static final String GAME_LIB = "libdmc5game.so";
     private static final String GEN_LIB = "libdmc5gen.so"; // alias on import
@@ -282,6 +287,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             nativeInit(getApplicationInfo().nativeLibraryDir,
                     getFilesDir().getAbsolutePath(), dxvkMode);
             nativeSetPrivateDir(getFilesDir().getAbsolutePath());
+            applySavedGpuDriver();
         }
         inputManager = (InputManager) getSystemService(INPUT_SERVICE);
         if (inputManager != null) {
@@ -560,6 +566,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             startActivityForResult(i, REQ_LIBS);
         }));
         bar.addView(actionButton("Run test", () -> runLib(TEST_LIB, false)));
+        bar.addView(actionButton("Driver", this::showDriverDialog));
         bar.addView(actionButton("START", () -> runLib(GAME_LIB, true)));
         bar.addView(actionButton("Log", this::showRunLog));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
@@ -607,6 +614,118 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         showStatus("[app-lib] " + name + ": " + result
                 + " (LOG button top-right)");
+    }
+
+    // ---- Custom GPU driver (Turnip zip via libadrenotools).
+    // Stock Adreno 825 black-screens DMC5 (17 pipeline -13 fails);
+    // a user-picked Turnip A8xx zip is extracted to internal
+    // gpu_drivers/custom (dlopen from shared storage is blocked),
+    // meta.json libraryName names the .so, native probes it and
+    // hands its vkGetInstanceProcAddr to DXVK. Fail = stock.
+    private File driverDir() { return new File(getFilesDir(), "gpu_drivers/custom"); }
+
+    private void applySavedGpuDriver() {
+        if (!nativeLoaded) return;
+        android.content.SharedPreferences prefs =
+                getSharedPreferences("dmc5", MODE_PRIVATE);
+        String mode = prefs.getString("gpu_driver_mode", "system");
+        String result = nativeSetGpuDriver(mode,
+                driverDir().getAbsolutePath(),
+                prefs.getString("gpu_driver_lib", ""),
+                prefs.getString("gpu_driver_name", "Custom"));
+        appendCrash("gpu_driver_apply " + result);
+        Log.i(TAG, "[gpu-driver] " + result);
+    }
+
+    private void showDriverDialog() {
+        android.content.SharedPreferences prefs =
+                getSharedPreferences("dmc5", MODE_PRIVATE);
+        String current = "custom".equals(prefs.getString("gpu_driver_mode", "system"))
+                ? prefs.getString("gpu_driver_name", "Custom") : "System (stock)";
+        new AlertDialog.Builder(this)
+                .setTitle("GPU driver: " + current)
+                .setMessage("Stock Adreno black-screens this game. Pick a "
+                        + "Turnip A8xx driver zip (meta.json + .so), then "
+                        + "START. Changing driver after START needs an "
+                        + "app restart.")
+                .setPositiveButton("Custom zip...", (d, w) -> {
+                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    i.setType("*/*");
+                    startActivityForResult(i, REQ_DRIVER);
+                })
+                .setNeutralButton("System", (d, w) -> {
+                    prefs.edit().putString("gpu_driver_mode", "system").apply();
+                    applySavedGpuDriver();
+                    showStatus("[gpu-driver] System (stock) selected");
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void importDriverZip(Uri uri) {
+        File dir = driverDir();
+        try {
+            deleteRecursively(dir);
+            dir.mkdirs();
+            String libraryName = null, driverName = null, firstSo = null;
+            try (InputStream raw = getContentResolver().openInputStream(uri);
+                 ZipInputStream zip = new ZipInputStream(raw)) {
+                ZipEntry entry;
+                byte[] buf = new byte[1 << 16];
+                while ((entry = zip.getNextEntry()) != null) {
+                    String name = new File(entry.getName()).getName();
+                    if (entry.isDirectory() || name.isEmpty()) continue;
+                    if (name.equals("meta.json")) {
+                        java.io.ByteArrayOutputStream bos =
+                                new java.io.ByteArrayOutputStream();
+                        for (int n; (n = zip.read(buf)) > 0; ) bos.write(buf, 0, n);
+                        String meta = bos.toString("UTF-8");
+                        libraryName = jsonString(meta, "libraryName");
+                        driverName = jsonString(meta, "name");
+                        continue;
+                    }
+                    if (!name.endsWith(".so")) continue;
+                    if (firstSo == null) firstSo = name;
+                    File out = new File(dir, name);
+                    try (OutputStream os = new FileOutputStream(out)) {
+                        for (int n; (n = zip.read(buf)) > 0; ) os.write(buf, 0, n);
+                    }
+                    out.setReadable(true, false);
+                }
+            }
+            String lib = libraryName != null ? libraryName : firstSo;
+            if (lib == null || !new File(dir, lib).isFile())
+                throw new IOException("zip has no driver .so (meta.json libraryName="
+                        + libraryName + ")");
+            String name = driverName != null ? driverName : lib;
+            getSharedPreferences("dmc5", MODE_PRIVATE).edit()
+                    .putString("gpu_driver_mode", "custom")
+                    .putString("gpu_driver_lib", lib)
+                    .putString("gpu_driver_name", name)
+                    .apply();
+            handler.post(() -> {
+                applySavedGpuDriver();
+                showStatus("[gpu-driver] " + name + " selected; press START");
+            });
+        } catch (Exception e) {
+            appendCrash("gpu_driver_import FAIL " + e);
+            showStatus("[gpu-driver] import FAIL: " + e
+                    + " (stock driver still active)");
+        }
+    }
+
+    private static String jsonString(String json, String key) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\"" + key + "\"\\s*:\\s*\"([^\"]+)\"").matcher(json);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private static void deleteRecursively(File f) {
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteRecursively(k);
+        }
+        f.delete();
     }
 
     private void importLibs(List<Uri> uris) {
@@ -925,6 +1044,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 uris.add(data.getData());
             }
             new Thread(() -> importLibs(uris), "lib-import").start();
+            return;
+        }
+        if (request == REQ_DRIVER) {
+            if (result == RESULT_OK && data != null && data.getData() != null)
+                new Thread(() -> importDriverZip(data.getData()),
+                        "driver-import").start();
             return;
         }
         if (request == REQ_EXPORT_LOG) {

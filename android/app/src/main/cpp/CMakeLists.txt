@@ -9,6 +9,10 @@ get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." AB
 # Existing host/Android runtime (log, guest, shims, input, ...). Its
 # CMakeLists links `log` + `android` publicly when ANDROID is set.
 add_subdirectory("${REPO_ROOT}/runtime" "${CMAKE_CURRENT_BINARY_DIR}/dmc5rt")
+# libadrenotools (BSD-2, bylaws): rootless custom Turnip loader.
+# Hook libs (libmain_hook.so/libhook_impl.so) must land in
+# nativeLibraryDir beside the shell: useLegacyPackaging=true.
+add_subdirectory("${REPO_ROOT}/third_party/libadrenotools" "${CMAKE_CURRENT_BINARY_DIR}/adrenotools")
 
 add_library(dmc5recomp_shell SHARED
   native_main.cpp
@@ -18,4 +22,4 @@ add_library(dmc5recomp_shell SHARED
 )
 target_include_directories(dmc5recomp_shell PRIVATE "${REPO_ROOT}/runtime/include")
 # vulkan: NDK sysroot libvulkan.so (loader stub; real driver at runtime).
-target_link_libraries(dmc5recomp_shell PRIVATE dmc5rt android log vulkan)
+target_link_libraries(dmc5recomp_shell PRIVATE dmc5rt adrenotools android log vulkan)
