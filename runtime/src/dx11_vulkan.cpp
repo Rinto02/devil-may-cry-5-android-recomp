@@ -1652,7 +1652,8 @@ bool bridge_wchar_desc(GuestCtx& c, Kind kind, int slot, void* host,
 // Context hand overrides: ABI shapes the signature engine cannot
 // express. Returns true when handled.
 struct MapBacking { uint64_t guest = 0; void* host_data = nullptr;
-                    size_t bytes = 0; };
+                    size_t bytes = 0; void* staging = nullptr;
+                    void* orig = nullptr; uint32_t map_type = 0; };
 std::mutex g_map_m;
 std::map<std::pair<void*,uint32_t>, MapBacking> g_maps;
 bool bridge_context_override(GuestCtx& c, int slot, uint64_t self,
@@ -1704,10 +1705,103 @@ bool bridge_context_override(GuestCtx& c, int slot, uint64_t self,
     uint64_t ha[11] = {(uint64_t)(uintptr_t)res, c.gpr[8], c.gpr[9],
                        guest_arg(c, 3), (uint64_t)(uintptr_t)&hm};
     uint32_t hr = (uint32_t)call_host(host, slot, ha);
-    if ((int32_t)hr < 0) { c.gpr[RAX] = hr; return true; }
+    void* staging = nullptr;
+    if ((int32_t)hr < 0) {
+      // Device 2026-12-29 run_10: first Map ever, MapType=READ,
+      // DXVK E_INVALIDARG, guest FatalAppExitW mapresource --
+      // presents=3434 draw=1320, sig11_guard=0, so the resource
+      // itself is not CPU-readable (DEFAULT usage / no CPUAccess).
+      // Synthesize the staging readback the guest skipped: same
+      // desc, Usage=STAGING, BindFlags=0, CPUAccess for the map
+      // type, CopyResource, Map staging. Unmap releases staging
+      // (and copies back for write types). Logger names the
+      // original desc usage/cpu/bind so the root stays proven.
+      uint32_t cslot = field32(c, c.gpr[RDX], 212);
+      uint32_t mtype = (uint32_t)c.gpr[9];
+      static std::atomic<uint64_t> map_fb{0};
+      uint64_t n = map_fb.fetch_add(1) + 1;
+      bool log_fb = n <= 16 || n % 1000 == 0;
+      if (hr != 0x80070057u || cslot < 3 || cslot > 6 ||
+          mtype < 1 || mtype > 5) {
+        if (log_fb)
+          std::fprintf(stderr,
+              "checkpoint map_fail count=%llu res=0x%llx cslot=%u "
+              "sub=%llu type=%u flags=0x%llx hr=0x%x fallback=none\n",
+              (unsigned long long)n, (unsigned long long)c.gpr[RDX],
+              cslot, (unsigned long long)c.gpr[8], mtype,
+              (unsigned long long)guest_arg(c, 3), hr);
+        c.gpr[RAX] = hr; return true;
+      }
+      // Desc field offsets per resource type (creation slot).
+      struct Off { int usage, bind, cpu, misc; };
+      static const Off offs[4] = {{4,8,12,16},      // Buffer
+                                  {16,20,24,28},    // Texture1D
+                                  {28,32,36,40},    // Texture2D
+                                  {20,24,28,32}};   // Texture3D
+      Off o = offs[cslot - 3];
+      uint8_t desc[64] = {};
+      uint64_t gd[11] = {(uint64_t)(uintptr_t)desc};
+      call_host(res, 10, gd);  // GetDesc
+      auto rd = [&](int at) { uint32_t v; std::memcpy(&v, desc+at, 4);
+                              return v; };
+      auto wr = [&](int at, uint32_t v) { std::memcpy(desc+at, &v, 4); };
+      uint32_t usage0 = rd(o.usage), bind0 = rd(o.bind),
+               cpu0 = rd(o.cpu);
+      wr(o.usage, 3);  // D3D11_USAGE_STAGING
+      wr(o.bind, 0);
+      wr(o.cpu, mtype == 1 ? 0x20000u :
+                mtype == 3 ? 0x30000u : 0x10000u);
+      wr(o.misc, cslot == 3 ? (rd(o.misc) & 0x40u) : 0);
+      if (cslot == 5) { wr(20, 1); wr(24, 0); }  // SampleDesc 1/0
+      uint64_t owner = 0; guest_read(c, self + 16, owner);
+      void* dev = owner ? validated_host_ptr(c, owner) : nullptr;
+      bool dev_ref = false;
+      if (!dev) {  // context GetDevice (host ref, released below)
+        void* d = nullptr;
+        uint64_t ga2[11] = {(uint64_t)(uintptr_t)&d};
+        call_host(host, 3, ga2);
+        dev = d; dev_ref = d != nullptr;
+      }
+      uint32_t chr = 0x80004005u, mhr = 0;
+      if (dev) {
+        uint64_t ca[11] = {(uint64_t)(uintptr_t)desc, 0,
+                           (uint64_t)(uintptr_t)&staging};
+        chr = (uint32_t)call_host(dev, (int)cslot, ca);
+        if ((int32_t)chr >= 0 && staging) {
+          if (mtype != 4) {  // not WRITE_DISCARD: preserve contents
+            uint64_t cp[11] = {(uint64_t)(uintptr_t)staging,
+                               (uint64_t)(uintptr_t)res};
+            call_host(host, 47, cp);  // CopyResource
+          }
+          uint64_t ma[11] = {(uint64_t)(uintptr_t)staging, c.gpr[8],
+                             c.gpr[9], 0, (uint64_t)(uintptr_t)&hm};
+          mhr = (uint32_t)call_host(host, slot, ma);
+          if ((int32_t)mhr < 0) {
+            uint64_t ra[11] = {}; call_host(staging, 2, ra);
+            staging = nullptr;
+          }
+        } else staging = nullptr;
+      }
+      if (dev_ref) { uint64_t ra[11] = {}; call_host(dev, 2, ra); }
+      if (log_fb)
+        std::fprintf(stderr,
+            "checkpoint map_fallback count=%llu res=0x%llx cslot=%u "
+            "sub=%llu type=%u usage=%u bind=0x%x cpu=0x%x hr=0x%x "
+            "create_hr=0x%x map_hr=0x%x staging=%d\n",
+            (unsigned long long)n, (unsigned long long)c.gpr[RDX],
+            cslot, (unsigned long long)c.gpr[8], mtype, usage0,
+            bind0, cpu0, hr, chr, mhr, staging ? 1 : 0);
+      if (!staging) { c.gpr[RAX] = hr; return true; }
+      hr = mhr;
+    }
     uint64_t gp = 0;
     if (c.identity_mem) {
       gp = guest_untag((uint64_t)(uintptr_t)hm.pData);
+      if (staging) {
+        std::lock_guard<std::mutex> lk(g_map_m);
+        g_maps[{res, (uint32_t)c.gpr[8]}] =
+            {0, hm.pData, 0, staging, res, (uint32_t)c.gpr[9]};
+      }
     } else if (hm.pData) {
       // Flat guest memory (host test): copy into guest backing,
       // copy back on Unmap. Size from pitches (depth pitch when
@@ -1720,21 +1814,39 @@ bool bridge_context_override(GuestCtx& c, int slot, uint64_t self,
       if (!gp) { c.gpr[RAX] = kEFail; return true; }
       std::memcpy(guest_ptr(c, gp), hm.pData, bytes);
       std::lock_guard<std::mutex> lk(g_map_m);
-      g_maps[{res, (uint32_t)c.gpr[8]}] = {gp, hm.pData, bytes};
+      g_maps[{res, (uint32_t)c.gpr[8]}] =
+          {gp, hm.pData, bytes, staging, res, (uint32_t)c.gpr[9]};
     }
     guest_write(c, pm, gp);
     guest_write(c, pm + 8, hm.row);
     guest_write(c, pm + 12, hm.depth);
     c.gpr[RAX] = hr; return true;
   }
-  if (slot == 15 && !c.identity_mem) {  // Unmap copy-back (flat)
+  if (slot == 15) {  // Unmap(resource,sub)
     void* res = guest_com(c.gpr[RDX]);
-    std::lock_guard<std::mutex> lk(g_map_m);
-    auto it = g_maps.find({res, (uint32_t)c.gpr[8]});
-    if (it != g_maps.end()) {
-      std::memcpy(it->second.host_data,
-                  guest_ptr(c, it->second.guest), it->second.bytes);
-      g_maps.erase(it);
+    MapBacking mb; bool have = false;
+    {
+      std::lock_guard<std::mutex> lk(g_map_m);
+      auto it = g_maps.find({res, (uint32_t)c.gpr[8]});
+      if (it != g_maps.end()) {
+        mb = it->second; have = true; g_maps.erase(it);
+      }
+    }
+    if (have && !c.identity_mem && mb.guest && mb.host_data)
+      std::memcpy(mb.host_data, guest_ptr(c, mb.guest), mb.bytes);
+    if (have && mb.staging) {
+      // Staging fallback: Unmap staging, copy back for write
+      // types, release. Guest Unmap of the original is done.
+      *handled = true;
+      uint64_t ua[11] = {(uint64_t)(uintptr_t)mb.staging, c.gpr[8]};
+      call_host(host, slot, ua);
+      if (mb.map_type >= 2 && mb.orig) {
+        uint64_t cp[11] = {(uint64_t)(uintptr_t)mb.orig,
+                           (uint64_t)(uintptr_t)mb.staging};
+        call_host(host, 47, cp);  // CopyResource back
+      }
+      uint64_t ra[11] = {}; call_host(mb.staging, 2, ra);
+      c.gpr[RAX] = 0; return true;
     }
     // fall through to generic dispatch for the host Unmap call
     return true;

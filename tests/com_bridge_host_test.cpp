@@ -21,7 +21,7 @@ struct HostObj { void** vt; int refs; int id; };
 static void* g_vts[16][160];
 static HostObj g_factory, g_adapter, g_output, g_device, g_context,
     g_swap, g_tex, g_buf, g_rtv, g_dsv, g_uav, g_shader, g_inst,
-    g_query, g_query2;
+    g_query, g_query2, g_staging;
 static int g_draw_calls = 0, g_om_calls = 0, g_vp_calls = 0;
 static float g_vp_w = 0, g_vp_h = 0;
 static uint64_t g_last_draw_args[3] = {};
@@ -90,10 +90,26 @@ static void h_clear_dsv(void*, void*, uint32_t, float depth, uint8_t) {
 }
 static void h_set_lod(void*, void*, float lod) { g_last_lod = lod; }
 static float h_get_lod(void*, void*) { return 2.5f; }
-static uint64_t h_map(void*, void*, uint64_t, uint64_t, uint64_t,
+static bool g_map_fail_orig = false;
+static void* g_copy_dst = nullptr, *g_copy_src = nullptr;
+static int g_copy_calls = 0;
+static uint64_t h_map(void*, void* res, uint64_t, uint64_t, uint64_t,
                       void* pm) {
+  if (g_map_fail_orig && res == &g_buf) return 0x80070057u;
   struct M { void* p; uint32_t row, depth; } m{g_map_data, 64, 0};
   std::memcpy(pm, &m, sizeof m); return 0;
+}
+static uint64_t h_copy_resource(void*, void* dst, void* src) {
+  g_copy_calls++; g_copy_dst = dst; g_copy_src = src; return 0;
+}
+static uint64_t h_buf_getdesc(void*, uint32_t* d) {
+  // D3D11_BUFFER_DESC: ByteWidth,Usage,Bind,CPUAccess,Misc,Stride
+  d[0]=8192; d[1]=0; d[2]=0x8; d[3]=0; d[4]=0; d[5]=0; return 0;
+}
+static uint32_t g_staging_desc[6] = {};
+static uint64_t h_create_buffer(void*, uint32_t* desc, void*, void** pp) {
+  std::memcpy(g_staging_desc, desc, sizeof g_staging_desc);
+  g_staging.refs++; *pp = &g_staging; return 0;
 }
 static uint64_t h_marker(void*, const wchar_t* w, int64_t) {
   if (w) std::wcsncpy(g_last_marker, w, 63);
@@ -306,7 +322,7 @@ int main() {
   init_obj(g_tex,6,7); init_obj(g_buf,7,8); init_obj(g_rtv,8,9);
   init_obj(g_dsv,9,10); init_obj(g_uav,10,11); init_obj(g_shader,11,12);
   init_obj(g_inst,12,13); init_obj(g_query,13,14);
-  init_obj(g_query2,14,15);
+  init_obj(g_query2,14,15); init_obj(g_staging,15,16);
   g_vts[0][7] = (void*)&h_enum_adapters;
   g_vts[1][7] = (void*)&h_enum_outputs;
   g_vts[1][8] = g_vts[1][10] = g_vts[1][11] = g_vts[1][18] =
@@ -334,7 +350,9 @@ int main() {
   g_vts[5][11] = (void*)&h_fullscreen;
   g_vts[4][48] = (void*)&h_void_garbage;  // UpdateSubresource
   g_vts[4][50] = (void*)&h_void_garbage;  // ClearRenderTargetView
-  g_vts[4][47] = (void*)&h_void_garbage;  // CopyResource
+  g_vts[4][47] = (void*)&h_copy_resource;  // CopyResource
+  g_vts[7][10] = (void*)&h_buf_getdesc;    // buffer GetDesc
+  g_vts[3][3] = (void*)&h_create_buffer;   // device CreateBuffer
   g_vts[4][110] = (void*)&h_void_garbage; // ClearState
   g_vts[0][15] = (void*)&h_forhwnd;
   g_vts[0][24] = (void*)&h_composition;
@@ -559,6 +577,27 @@ int main() {
   CHECK(pdata && row==64 && ctx.mem[pdata]==0xAB);
   ctx.mem[pdata]=0xCD;
   CHECK(com_call(context,15,buf1,0)==0 && g_map_data[0]==0xCD);
+  // Map staging fallback (device 2026-12-29 run_10: first Map
+  // READ E_INVALIDARG -> guest FatalAppExitW mapresource,
+  // presents=3434 draw=1320): non-CPU-readable resource must
+  // read back through a synthesized STAGING copy, not exit.
+  {
+    g_map_fail_orig = true; g_map_data[0]=0x5A;
+    int copy0 = g_copy_calls, srefs = g_staging.refs;
+    std::memset(ctx.mem+G,0,32);
+    stack(0,0); stack(1,G);
+    CHECK(com_call(context,14,buf1,0,1)==0);
+    guest_read(ctx,G,pdata); guest_read(ctx,G+8,row);
+    CHECK(pdata && row==64 && ctx.mem[pdata]==0x5A);
+    CHECK(g_staging_desc[1]==3 && g_staging_desc[2]==0 &&
+          g_staging_desc[3]==0x20000u);  // STAGING/bind0/CPU READ
+    CHECK(g_copy_calls==copy0+1 && g_copy_dst==&g_staging &&
+          g_copy_src==&g_buf);
+    CHECK(com_call(context,15,buf1,0)==0);
+    CHECK(g_staging.refs==srefs);        // staging released
+    CHECK(g_copy_calls==copy0+1);        // READ: no copy-back
+    g_map_fail_orig = false;
+  }
   // CreateQuery desc/out + GetData poll loop: host query never
   // ready (S_FALSE), bridge flushes+retries, then bounded fallback
   // S_OK with type-correct data instead of polling forever.
