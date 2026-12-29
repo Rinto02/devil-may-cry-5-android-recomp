@@ -16,7 +16,7 @@ def main():
         sys.exit('usage: show_func.py ADDR [ADDR ...]')
     src = os.environ.get('LIFT_OUT', os.path.expanduser('~/dmc5-lift-local'))
     out = os.environ.get('SHOW_OUT', '/sdcard/Download/dmc5-func.txt')
-    want = {a: re.compile(r'^void\s+sub_0*%x\s*\([^;]*$' % a, re.I)
+    want = {a: re.compile(r'^[\w \t\*]*?\b(?:L|sub)_0*%x\s*\([^;]*$' % a, re.I)
             for a in addrs}
     found = []
     with open(out, 'w') as dst:
@@ -37,7 +37,7 @@ def main():
                             body = None
     for a in addrs:
         print('sub_%X: %s' % (a, 'found' if a in found else 'NOT FOUND'))
-    print('saved:', out)
+    print('saved:', out, '(%d bytes)' % os.path.getsize(out))
 
 
 if __name__ == '__main__':
