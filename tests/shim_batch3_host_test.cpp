@@ -644,9 +644,13 @@ int main() {
   uint32_t sup=0; guest_read(ctx,E,sup); CHECK(sup!=0);
   std::memset(ctx.mem+E,0xff,32);
   CHECK(com_call(device,33,0,E,32)==0); CHECK(ctx.mem[E]==1);  // THREADING TRUE
-  // Context Map slot 14 fills pData; void draw slot is no-op S_OK
+  // Context Map slot 14 fills pData; void draw slot is no-op S_OK.
+  // Map(this,res,sub,type,flags,pMapped): flags is the 5th arg
+  // (stack0), pMapped the 6th (stack1) -- device run_14 proved
+  // reading stack0 as pMapped fails every fake Map E_INVALIDARG.
   std::memset(ctx.mem+E,0,24);
-  CHECK(com_call(context,14,buffer,0,2,E)==0);
+  stack(1,E);
+  CHECK(com_call(context,14,buffer,0,2,0)==0);
   uint64_t pdata=0; guest_read(ctx,E,pdata); CHECK(pdata!=0);
   CHECK(com_call(context,13,3,0)==0);        // Draw void no-op
   CHECK(com_call(context,3,F)==0);           // context GetDevice
