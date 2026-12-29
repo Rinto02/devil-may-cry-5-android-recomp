@@ -73,7 +73,7 @@ PC
 
 MESON_ARGS=(-Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false
   -Dnative_sdl3=enabled -Dnative_sdl2=disabled -Dnative_glfw=disabled
-  -Dnative_wayland=disabled -Dnative_xcb=disabled --buildtype=release)
+  --buildtype=release)
 if [ "$MODE" = android ]; then
   TC=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
   CC=$TC/aarch64-linux-android29-clang; CXX=$TC/aarch64-linux-android29-clang++
