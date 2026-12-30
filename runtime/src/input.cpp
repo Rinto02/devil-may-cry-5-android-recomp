@@ -2,6 +2,8 @@
 #include "dmc5rt/window.h"
 #include "dmc5rt/raw_input.h"
 #include <cmath>
+#include <cstdio>
+#include <dlfcn.h>
 #include <mutex>
 
 namespace dmc5rt {
@@ -40,6 +42,18 @@ PadState pad_state() {
   out.rx = g_physical.rx != 0 ? g_physical.rx : g_touch.rx;
   out.ry = g_physical.ry != 0 ? g_physical.ry : g_touch.ry;
   return out;
+}
+PadState app_pad_state() {
+  using Fn = PadState (*)();
+  static const Fn shell = [] {
+    Fn f = nullptr;
+    if (void* h = dlopen("libdmc5recomp_shell.so", RTLD_NOW | RTLD_NOLOAD))
+      f = reinterpret_cast<Fn>(dlsym(h, "_ZN6dmc5rt9pad_stateEv"));
+    std::fprintf(stderr, "checkpoint input_bridge app_pad=%s\n",
+                 f ? "found" : "missing");
+    return f;
+  }();
+  return shell ? shell() : pad_state();
 }
 void input_set_pad_state(const PadState& state) {
   std::lock_guard<std::mutex> lock(g_input_mutex);
@@ -126,9 +140,21 @@ bool input_post_key(uint64_t hwnd, uint32_t virtual_key, bool down,
   const uint64_t repeat = repeat_count ? repeat_count : 1;
   const bool posted=post_virtual_message(hwnd, down ? WM_KEYDOWN : WM_KEYUP,
                                          virtual_key, repeat);
+  // RAWKEYBOARD MakeCode is a scan code, not the VK: Enter/Esc/arrows
+  // with VK-as-scancode read as unrelated keys to a raw-input game.
+  uint16_t make = static_cast<uint16_t>(virtual_key), flags = 0;
+  switch (virtual_key) {
+    case 0x0D: make = 0x1C; break;                 // Enter
+    case 0x1B: make = 0x01; break;                 // Esc
+    case 0x26: make = 0x48; flags = 2; break;      // Up (E0)
+    case 0x28: make = 0x50; flags = 2; break;      // Down
+    case 0x25: make = 0x4B; flags = 2; break;      // Left
+    case 0x27: make = 0x4D; flags = 2; break;      // Right
+    case 0x20: make = 0x39; break;                 // Space
+    default: break;
+  }
   raw_input_emit_keyboard(hwnd,static_cast<uint16_t>(virtual_key),
-                          static_cast<uint16_t>(virtual_key),down,
-                          static_cast<uint16_t>(repeat));
+                          make,down,static_cast<uint16_t>(repeat),flags);
   return posted;
 }
 bool input_post_pointer(uint64_t hwnd, int32_t x, int32_t y,

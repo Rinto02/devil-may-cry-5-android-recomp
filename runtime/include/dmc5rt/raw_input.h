@@ -27,7 +27,8 @@ void reset_raw_input_for_test();
 bool raw_input_set_device_present(uint32_t type, bool present);
 void raw_input_emit_keyboard(uint64_t hwnd, uint16_t virtual_key,
                              uint16_t make_code, bool down,
-                             uint16_t repeat_count);
+                             uint16_t repeat_count,
+                             uint16_t extra_flags = 0);
 void raw_input_emit_mouse(uint64_t hwnd, int32_t x, int32_t y,
                           uint16_t button_flags, uint16_t button_data,
                           uint32_t buttons);

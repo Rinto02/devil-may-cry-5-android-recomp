@@ -46,9 +46,9 @@ int main() {
   auto list=find_shim("user32.dll","GetRawInputDeviceList");assert(list);
   assert(guest_write(c,0x2200,uint32_t{0}));
   c.gpr[RCX]=0;c.gpr[RDX]=0x2200;c.gpr[8]=16;list(c);
-  assert(c.gpr[RAX]==2);
+  assert(c.gpr[RAX]==3);  // mouse + keyboard + virtual gamepad
   c.gpr[RCX]=0x2300;c.gpr[RDX]=0x2200;c.gpr[8]=16;list(c);
-  assert(c.gpr[RAX]==2);
+  assert(c.gpr[RAX]==3);
   uint64_t mouse=0;assert(guest_read(c,0x2300,mouse)&&mouse==0x71000002ull);
 
   // RIDEV_DEVNOTIFY reports device removal/arrival and updates enumeration.
@@ -61,7 +61,7 @@ int main() {
   assert(guest_read(c,0x3018,changed_device)&&changed_device==mouse);
   assert(guest_write(c,0x2200,uint32_t{0}));
   c.gpr[RCX]=0;c.gpr[RDX]=0x2200;c.gpr[8]=16;list(c);
-  assert(c.gpr[RAX]==1);
+  assert(c.gpr[RAX]==2);
   assert(raw_input_set_device_present(RIM_TYPEMOUSE,true));
   assert(call_peek(c,0x3000)==1);
   assert(guest_read(c,0x3008,change_message)&&change_message==WM_INPUT_DEVICE_CHANGE);
@@ -124,12 +124,13 @@ int main() {
   auto unnotify=find_shim("user32.dll","UnregisterDeviceNotification");assert(unnotify);
   c.gpr[RCX]=notification;unnotify(c);assert(c.gpr[RAX]==1);
 
-  // Virtual HID gamepad: absent by default (no phantom), arrival
-  // notifies RIDEV_DEVNOTIFY usage-5 registrants and joins enumeration.
+  // Virtual HID gamepad: present by default (touch pad always
+  // exists); removal/arrival transitions notify and re-enumerate.
   assert(guest_write(c,0x2200,uint32_t{0}));
   c.gpr[RCX]=0;c.gpr[RDX]=0x2200;c.gpr[8]=16;list(c);
-  assert(c.gpr[RAX]==2);
+  assert(c.gpr[RAX]==3);
   assert(!raw_input_set_device_present(99,true));
+  assert(raw_input_set_device_present(RIM_TYPEHID,false));
   assert(raw_input_set_device_present(RIM_TYPEHID,true));
   assert(!raw_input_set_device_present(RIM_TYPEHID,true));  // no transition
   assert(guest_write(c,0x2200,uint32_t{0}));

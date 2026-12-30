@@ -3,6 +3,7 @@
 #include "dmc5rt/guest.h"
 #include "dmc5rt/win32_shim.h"
 #include "dmc5rt/audio.h"
+#include "dmc5rt/input.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -566,12 +567,48 @@ int main() {
     GuestFn en=find_guest_fn(fn4), cd=find_guest_fn(fn3);
     CHECK(en && cd);
     if (en && cd) {
-      ctx.gpr[RCX]=di; ctx.gpr[RDX]=0; ctx.gpr[8]=0x1427fc810ull; ctx.gpr[9]=0;
-      en(ctx); CHECK(ctx.gpr[RAX]==0);  // DI_OK, no callback
+      ctx.gpr[RCX]=di; ctx.gpr[RDX]=4; ctx.gpr[8]=0x1427fc810ull; ctx.gpr[9]=0;
+      en(ctx); CHECK(ctx.gpr[RAX]==0);  // DI_OK enumerating gamepad
       guest_write(ctx,D,(uint64_t)0xdead);
       ctx.gpr[RCX]=di; ctx.gpr[RDX]=C; ctx.gpr[8]=D;
-      cd(ctx); CHECK(ctx.gpr[RAX]==0x80040154ull);
+      cd(ctx); CHECK(ctx.gpr[RAX]==0x80040154ull);  // unknown GUID
       guest_read(ctx,D,iid); CHECK(iid==0);
+      // GUID_SysKeyboard device serves touch A as DIK_RETURN.
+      { const uint8_t guid[16] = {0x61,0x2B,0x1D,0x6F,0xA0,0xD5,0xCF,0x11,
+                                  0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00};
+        std::memcpy(ctx.mem+C, guid, 16);
+        ctx.gpr[RCX]=di; ctx.gpr[RDX]=C; ctx.gpr[8]=D; cd(ctx);
+        CHECK(ctx.gpr[RAX]==0);
+        uint64_t dev=0; guest_read(ctx,D,dev); CHECK(dev!=0);
+        uint64_t dvt=0, fn9=0; guest_read(ctx,dev,dvt);
+        guest_read(ctx,dvt+9*8,fn9);
+        GuestFn gs=find_guest_fn(fn9); CHECK(gs!=nullptr);
+        PadState touch; touch.buttons = PAD_A | PAD_DPAD_UP;
+        input_set_touch_pad_state(touch);
+        std::memset(ctx.mem+E,0,256);
+        ctx.gpr[RCX]=dev; ctx.gpr[RDX]=256; ctx.gpr[8]=E; gs(ctx);
+        CHECK(ctx.gpr[RAX]==0);
+        CHECK(ctx.mem[E+0x1C]==0x80);  // DIK_RETURN
+        CHECK(ctx.mem[E+0xC8]==0x80);  // DIK_UP
+        input_clear(); }
+      // Pad instance GUID device serves DIJOYSTATE2 button 0 = A.
+      { const uint8_t guid[16] = {0x5E,0x04,0x8E,0x02,0x01,0x00,0x00,0x00,
+                                  0x00,0x00,0x50,0x49,0x44,0x56,0x49,0x44};
+        std::memcpy(ctx.mem+C, guid, 16);
+        ctx.gpr[RCX]=di; ctx.gpr[RDX]=C; ctx.gpr[8]=D; cd(ctx);
+        CHECK(ctx.gpr[RAX]==0);
+        uint64_t dev=0; guest_read(ctx,D,dev); CHECK(dev!=0);
+        uint64_t dvt=0, fn9=0; guest_read(ctx,dev,dvt);
+        guest_read(ctx,dvt+9*8,fn9);
+        GuestFn gs=find_guest_fn(fn9); CHECK(gs!=nullptr);
+        PadState touch; touch.buttons = PAD_A; touch.lx = 1.0f;
+        input_set_touch_pad_state(touch);
+        std::memset(ctx.mem+E,0,272);
+        ctx.gpr[RCX]=dev; ctx.gpr[RDX]=272; ctx.gpr[8]=E; gs(ctx);
+        CHECK(ctx.gpr[RAX]==0);
+        CHECK(ctx.mem[E+48]==0x80);    // rgbButtons[0]
+        int32_t lx=0; guest_read(ctx,E,lx); CHECK(lx==65535);
+        input_clear(); }
     } }
   stack(0,B); stack(1,B);
   guest_write(ctx,B,(uint64_t)0xdead);

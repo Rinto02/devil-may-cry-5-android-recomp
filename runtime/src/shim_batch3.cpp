@@ -3292,21 +3292,6 @@ void s_imm_get_default_ime_wnd(GuestCtx& c) { c.gpr[RAX] = 0; }
 void s_xinput_not_connected(GuestCtx& c) {
   c.gpr[RAX] = 1167;  // ERROR_DEVICE_NOT_CONNECTED (no pad bound yet)
 }
-// The APK (libdmc5recomp_shell) and the game lib each link their own
-// input.cpp, so the on-screen buttons only update the APK's copy. Read it
-// from there; fall back to the local state (host tests, no APK).
-PadState app_pad_state() {
-  using Fn = PadState (*)();
-  static const Fn shell = [] {
-    Fn f = nullptr;
-    if (void* h = dlopen("libdmc5recomp_shell.so", RTLD_NOW | RTLD_NOLOAD))
-      f = reinterpret_cast<Fn>(dlsym(h, "_ZN6dmc5rt9pad_stateEv"));
-    std::fprintf(stderr, "checkpoint input_bridge app_pad=%s\n",
-                 f ? "found" : "missing");
-    return f;
-  }();
-  return shell ? shell() : pad_state();
-}
 // Says which XInput entry points the game really calls, and how often.
 void trace_xinput(const char* what, uint32_t index) {
   static std::atomic<uint64_t> n{0};
@@ -3354,6 +3339,7 @@ void s_xinput_get_capabilities(GuestCtx& c) {
   c.gpr[RAX] = guest_write(c, c.gpr[8], caps) ? 0u : 87u;
 }
 void s_xinput_keystroke(GuestCtx& c) {
+  trace_xinput("GetKeystroke", (uint32_t)c.gpr[RCX]);
   c.gpr[RAX] = (uint32_t)c.gpr[RCX] == 0 || (uint32_t)c.gpr[RCX] == 255
                    ? 4306u /* ERROR_EMPTY */ : 1167u;
 }

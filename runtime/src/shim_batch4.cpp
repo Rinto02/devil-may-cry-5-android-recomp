@@ -3,6 +3,7 @@
 #include "dmc5rt/dx11_vulkan.h"
 #include "dmc5rt/log.h"
 #include "dmc5rt/save.h"
+#include "dmc5rt/input.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -2561,6 +2562,7 @@ AGUID(kIidSessionControl2,0xBFB7FF88,0x7239,0x4FC9,0x8F,0xA2,0x07,0xC9,0x50,0xBE
 AGUID(kClsidDirectSound8,0x3901CC3F,0x84B5,0x4FA4,0xBA,0x35,0xAA,0x81,0x72,0xB8,0xA0,0x9B);
 AGUID(kIidDirectSound8,0xC50A7E93,0xF395,0x4834,0x9E,0xFA,0x9D,0x58,0x66,0xB4,0x3D,0x03);
 AGUID(kIidDirectInput8W,0xBF798031,0x483A,0x4DA2,0xAA,0x99,0x5D,0x64,0xED,0x36,0x97,0x00);
+AGUID(kIidDirectInputDevice8W,0x54D41080,0x4833,0x4994,0xA1,0xA8,0x74,0x4F,0x73,0xA3,0x81,0x79);
 AGUID(kIidActivateOp,0x72A22D78,0xCDE4,0x431F,0xB8,0xCC,0x84,0x3A,0x70,0xF0,0x6D,0x8D);
 AGUID(kIidClassFactory,0x00000001,0x0000,0x0000,0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46);
 // WMI: device grep proved the only CoCreateInstance is WbemLocator
@@ -2584,7 +2586,7 @@ enum AKind : uint32_t { kADead=0, kAEnum, kAColl, kADevice, kAClient,
   kARender, kACapture, kAPropStore, kAClock, kASimpleVol, kASession,
   kAEndpointVol, kAXAudio2, kAXSource, kAXMaster, kAXSubmix, kADSound, kADSBuffer,
   kAWbemLocator, kAWbemServices, kAWbemEnum, kAWbemObject, kAWbemContext, kAWbemSink,
-  kAActivateOp, kAClassFactory, kAEndpoint, kADInput };
+  kAActivateOp, kAClassFactory, kAEndpoint, kADInput, kADInputDevice };
 constexpr uint64_t kAudioComBase = 0x7FF180000000ull;  // in 7FF1..7FF3 routable range, clear of DX slots
 constexpr int kASlots = 64;
 std::atomic<uint64_t> g_audio_frames_submitted{0};
@@ -2692,7 +2694,7 @@ void s_dinput_create(GuestCtx& c) {
   if (!o || !awrite_out(c, c.gpr[9], o, "DirectInput8Create ppv")) {
     ret(c, 0x80070057ull); return;
   }
-  std::fprintf(stderr, "checkpoint dinput DirectInput8Create ok devices=0\n");
+  std::fprintf(stderr, "checkpoint dinput DirectInput8Create ok devices=3\n");
   ret(c, 0);
 }
 const AGuid* akind_iid(AKind k) {
@@ -2720,6 +2722,7 @@ const AGuid* akind_iid(AKind k) {
     case kAClassFactory: return &kIidClassFactory;
     case kAEndpoint: return &kIidIMMEndpoint;
     case kADInput: return &kIidDirectInput8W;
+    case kADInputDevice: return &kIidDirectInputDevice8W;
     default: return &kIidUnknownA;
   }
 }
@@ -3258,6 +3261,138 @@ void audio_com_dispatch(GuestCtx& c, int slot) {
   audio_com_dispatch_inner(c, slot);
   post_rtv_note("AudioCOM", 2000, slot, rdx, r8, r9, c.gpr[RAX]);
   com_fail_note("AudioCOM", 2000, slot, rdx, r8, r9, c.gpr[RAX]);
+}
+// ---- DirectInput8 virtual pad/keyboard/mouse ----
+// Device 2026-12-30: game booted to save dialog (Turnip), touch keys
+// reached the wndproc but nothing moved; log had DirectInput8Create
+// devices=0 and XInputEnable with no XInputGetState poll. The guest
+// enumerates controllers through DirectInput (and only enables
+// XInput), so with zero enumerated devices no pad ever exists to
+// poll. Enumerate one gamepad (touch overlay + physical pad merged
+// in app_pad_state) plus SysKeyboard/SysMouse, and serve real state.
+const AGuid kGuidSysMouse{0x6F1D2B60,0xD5A0,0x11CF,{0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00}};
+const AGuid kGuidSysKeyboard{0x6F1D2B61,0xD5A0,0x11CF,{0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00}};
+const AGuid kGuidJoystick{0x6F1D2B70,0xD5A0,0x11CF,{0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00}};
+// Xbox 360 controller product GUID (VID_045E PID_028E) so engines
+// that special-case known pads recognise the layout.
+const AGuid kGuidPadProduct{0x028E045E,0x0000,0x0000,{0x00,0x00,0x50,0x49,0x44,0x56,0x49,0x44}};
+const AGuid kGuidPadInstance{0x028E045E,0x0001,0x0000,{0x00,0x00,0x50,0x49,0x44,0x56,0x49,0x44}};
+enum DiKind : uint32_t { kDiPad = 1, kDiKeyboard = 2, kDiMouse = 3 };
+uint32_t di_dev_type(uint32_t kind) {  // DI8DEVTYPE_* | subtype<<8
+  return kind == kDiPad ? 0x00010115u : kind == kDiKeyboard ? 0x00010113u
+                                                             : 0x00010112u;
+}
+const char* di_name(uint32_t kind) {
+  return kind == kDiPad ? "Xbox 360 Controller"
+         : kind == kDiKeyboard ? "Keyboard" : "Mouse";
+}
+void di_write_instance(GuestCtx& c, uint64_t at, uint32_t kind) {
+  // DIDEVICEINSTANCEW (1100 bytes)
+  if (!guest_range(c, at, 1100)) return;
+  std::memset(guest_ptr(c, at), 0, 1100);
+  guest_write(c, at, (uint32_t)1100);
+  AGuid inst = kind == kDiPad ? kGuidPadInstance
+               : kind == kDiKeyboard ? kGuidSysKeyboard : kGuidSysMouse;
+  AGuid prod = kind == kDiPad ? kGuidPadProduct : inst;
+  std::memcpy(guest_ptr(c, at + 4), &inst, 16);
+  std::memcpy(guest_ptr(c, at + 20), &prod, 16);
+  guest_write(c, at + 36, di_dev_type(kind));
+  write_wide_fwd(c, at + 40, di_name(kind));
+  write_wide_fwd(c, at + 560, di_name(kind));
+  guest_write(c, at + 1096, (uint16_t)1);                    // usage page
+  guest_write(c, at + 1098, (uint16_t)(kind == kDiPad ? 5
+                                       : kind == kDiKeyboard ? 6 : 2));
+}
+bool di_call_callback(GuestCtx& c, uint64_t cb, uint64_t a1, uint64_t a2,
+                      uint64_t& result) {
+  result = 1;  // DIENUM_CONTINUE
+  if (!cb) return false;
+  uint64_t saved[8], rsp = c.gpr[RSP];
+  static const int kSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
+  for (int i = 0; i < 8; i++) saved[i] = c.gpr[kSaved[i]];
+  bool ok = false;
+  if (GuestFn fn = find_guest_fn(cb)) {
+    c.gpr[RCX] = a1; c.gpr[RDX] = a2; c.gpr[8] = 0; c.gpr[9] = 0;
+    fn(c); result = c.gpr[RAX]; ok = true;
+  } else if (recomp_call_guest_proc) {
+    result = recomp_call_guest_proc(cb, a1, a2, 0, 0); ok = true;
+  }
+  for (int i = 0; i < 8; i++) c.gpr[kSaved[i]] = saved[i];
+  c.gpr[RSP] = rsp;
+  return ok;
+}
+uint64_t di_make_device(GuestCtx& c, uint32_t kind) {
+  uint64_t o = amake(c, kADInputDevice);
+  if (!o) return 0;
+  aset(c, o, 96, kind);
+  aset(c, o, 100, 0);        // axis range min (DIPROP_RANGE default)
+  aset(c, o, 104, 65535);    // axis range max
+  aset(c, o, 108, kind == kDiPad ? 272 : kind == kDiKeyboard ? 256 : 20);
+  aset(c, o, 112, 0);        // acquired
+  return o;
+}
+int32_t di_axis(GuestCtx& c, uint64_t self, float v, bool invert) {
+  int32_t lo = (int32_t)afield(c, self, 100);
+  int32_t hi = (int32_t)afield(c, self, 104);
+  if (hi <= lo) { lo = 0; hi = 65535; }
+  float t = (invert ? -v : v) * 0.5f + 0.5f;
+  if (t < 0) t = 0; if (t > 1) t = 1;
+  return lo + (int32_t)(t * (float)(hi - lo) + 0.5f);
+}
+void di_fill_state(GuestCtx& c, uint64_t self, uint64_t at, uint32_t cb) {
+  const uint32_t kind = afield(c, self, 96);
+  const PadState pad = app_pad_state();
+  uint8_t buf[272] = {};
+  uint32_t n = cb < sizeof buf ? cb : (uint32_t)sizeof buf;
+  if (kind == kDiKeyboard) {
+    // DIK scan codes: A=Enter, B=Esc, d-pad=arrows, X=Space.
+    auto key = [&](uint32_t bit, int dik) {
+      if (pad.buttons & bit) buf[dik] = 0x80;
+    };
+    key(PAD_A, 0x1C); key(PAD_B, 0x01); key(PAD_X, 0x39);
+    key(PAD_DPAD_UP, 0xC8); key(PAD_DPAD_DOWN, 0xD0);
+    key(PAD_DPAD_LEFT, 0xCB); key(PAD_DPAD_RIGHT, 0xCD);
+    if (pad.ly > 0.5f) buf[0xC8] = 0x80;
+    if (pad.ly < -0.5f) buf[0xD0] = 0x80;
+    if (pad.lx < -0.5f) buf[0xCB] = 0x80;
+    if (pad.lx > 0.5f) buf[0xCD] = 0x80;
+  } else if (kind == kDiMouse) {
+    // DIMOUSESTATE2: lX lY lZ rgbButtons[8]
+    int32_t x = (int32_t)(pad.rx * 16), y = (int32_t)(-pad.ry * 16);
+    std::memcpy(buf, &x, 4); std::memcpy(buf + 4, &y, 4);
+    if (pad.buttons & PAD_A) buf[12] = 0x80;
+    if (pad.buttons & PAD_B) buf[13] = 0x80;
+  } else {
+    // DIJOYSTATE2 axes; Y is down-positive in DirectInput.
+    int32_t axes[6] = {di_axis(c, self, pad.lx, false),
+                       di_axis(c, self, pad.ly, true),
+                       di_axis(c, self, (pad.buttons & PAD_RT) ? 1.0f : -1.0f, false),
+                       di_axis(c, self, pad.rx, false),
+                       di_axis(c, self, pad.ry, true),
+                       di_axis(c, self, (pad.buttons & PAD_LT) ? 1.0f : -1.0f, false)};
+    std::memcpy(buf, axes, sizeof axes);
+    uint32_t pov = 0xFFFFFFFFu;  // centered
+    const bool u = pad.buttons & PAD_DPAD_UP, d = pad.buttons & PAD_DPAD_DOWN;
+    const bool l = pad.buttons & PAD_DPAD_LEFT, r = pad.buttons & PAD_DPAD_RIGHT;
+    if (u && r) pov = 4500; else if (d && r) pov = 13500;
+    else if (d && l) pov = 22500; else if (u && l) pov = 31500;
+    else if (u) pov = 0; else if (r) pov = 9000;
+    else if (d) pov = 18000; else if (l) pov = 27000;
+    std::memcpy(buf + 32, &pov, 4);  // rgdwPOV[0] after slider[2]
+    // Xbox DInput button order: A B X Y LB RB Back Start L3 R3.
+    static const uint32_t order[] = {PAD_A, PAD_B, PAD_X, PAD_Y, PAD_LB,
+        PAD_RB, PAD_SELECT, PAD_START, PAD_L3, PAD_R3};
+    for (int i = 0; i < 10; i++)
+      if (pad.buttons & order[i]) buf[48 + i] = 0x80;
+  }
+  if (guest_range(c, at, n)) std::memcpy(guest_ptr(c, at), buf, n);
+  static std::atomic<uint64_t> polls{0};
+  const uint64_t k = ++polls;
+  if (k <= 8 || k % 2000 == 0 || pad.buttons)
+    if (k <= 64 || pad.buttons)
+      std::fprintf(stderr,
+          "checkpoint input_dinput GetDeviceState kind=%u cb=%u buttons=0x%x n=%llu\n",
+          kind, cb, pad.buttons, (unsigned long long)k);
 }
 void audio_com_dispatch_inner(GuestCtx& c, int slot) {
   uint64_t self = c.gpr[RCX];
@@ -4039,16 +4174,230 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
       if (slot >= 1 && slot <= 17) { ret(c, 0); return; }  // voice sends/fx/filter/volume/matrix setters
       break;
     }
-    case kADInput:
-      // IDirectInput8W with no attached devices; controllers come via XInput.
+    case kADInput: {
       if (slot == 3) {  // CreateDevice(rguid, ppDevice, outer)
-        if (c.gpr[8]) awrite_out(c, c.gpr[8], 0, "DInput CreateDevice pp");
-        ret(c, 0x80040154ull); return; }  // DIERR_DEVICENOTREG
-      if (slot == 4) { ret(c, 0); return; }  // EnumDevices: none
-      if (slot == 5) { ret(c, 1); return; }  // DI_NOTATTACHED
+        AGuid g{}; uint32_t kind = 0;
+        if (c.gpr[RDX] && guest_read(c, c.gpr[RDX], g)) {
+          if (aguid_eq(g, kGuidSysKeyboard)) kind = kDiKeyboard;
+          else if (aguid_eq(g, kGuidSysMouse)) kind = kDiMouse;
+          else if (aguid_eq(g, kGuidPadInstance) ||
+                   aguid_eq(g, kGuidPadProduct) ||
+                   aguid_eq(g, kGuidJoystick)) kind = kDiPad;
+        }
+        std::fprintf(stderr,
+            "checkpoint input_dinput CreateDevice kind=%u guid=%08x-%04x-%04x\n",
+            kind, g.d1, g.d2, g.d3);
+        if (!kind) {
+          if (c.gpr[8]) awrite_out(c, c.gpr[8], 0, "DInput CreateDevice pp");
+          ret(c, 0x80040154ull); return;  // DIERR_DEVICENOTREG
+        }
+        uint64_t o = di_make_device(c, kind);
+        if (!o || !awrite_out(c, c.gpr[8], o, "DInput CreateDevice pp")) {
+          ret(c, 0x80004005ull); return;
+        }
+        ret(c, 0); return;
+      }
+      if (slot == 4) {  // EnumDevices(type, callback, ref, flags)
+        const uint32_t type = (uint32_t)c.gpr[RDX];
+        const uint64_t cb = c.gpr[8], ref = c.gpr[9];
+        std::fprintf(stderr,
+            "checkpoint input_dinput EnumDevices type=%u cb=0x%llx flags=0x%llx\n",
+            type, (unsigned long long)cb,
+            (unsigned long long)sarg(c, 0));
+        // DI8DEVCLASS_ALL=0 DEVICE=1 POINTER=2 KEYBOARD=3 GAMECTRL=4,
+        // or a DI8DEVTYPE_* value directly.
+        uint32_t kinds[3]; int n = 0;
+        if (type == 0 || type == 1) { kinds[n++] = kDiPad; kinds[n++] = kDiKeyboard; kinds[n++] = kDiMouse; }
+        else if (type == 4 || type == 0x15 || type == 0x14) kinds[n++] = kDiPad;
+        else if (type == 3 || type == 0x13) kinds[n++] = kDiKeyboard;
+        else if (type == 2 || type == 0x12) kinds[n++] = kDiMouse;
+        for (int i = 0; i < n; i++) {
+          uint64_t inst = alloc_g(c, 1100);
+          if (!inst) { ret(c, 0x80004005ull); return; }
+          di_write_instance(c, inst, kinds[i]);
+          uint64_t result = 1;
+          if (!di_call_callback(c, cb, inst, ref, result)) break;
+          std::fprintf(stderr,
+              "checkpoint input_dinput EnumDevices kind=%u callback_ret=%llu\n",
+              kinds[i], (unsigned long long)result);
+          if (result == 0) break;  // DIENUM_STOP
+        }
+        ret(c, 0); return;
+      }
+      if (slot == 5) {  // GetDeviceStatus(rguid): attached?
+        AGuid g{}; bool ours = false;
+        if (c.gpr[RDX] && guest_read(c, c.gpr[RDX], g))
+          ours = aguid_eq(g, kGuidPadInstance) || aguid_eq(g, kGuidSysKeyboard) ||
+                 aguid_eq(g, kGuidSysMouse);
+        ret(c, ours ? 0 : 1); return;  // S_OK / DI_NOTATTACHED(S_FALSE)
+      }
       if (slot == 6 || slot == 7) { ret(c, 0); return; }
-      if (slot == 8) { ret(c, 0x80040154ull); return; }  // FindDevice
+      if (slot == 8) {  // FindDevice(class, name, pguidInstance)
+        if (c.gpr[9]) {
+          AGuid inst = kGuidPadInstance;
+          if (guest_range(c, c.gpr[9], 16))
+            std::memcpy(guest_ptr(c, c.gpr[9]), &inst, 16);
+        }
+        ret(c, 0); return;
+      }
+      if (slot == 9 || slot == 10) {  // EnumDevicesBySemantics/ConfigureDevices
+        std::fprintf(stderr, "checkpoint input_dinput slot=%d notimpl\n", slot);
+        ret(c, 0x80004001ull); return;
+      }
       break;
+    }
+    case kADInputDevice: {
+      const uint32_t kind = afield(c, self, 96);
+      if (slot == 3) {  // GetCapabilities(pCaps)
+        if (!guest_range(c, c.gpr[RDX], 44)) { ret(c, 0x80070057ull); return; }
+        uint32_t caps[11] = {44, 0x00000005 /*ATTACHED|EMULATED? no: attached*/,
+            di_dev_type(kind), kind == kDiPad ? 6u : kind == kDiMouse ? 3u : 0u,
+            kind == kDiPad ? 10u : kind == kDiMouse ? 8u : 128u,
+            kind == kDiPad ? 1u : 0u, 0, 0, 0, 0, 0};
+        caps[1] = 0x00000001;  // DIDC_ATTACHED
+        std::memcpy(guest_ptr(c, c.gpr[RDX]), caps, sizeof caps);
+        ret(c, 0); return;
+      }
+      if (slot == 4) {  // EnumObjects(callback, ref, flags)
+        const uint64_t cb = c.gpr[RDX], ref = c.gpr[8];
+        const uint32_t flags = (uint32_t)c.gpr[9];
+        std::fprintf(stderr,
+            "checkpoint input_dinput EnumObjects kind=%u flags=0x%x\n",
+            kind, flags);
+        struct Obj { const char* name; uint32_t ofs; uint32_t type; };
+        // DIDFT_AXIS=3 BUTTON=12 POV=16, instance in bits 8..23.
+        static const Obj pad_objs[] = {
+            {"X Axis", 0, 3 | (0 << 8)}, {"Y Axis", 4, 3 | (1 << 8)},
+            {"Z Axis", 8, 3 | (2 << 8)}, {"X Rotation", 12, 3 | (3 << 8)},
+            {"Y Rotation", 16, 3 | (4 << 8)}, {"Z Rotation", 20, 3 | (5 << 8)},
+            {"Hat Switch", 32, 16 | (0 << 8)},
+            {"Button 0", 48, 12 | (0 << 8)}, {"Button 1", 49, 12 | (1 << 8)},
+            {"Button 2", 50, 12 | (2 << 8)}, {"Button 3", 51, 12 | (3 << 8)},
+            {"Button 4", 52, 12 | (4 << 8)}, {"Button 5", 53, 12 | (5 << 8)},
+            {"Button 6", 54, 12 | (6 << 8)}, {"Button 7", 55, 12 | (7 << 8)},
+            {"Button 8", 56, 12 | (8 << 8)}, {"Button 9", 57, 12 | (9 << 8)}};
+        const int count = kind == kDiPad ? 17 : 0;
+        for (int i = 0; i < count; i++) {
+          if (flags && !((pad_objs[i].type & 0xFF) & flags)) continue;
+          uint64_t inst = alloc_g(c, 552);  // DIDEVICEOBJECTINSTANCEW
+          if (!inst) { ret(c, 0x80004005ull); return; }
+          guest_write(c, inst, (uint32_t)552);
+          guest_write(c, inst + 20, pad_objs[i].ofs);
+          guest_write(c, inst + 24, pad_objs[i].type);
+          write_wide_fwd(c, inst + 32, pad_objs[i].name);
+          uint64_t result = 1;
+          if (!di_call_callback(c, cb, inst, ref, result)) break;
+          if (result == 0) break;
+        }
+        ret(c, 0); return;
+      }
+      if (slot == 5) {  // GetProperty(rguidProp, pdiph)
+        const uint64_t prop = c.gpr[RDX], hdr = c.gpr[8];
+        if (!guest_range(c, hdr, 16)) { ret(c, 0x80070057ull); return; }
+        if (prop == 4) {  // DIPROP_RANGE
+          guest_write(c, hdr + 16, afield(c, self, 100));
+          guest_write(c, hdr + 20, afield(c, self, 104));
+        } else if (prop == 1) {  // DIPROP_BUFFERSIZE
+          guest_write(c, hdr + 16, afield(c, self, 116) ? afield(c, self, 116) : 16);
+        } else if (prop == 8) {  // DIPROP_AXISMODE: absolute=0
+          guest_write(c, hdr + 16, (uint32_t)0);
+        }
+        ret(c, 0); return;
+      }
+      if (slot == 6) {  // SetProperty(rguidProp, pdiph)
+        const uint64_t prop = c.gpr[RDX], hdr = c.gpr[8];
+        uint32_t v1 = 0, v2 = 0;
+        if (guest_range(c, hdr, 24)) {
+          guest_read(c, hdr + 16, v1); guest_read(c, hdr + 20, v2);
+        }
+        if (prop == 4) { aset(c, self, 100, v1); aset(c, self, 104, v2); }
+        else if (prop == 1) aset(c, self, 116, v1);
+        std::fprintf(stderr,
+            "checkpoint input_dinput SetProperty kind=%u prop=%llu v=%d..%d\n",
+            kind, (unsigned long long)prop, (int32_t)v1, (int32_t)v2);
+        ret(c, 0); return;
+      }
+      if (slot == 7) { aset(c, self, 112, 1); ret(c, 0); return; }   // Acquire
+      if (slot == 8) { aset(c, self, 112, 0); ret(c, 0); return; }   // Unacquire
+      if (slot == 9) {  // GetDeviceState(cbData, lpvData)
+        const uint32_t cb = (uint32_t)c.gpr[RDX];
+        if (!c.gpr[8] || cb > 4096 || !guest_range(c, c.gpr[8], cb)) {
+          ret(c, 0x80070057ull); return;
+        }
+        di_fill_state(c, self, c.gpr[8], cb);
+        ret(c, 0); return;
+      }
+      if (slot == 10) {  // GetDeviceData(cbObjectData, rgdod, pdwInOut, flags)
+        // Buffered path: emit button/POV changes since last call.
+        const uint32_t cb = (uint32_t)c.gpr[RDX];
+        uint32_t want = 0;
+        if (c.gpr[9]) guest_read(c, c.gpr[9], want);
+        static std::mutex dm;
+        static uint32_t last_buttons = 0, seq = 0;
+        const PadState pad = app_pad_state();
+        struct Ev { uint32_t ofs, data; };
+        Ev evs[16]; int nev = 0;
+        {
+          std::lock_guard<std::mutex> lock(dm);
+          static const uint32_t order[] = {PAD_A, PAD_B, PAD_X, PAD_Y, PAD_LB,
+              PAD_RB, PAD_SELECT, PAD_START, PAD_L3, PAD_R3};
+          for (int i = 0; i < 10; i++) {
+            const bool now = pad.buttons & order[i];
+            const bool was = last_buttons & order[i];
+            if (now != was && nev < 16)
+              evs[nev++] = {(uint32_t)(48 + i), now ? 0x80u : 0u};
+          }
+          last_buttons = pad.buttons;
+        }
+        uint32_t give = want < (uint32_t)nev ? want : (uint32_t)nev;
+        if (c.gpr[8] && cb >= 24)
+          for (uint32_t i = 0; i < give; i++) {
+            uint64_t at = c.gpr[8] + (uint64_t)i * cb;
+            if (!guest_range(c, at, 24)) break;
+            guest_write(c, at, evs[i].ofs);
+            guest_write(c, at + 4, evs[i].data);
+            guest_write(c, at + 8, (uint32_t)0);
+            guest_write(c, at + 12, ++seq);
+            guest_write(c, at + 16, (uint64_t)0);
+          }
+        if (c.gpr[9]) guest_write(c, c.gpr[9], give);
+        static std::atomic<uint64_t> dcalls{0};
+        if (++dcalls <= 8 || nev)
+          std::fprintf(stderr,
+              "checkpoint input_dinput GetDeviceData kind=%u want=%u give=%u buttons=0x%x\n",
+              kind, want, give, pad.buttons);
+        ret(c, 0); return;
+      }
+      if (slot == 11) {  // SetDataFormat(pDataFormat)
+        uint32_t data_size = 0;
+        if (guest_range(c, c.gpr[RDX], 32))
+          guest_read(c, c.gpr[RDX] + 12, data_size);
+        if (data_size) aset(c, self, 108, data_size);
+        std::fprintf(stderr,
+            "checkpoint input_dinput SetDataFormat kind=%u data_size=%u\n",
+            kind, data_size);
+        ret(c, 0); return;
+      }
+      if (slot >= 12 && slot <= 31) {
+        if (slot == 15) {  // GetDeviceInfo(pDIDI)
+          di_write_instance(c, c.gpr[RDX], kind);
+          ret(c, 0); return;
+        }
+        if (slot == 14) {  // GetObjectInfo(pDIDOI, dwObj, dwHow)
+          if (guest_range(c, c.gpr[RDX], 552)) {
+            std::memset(guest_ptr(c, c.gpr[RDX]), 0, 552);
+            guest_write(c, c.gpr[RDX], (uint32_t)552);
+            write_wide_fwd(c, c.gpr[RDX] + 32, "Button");
+          }
+          ret(c, 0); return;
+        }
+        if (slot == 18 || slot == 19 || slot == 20 || slot == 27 || slot == 28) {
+          ret(c, 0x80004001ull); return;  // force feedback: honest no
+        }
+        ret(c, 0); return;  // coop level, poll, event notif, init...
+      }
+      break;
+    }
     case kADSound:
       if (slot == 3) return make_out(kADSBuffer, c.gpr[8], "CreateSoundBuffer pp");
       if (slot >= 4 && slot <= 11) { ret(c, 0); return; }  // caps/coop/init

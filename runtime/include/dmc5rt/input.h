@@ -16,6 +16,9 @@ struct PadState { uint32_t buttons = 0; float lx=0, ly=0, rx=0, ry=0; };
 // Effective state = remap(physical | touch); axes sanitized (clamp
 // [-1,1], NaN->0, 0.12 dead zone), physical axes win over touch axes.
 PadState pad_state();
+// Effective pad as the guest must see it: the APK shell and the game
+// lib each link input.cpp, so read the shell copy when present.
+PadState app_pad_state();
 void input_set_pad_state(const PadState& state);       // physical gamepad
 void input_set_touch_pad_state(const PadState& state); // on-screen controls
 void input_clear();  // physical + touch (focus loss / disconnect)

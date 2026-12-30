@@ -1277,6 +1277,12 @@ void s_async_key(GuestCtx& c) {
   std::lock_guard<std::mutex> lock(g_mutex);
   uint64_t vk = c.gpr[RCX] & 0xff;
   c.gpr[RAX] = g_key_down[vk] ? 0x8000 : 0;
+  static std::atomic<uint64_t> n{0};
+  const uint64_t k = ++n;
+  if (k <= 8 || (c.gpr[RAX] && k % 500 == 0))
+    std::fprintf(stderr, "checkpoint input_async_key vk=0x%llx down=%d n=%llu\n",
+                 (unsigned long long)vk, c.gpr[RAX] ? 1 : 0,
+                 (unsigned long long)k);
 }
 void s_key_state(GuestCtx& c) {
   std::lock_guard<std::mutex> lock(g_mutex);

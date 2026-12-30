@@ -2,6 +2,7 @@
 #include "dmc5rt/window.h"
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -42,7 +43,7 @@ uint64_t g_next_raw = 0x72000000ull;
 uint64_t g_next_notification = 0x73000000ull;
 bool g_mouse_present = true;
 bool g_keyboard_present = true;
-bool g_gamepad_present = false;  // no phantom pad until frontend arrival
+bool g_gamepad_present = true;  // virtual touch pad always exists
 bool device_present(uint32_t type) {
   return type == RIM_TYPEMOUSE ? g_mouse_present :
          type == RIM_TYPEKEYBOARD ? g_keyboard_present :
@@ -106,6 +107,9 @@ void s_register_raw(GuestCtx& c) {
     if(it==g_registrations.end()) g_registrations.push_back(value); else *it=value;
   }
   c.gpr[RAX]=1;
+  { static int logs=0; if(logs++<16)
+      std::fprintf(stderr,"checkpoint input_raw RegisterRawInputDevices count=%u regs=%zu\n",
+                   count,g_registrations.size()); }
 }
 void s_get_raw_data(GuestCtx& c) {
   const uint64_t handle=c.gpr[RCX]; const uint32_t command=static_cast<uint32_t>(c.gpr[RDX]);
@@ -200,13 +204,13 @@ void s_unregister_notification(GuestCtx& c) {
 }
 } // namespace
 
-void raw_input_emit_keyboard(uint64_t hwnd,uint16_t vk,uint16_t make_code,bool down,uint16_t repeat) {
+void raw_input_emit_keyboard(uint64_t hwnd,uint16_t vk,uint16_t make_code,bool down,uint16_t repeat,uint16_t extra_flags) {
   Registration reg; uint64_t handle=0,target=0;
   {
     std::lock_guard<std::mutex> lock(g_raw_mutex);
     if(!g_keyboard_present || !has_registration(1,6,reg)) return;
     uint8_t payload[16]{};
-    const uint16_t flags=down?0:1;
+    const uint16_t flags=(down?0:1)|extra_flags;
     const uint32_t message=down?WM_KEYDOWN:WM_KEYUP;
     std::memcpy(payload,&make_code,2);std::memcpy(payload+2,&flags,2);
     std::memcpy(payload+6,&vk,2);std::memcpy(payload+8,&message,4);
@@ -215,6 +219,9 @@ void raw_input_emit_keyboard(uint64_t hwnd,uint16_t vk,uint16_t make_code,bool d
     (void)repeat;  // Win32 RAWKEYBOARD carries no repeat-count field.
     handle=add_record(RIM_TYPEKEYBOARD,kKeyboard,0,payload,sizeof(payload));
     target=reg.target?reg.target:hwnd;
+    { static int logs=0; if(logs++<24)
+        std::fprintf(stderr,"checkpoint input_raw keyboard vk=0x%x make=0x%x down=%d target=0x%llx\n",
+                     vk,make_code,down?1:0,(unsigned long long)target); }
   }
   post_virtual_message(target,WM_INPUT,0,handle);
 }
@@ -259,7 +266,7 @@ bool raw_input_set_device_present(uint32_t type, bool present) {
 void reset_raw_input_for_test() {
   std::lock_guard<std::mutex> lock(g_raw_mutex);
   g_registrations.clear();g_records.clear();g_notifications.clear();
-  g_mouse_present=true;g_keyboard_present=true;g_gamepad_present=false;
+  g_mouse_present=true;g_keyboard_present=true;g_gamepad_present=true;
   g_next_raw=0x72000000ull;g_next_notification=0x73000000ull;
 }
 void register_user32_raw_input_shims() {
