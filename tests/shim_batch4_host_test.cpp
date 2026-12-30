@@ -264,7 +264,7 @@ int main() {
   uint64_t marker=0; guest_read(ctx,sctx,marker); CHECK(marker==0x1234);
   // ISteamUser / Apps / Friends / Utils local defaults.
   CHECK(steam_call(user,0)!=0);               // GetHSteamUser
-  CHECK(steam_call(user,1)==1);               // BLoggedOn (local)
+  CHECK(steam_call(user,1)==0);               // BLoggedOn: offline
   // CSteamID return: MSVC sret in RDX, RAX = return pointer
   // (device fault rip=0x14258457e when id was returned in RAX).
   std::memset(ctx.mem+B,0,16);

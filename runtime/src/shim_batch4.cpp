@@ -770,6 +770,18 @@ bool g_steam_manual_connected_queued = false;
 // these (and never ServersDisconnected/ConnectFailure/IPCFailure/
 // UserLoggedOff) is what keeps an offline game out of its
 // connection-error popup while claiming no real network.
+// What real Steam answers in offline mode: not logged on. Saying
+// "yes" sent the game to Capcom's servers, which this port cannot
+// reach, and it showed "A network error has occurred". The flag file
+// restores the old answer without rebuilding.
+bool steam_logged_on() {
+  static const bool on = [] {
+    bool v = access("/sdcard/Download/dmc5-app/steam_online", F_OK) == 0;
+    std::fprintf(stderr, "checkpoint steam_logged_on answer=%d\n", v ? 1 : 0);
+    return v;
+  }();
+  return g_steam_init && on;
+}
 bool steam_callback_is_local_success(int32_t id) {
   return id == 101 ||   // SteamServersConnected_t
          id == 125 ||   // LicensesUpdated_t
@@ -1274,7 +1286,7 @@ void steam_dispatch(GuestCtx& c, int slot) {
     case kStUser:
       switch (slot) {
         case 0: return done(kHSteamUser);              // GetHSteamUser
-        case 1: return done(g_steam_init ? 1 : 0);     // BLoggedOn (local)
+        case 1: return done(steam_logged_on() ? 1 : 0);  // BLoggedOn
         case 2: return done(kSteamIdLocal);            // GetSteamID
         case 6: {                                      // GetUserDataFolder
           const char* path = "C:\\Users\\Player\\AppData\\Local\\DevilMayCry5";
