@@ -161,6 +161,11 @@ std::string set_gpu_driver(const std::string& mode, const std::string& dir,
     return "FAIL driver change needs app restart (game already started)";
   unsetenv("DMC5RT_VK_GIPA");
   if (mode != "custom") {
+    // Clear the custom-driver marker too: leaving it set after a
+    // Custom->System switch made the runtime think a custom
+    // driver was active, so plain SPIR-V stayed OFF on stock
+    // and shader building stalled at 1048 (2026-12-30 run_4_rruu).
+    unsetenv("DMC5RT_GPU_DRIVER");
     g_gpu_driver_summary = "System (stock)";
     shell_log("checkpoint gpu_driver mode=system fallback=stock");
     return "GPU driver: System (stock). START when ready.";

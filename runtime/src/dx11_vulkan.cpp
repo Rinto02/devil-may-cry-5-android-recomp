@@ -3148,11 +3148,14 @@ const Backend* load_backend() {
   // Auto-enable plain SPIR-V on System driver (no custom driver
   // env set by shell); Turnip baseline unchanged. Flag file
   // still forces it on any driver for A/B.
-  if (!std::getenv("DMC5RT_GPU_DRIVER") ||
+  // Key on the custom-driver GIPA, not the driver-name marker:
+  // the marker can survive a Custom->System switch in-process
+  // (run_4_rruu: stock, plain off, shader stalled at 1048).
+  if (!std::getenv("DMC5RT_VK_GIPA") ||
       access("/sdcard/Download/dmc5-app/plain_shaders", F_OK) == 0) {
     setenv("DMC5RT_SPIRV_PLAIN", "1", 1);
     std::fprintf(stderr, "checkpoint dxvk_plain_shaders on driver=%s\n",
-                 std::getenv("DMC5RT_GPU_DRIVER") ? "custom" : "system");
+                 std::getenv("DMC5RT_VK_GIPA") ? "custom" : "system");
   }
   // Stock-driver diagnosis: with this flag file DXVK writes every
   // shader's SPIR-V, so the ones named in "Failed to compile
