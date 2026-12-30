@@ -2812,11 +2812,20 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         "checkpoint bg_invalidate_surface dxgi=%d d3d11=%d%s\n",
         inv_dxgi ? 1 : 0, inv_d3d ? 1 : 0,
         (inv_dxgi && inv_d3d) ? "" : " FAIL setter missing, old DXVK");
-    uint64_t ra[12] = {};  // ResizeBuffers(0,0,0,0,0): presenter
-    uint32_t rhr = (uint32_t)call_host(host, 13, ra);  // recreates
-    std::fprintf(stderr,  // Vulkan surface on the new window
-        "checkpoint bg_resume_resize hr=0x%x window=%p\n", rhr,
+    // Invalidate ONLY, no ResizeBuffers (2026-12-30 run_1_yhxq):
+    // resume recreated surface+swapchain (creates=2, hr=0) and
+    // presents/draw continued, but screen stayed black and
+    // bb_rtv/getbuffer never rose again -- ResizeBuffers behind
+    // the guest's back invalidates its backbuffer RTV, so the
+    // composite writes the stale buffer while the new swapchain
+    // presents cleared black. Presenter updateSwapChain on the
+    // next acquire destroys surface+swapchain and recreates both
+    // on the new window internally, keeping the D3D backbuffer
+    // object the guest renders into.
+    std::fprintf(stderr,
+        "checkpoint bg_resume_invalidate_only window=%p\n",
         g_host_window.load());
+    g_bb_pixel_samples.store(0);  // prove bb content post-resume
   }
   uint64_t inflight = diag_inflight_begin(com_slot_name(kind, slot));
   uint64_t ret = call_host(host, slot, ha);
@@ -3159,7 +3168,11 @@ const Backend* load_backend() {
     setenv("DXVK_CONFIG",
            "dxvk.tilerMode=False;dxvk.lowerSinCos=True;"
            "dxvk.enableImplicitResolves=False;"
-           "dxvk.numCompilerThreads=1;"
+           // Compiler threads was 1 from the stock-driver
+           // black-screen diagnosis; root was float-controls2
+           // (plain SPIR-V on System now), and 1 thread made
+           // shader building crawl (shader_per_sec 5-10).
+           "dxvk.numCompilerThreads=4;"
            "dxvk.enableUnifiedImageLayouts=False;"
            "dxvk.enableGraphicsPipelineLibrary=False;"
            "dxgi.enableHDR=False;d3d11.relaxedBarriers=False",
