@@ -2825,16 +2825,28 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   // preserved) and remap explicit view formats to match. Guest
   // desc untouched (copy), Turnip path untouched. A8/R32 kept:
   // alpha/single-channel semantics would change.
+  // View creates take (pResource, pDesc, ppView): desc is ga[1],
+  // NOT ga[0] (2026-12-30 System crash: texture remapped 26->10
+  // but RTV desc still 26 -> createRenderTargetView 0x80070057 ->
+  // FatalAppExitW every System launch). Texture creates take
+  // (pDesc, ...) at ga[0]. *1 variants: Tex2D1=55, SRV1=59,
+  // UAV1=60, RTV1=61, same desc layouts.
+  const bool sysfmt_view = (slot >= 7 && slot <= 10) ||
+      (slot >= 59 && slot <= 61);
+  const bool sysfmt_tex = (slot >= 4 && slot <= 6) || slot == 55;
+  const int sysfmt_arg = sysfmt_view ? 1 : 0;
+  const uint32_t sysfmt_size = sysfmt_view ? 32 : 64;
   if (kind == kDevice && !std::getenv("DMC5RT_VK_GIPA") &&
-      ((slot >= 4 && slot <= 6) || (slot >= 7 && slot <= 10)) &&
-      ga[0] && guest_range(c, ga[0], 64)) {
-    uint32_t foff = slot == 4 ? 12 : (slot >= 7 ? 0 : 16);
-    uint32_t fmt = 0; guest_read(c, ga[0] + foff, fmt);
+      (sysfmt_tex || sysfmt_view) && argc > sysfmt_arg &&
+      ga[sysfmt_arg] && guest_range(c, ga[sysfmt_arg], sysfmt_size)) {
+    uint32_t foff = sysfmt_view ? 0 : (slot == 4 ? 12 : 16);
+    uint32_t fmt = 0; guest_read(c, ga[sysfmt_arg] + foff, fmt);
     uint32_t remap = (fmt == 26 || fmt == 13) ? 10 : 0;
     if (remap) {
-      desc_copy.assign(guest_ptr(c, ga[0]), guest_ptr(c, ga[0]) + 64);
+      desc_copy.assign(guest_ptr(c, ga[sysfmt_arg]),
+                       guest_ptr(c, ga[sysfmt_arg]) + sysfmt_size);
       std::memcpy(desc_copy.data() + foff, &remap, 4);
-      ha[0] = (uint64_t)(uintptr_t)desc_copy.data();
+      ha[sysfmt_arg] = (uint64_t)(uintptr_t)desc_copy.data();
       static std::atomic<uint64_t> remap_n{0};
       uint64_t n = remap_n.fetch_add(1) + 1;
       if (n <= 16 || n % 1000 == 0)
