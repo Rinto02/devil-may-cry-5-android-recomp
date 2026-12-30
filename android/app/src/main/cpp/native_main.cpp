@@ -159,9 +159,12 @@ std::string set_gpu_driver(const std::string& mode, const std::string& dir,
     shell_log("checkpoint gpu_driver mode=system fallback=stock");
     return "GPU driver: System (stock). START when ready.";
   }
+  // libadrenotools concatenates dir + lib name with no separator: without
+  // the trailing slash its stat() fails and every custom driver is refused.
+  const std::string driver_dir = dir + "/";
   void* h = adrenotools_open_libvulkan(
       RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, g_files_dir.c_str(),
-      g_lib_dir.c_str(), dir.c_str(), lib.c_str(), nullptr, nullptr);
+      g_lib_dir.c_str(), driver_dir.c_str(), lib.c_str(), nullptr, nullptr);
   void* gipa = h ? dlsym(h, "vkGetInstanceProcAddr") : nullptr;
   std::string device, driver;
   if (!gipa || !probe_gpu_driver(gipa, device, driver)) {
@@ -169,8 +172,10 @@ std::string set_gpu_driver(const std::string& mode, const std::string& dir,
                   "lib=%s handle=%p gipa=%p fallback=stock",
                   name.c_str(), dir.c_str(), lib.c_str(), h, gipa));
     g_gpu_driver_summary = "System fallback (custom load failed: " + name + ")";
-    return "GPU driver FAIL: " + name +
-           " did not load/probe; stock fallback. Log has gpu_driver line.";
+    // shell_log only reaches logcat; this string is what crash.log keeps.
+    return "GPU driver FAIL: " + name + " lib=" + lib +
+           (h ? (gipa ? " loaded but Vulkan probe failed" : " has no vkGetInstanceProcAddr")
+              : " did not load") + "; stock fallback.";
   }
   g_gpu_driver_handle = h;  // keep for process life
   char ptr[32];
