@@ -127,6 +127,11 @@ void s_bind_connect(GuestCtx& c, bool conn) {
   if (!read_sockaddr(c, c.gpr[RDX], ss, len)) { g_wsa_err = 10014; return ret(c, ~0ull); }
   int r = conn ? ::connect(to_fd(c.gpr[RCX]), (sockaddr*)&ss, len)
                : ::bind(to_fd(c.gpr[RCX]), (sockaddr*)&ss, len);
+  if (conn) { static std::atomic<int> n{0};
+    if (n.fetch_add(1) < 32)
+      std::fprintf(stderr,
+          "checkpoint network_probe connect family=%d ret=%d errno=%d\n",
+          ss.ss_family, r, r < 0 ? errno : 0); }
   if (r < 0) return wsa_fail(c);
   ret(c, 0);
 }
@@ -353,6 +358,14 @@ void s_inet_pton_w(GuestCtx& c) { s_inet_pton(c, true); }
 // freeaddrinfo is a no-op (bump heap, documented).
 void s_getaddrinfo(GuestCtx& c) {
   std::string node = c.gpr[RCX] ? rn(c, c.gpr[RCX]) : "";
+  // Network dialog audit (2026-12-30: WinHTTP SendRequest never
+  // called, dialog still appears): name every DNS/connect target
+  // so the dialog path is proven, not guessed. Rate-limited.
+  { static std::atomic<int> n{0};
+    if (n.fetch_add(1) < 32)
+      std::fprintf(stderr,
+          "checkpoint network_probe getaddrinfo host=%s\n",
+          node.c_str()); }
   std::string svc = c.gpr[RDX] ? rn(c, c.gpr[RDX]) : "";
   addrinfo hints{}; addrinfo* hp = nullptr;
   if (c.gpr[8]) {

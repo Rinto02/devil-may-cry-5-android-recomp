@@ -2919,6 +2919,62 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         g_host_window.load());
     g_bb_pixel_samples.store(0);  // prove bb content post-resume
   }
+  // Redundant state-setter dedupe (2026-12-30 run_3_gpi8: menu
+  // animation fps=11.2 frame=89ms bridge=23ms com_calls=13587/
+  // frame, top PSSetShaderResources/CSSetUAV/CSSetShaderResources
+  // ~5000/frame). D3D11 state persists on the context, so setting
+  // the identical shader/resource/UAV array again is a semantic
+  // no-op; skip forwarding it to DXVK. Cache is last-value per
+  // slot (A-B-A forwards), cleared by ClearState/ExecuteCommandList.
+  // Pointer-data setters (IASetVertexBuffers strides, viewports,
+  // scissors) excluded: same pointer, changed contents.
+  static std::atomic<uint64_t> dedupe_skipped{0}, dedupe_seen{0};
+  static uint64_t dedupe_hash[160] = {};
+  static uint64_t dedupe_self[160] = {};
+  if (kind == kContext && (slot == 110 || slot == 56)) {
+    for (int i = 0; i < 160; i++) dedupe_hash[i] = 0;
+  } else if (kind == kContext && slot >= 7 && slot <= 70 &&
+             slot != 17 && slot != 42 && slot != 43 &&
+             slot != 12 && slot != 13 && slot != 19 && slot != 20 &&
+             slot != 26 && slot != 27 && slot != 38 && slot != 39 &&
+             slot != 40 && slot != 44 && slot != 45 && slot != 46 &&
+             slot != 47 && slot != 48 && slot != 49 && slot != 50 &&
+             slot != 51 && slot != 52 && slot != 53 && slot != 54 &&
+             slot != 55) {
+    uint64_t h = 1469598103934665603ull ^ self;
+    auto mix = [&](uint64_t v) {
+      h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    };
+    for (int i = 0; i < argc; i++) {
+      if (args[i] == 'a' || args[i] == 'b') {
+        int ac = args[i] == 'a' ? sig.array_count : sig.array2_count;
+        uint32_t count = ac >= 0 ? (uint32_t)ga[ac] : 0;
+        mix(count);
+        void** arr = (void**)(uintptr_t)ha[i];
+        for (uint32_t j = 0; j < count && arr; j++)
+          mix((uint64_t)(uintptr_t)arr[j]);
+      } else if (args[i] != 'p' && args[i] != 'r') {
+        mix(ha[i]);
+      } else {
+        h = 0; break;  // pointer-data arg: never dedupe
+      }
+    }
+    if (h) {
+      dedupe_seen.fetch_add(1, std::memory_order_relaxed);
+      if (dedupe_hash[slot] == h && dedupe_self[slot] == self) {
+        uint64_t n = dedupe_skipped.fetch_add(1) + 1;
+        if (n == 1 || n % 100000 == 0)
+          std::fprintf(stderr,
+              "checkpoint setter_dedupe skipped=%llu seen=%llu "
+              "slot=%d name=%s\n",
+              (unsigned long long)n,
+              (unsigned long long)dedupe_seen.load(), slot,
+              com_slot_name(kind, slot));
+        c.gpr[RAX] = 0; return true;  // void setter, state already set
+      }
+      dedupe_hash[slot] = h; dedupe_self[slot] = self;
+    }
+  }
   // Inflight registry took 2 mutex + 64-scan per bridge call;
   // only Present (GPU wait) needs stuck-call naming.
   uint64_t inflight = is_present
