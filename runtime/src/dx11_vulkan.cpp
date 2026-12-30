@@ -3071,9 +3071,16 @@ const Backend* load_backend() {
   // driver/DXVK change cannot silently enable them.
   // Stock Adreno test switch, read by our DXVK patch (needs the
   // APK built from the same commit).
-  if (access("/sdcard/Download/dmc5-app/plain_shaders", F_OK) == 0) {
+  // Failed-shader audit 2026-12-30: all 19 stock-driver failed
+  // shaders (16 fs + 3 vs) carry SPV_KHR_float_controls2.
+  // Auto-enable plain SPIR-V on System driver (no custom driver
+  // env set by shell); Turnip baseline unchanged. Flag file
+  // still forces it on any driver for A/B.
+  if (!std::getenv("DMC5RT_GPU_DRIVER") ||
+      access("/sdcard/Download/dmc5-app/plain_shaders", F_OK) == 0) {
     setenv("DMC5RT_SPIRV_PLAIN", "1", 1);
-    std::fprintf(stderr, "checkpoint dxvk_plain_shaders on\n");
+    std::fprintf(stderr, "checkpoint dxvk_plain_shaders on driver=%s\n",
+                 std::getenv("DMC5RT_GPU_DRIVER") ? "custom" : "system");
   }
   // Stock-driver diagnosis: with this flag file DXVK writes every
   // shader's SPIR-V, so the ones named in "Failed to compile

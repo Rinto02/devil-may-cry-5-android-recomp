@@ -1099,6 +1099,31 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * whether the guard fired and what successful entries look
      * like. Bypass, not root: why the lookup source is empty
      * still needs objdump 0x1424c79c0-0x1424c7c00. */
+    /* Pattern-pointer crash (device 2026-12-30, lib 7be3394,
+     * presents7560 draw107478, after main menu): caller
+     * 0x142a21909 calls 0x142a25660(rcx=0, rdx=0xc8c8..c8);
+     * prior calls same caller rdx=0 succeed, crash call rdx is
+     * a 0xc8 fill pattern and [rdx+8] faults rip 0x142a25675
+     * rax=rcx=-1. Skip only non-canonical/pattern rdx, return
+     * -1 (the value already in rax/rcx at fault). Bypass:
+     * why caller passes pattern needs objdump
+     * 0x142a21880-0x142a21940 + 0x142a25660-0x142a25700. */
+    if (target == 0x142a25660ULL &&
+        (g[2] == 0xc8c8c8c8c8c8c8c8ULL ||
+         g[2] == 0x8080808080808080ULL ||
+         (g[2] >> 48) == 0xc8c8ULL)) {
+        static unsigned long g_a25660_guards;
+        if (++g_a25660_guards <= 32 || (g_a25660_guards % 65536) == 0)
+            fprintf(stderr,
+                    "checkpoint sig11_guard_a25660 count=%lu rcx=0x%llx "
+                    "rdx=0x%llx ret=0x%llx action=skip_return_-1\n",
+                    g_a25660_guards, (unsigned long long)g[1],
+                    (unsigned long long)g[2],
+                    (unsigned long long)ret_addr);
+        fflush(stderr);
+        g[0] = ~0ULL; g[4] = entry_rsp + 8; g[16] = ret_addr;
+        return;
+    }
     if (target == 0x1424c79c0ULL) {
         /* Repeat-call evidence 2026-12-30 (lib 52d12a6): guard
          * fired 5x, then SAME obj 0x700d808240 desc 0x145828500
