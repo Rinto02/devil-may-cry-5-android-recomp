@@ -602,6 +602,18 @@ static void guard_target(void *cpu, uint64_t target, const char *kind) {
                 i, (unsigned long long)v,
                 target_plausible(v) ? " plausible" : "");
     }
+    /* Caller context one-liner (2026-12-30 instant crash: guard
+     * skip_return_obj fed uninitialized obj to caller
+     * 0x1416cb1af, slot[2]=string dispatch). Plausible stack
+     * return addresses name the caller chain in one grep. */
+    fprintf(stderr, "checkpoint dispatch_guard callers:");
+    for (int i = 0; i < 16; i++) {
+        uint64_t v = 0;
+        if (g[4]) memcpy(&v, (void *)(uintptr_t)(g[4] + i * 8), 8);
+        if (target_plausible(v))
+            fprintf(stderr, " [%d]=0x%llx", i, (unsigned long long)v);
+    }
+    fprintf(stderr, "\n");
     fflush(stderr);
     recomp_fatal("dispatch_guard");
 }
@@ -1092,11 +1104,20 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
          * fired 5x, then SAME obj 0x700d808240 desc 0x145828500
          * crashed rip 0x1424c7a6e rax=0 -- object mutated after
          * first skip (qwords[2]=0x57, qwords[10]=obj+8), so the
-         * exact fresh shape missed the repeat call. Track every
-         * guarded obj+desc pair and skip repeats regardless of
-         * mutation (vtable must still match); also accept the
-         * mutated shape (q[1]=0, q[3..9]=0, q[2] free) for the
-         * two proven descriptors. Bypass, not root. */
+         * exact fresh shape missed the repeat call.
+         * BUT ab44a6a skipping ALL tracked/mutated repeats caused
+         * instant crash: early init callers (ret 0x1416cb15c-224)
+         * execute c79c0 successfully to initialize the object;
+         * skipping returned the uninitialized obj, caller loaded
+         * [obj]=0x144520c18 (type descriptor, not vtable) and
+         * dispatched slot[2]=UTF-16 string 0x680054004d0056.
+         * Return semantics: skip_return_obj is only tolerated by
+         * the fresh-shape callers proven in 52d12a6. So: skip
+         * fresh shape only, let mutated/tracked repeats EXECUTE
+         * (they init/succeed), except the proven menu-crash
+         * caller ret in [0x1404f5000,0x1404f5100) where the
+         * mutated repeat (q2=0x57) null-derefs. Bypass, not root:
+         * lookup source still needs objdump 0x1424c79c0-7c00. */
         static unsigned long g_c79c0_logs, g_c79c0_guards, g_c79c0_repeats;
         static uint64_t g_c79c0_tracked[64][2];
         static unsigned g_c79c0_tracked_n;
@@ -1113,7 +1134,11 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
         for (unsigned i = 0; i < g_c79c0_tracked_n && i < 64; i++)
             if (g_c79c0_tracked[i][0] == g[1] && g_c79c0_tracked[i][1] == g[2])
                 tracked = 1;
-        if (g_c79c0_logs < 32)
+        static unsigned long g_c79c0_known;
+        if (known_desc) g_c79c0_known++;
+        if (g_c79c0_logs < 32 ||
+            (known_desc && (g_c79c0_known <= 32 ||
+                            (g_c79c0_known % 256) == 0)))
             fprintf(stderr,
                     "checkpoint c79c0_entry #%lu count=%lu guards=%lu repeats=%lu "
                     "rcx=0x%llx rdx=0x%llx ret=0x%llx fresh=%d mutated=%d tracked=%d "
@@ -1125,7 +1150,10 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                     (unsigned long long)q[0], (unsigned long long)q[1],
                     (unsigned long long)q[2], (unsigned long long)q[3],
                     (unsigned long long)q[4], (unsigned long long)q[10]);
-        if (known_desc && q[0] == 0x144520c18ULL && (fresh || mutated || tracked)) {
+        int menu_caller = ret_addr >= 0x1404f5000ULL &&
+                          ret_addr < 0x1404f5100ULL;
+        if (known_desc && q[0] == 0x144520c18ULL &&
+            (fresh || (menu_caller && (mutated || tracked)))) {
             if (tracked) {
                 g_c79c0_repeats++;
                 if (g_c79c0_repeats <= 32 || (g_c79c0_repeats % 256) == 0)
