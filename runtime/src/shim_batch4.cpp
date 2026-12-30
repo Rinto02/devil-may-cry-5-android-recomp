@@ -1422,11 +1422,22 @@ void steam_dispatch(GuestCtx& c, int slot) {
         case 1: {                  // FileRead
           std::string name = A[0] ? rn(c, A[0], 512) : "";
           std::vector<uint8_t> data;
-          if (!steam_remote_read(name, data)) return done(0);
+          bool found = steam_remote_read(name, data);
           int32_t cap = (int32_t)A[2];
-          size_t n = cap < 0 ? 0 : std::min(data.size(), (size_t)cap);
-          if (n && guest_range(c, A[1], n))
+          // Device 2026-12-30: guest probes save with buf=NULL and
+          // treated ret=0 as "no save", rewriting data000.bin every
+          // launch + network-error dialog. A NULL-buffer probe of an
+          // existing file reports its size; real reads copy as before.
+          size_t n = !found ? 0
+              : (!A[1] || cap <= 0) ? data.size()
+              : std::min(data.size(), (size_t)cap);
+          if (found && A[1] && cap > 0 && n && guest_range(c, A[1], n))
             std::memcpy(guest_ptr(c, A[1]), data.data(), n);
+          std::fprintf(stderr,
+              "checkpoint steam_call remote FileRead name=%s found=%d "
+              "size=%zu buf=0x%llx cap=%d ret=%zu local_offline=1\n",
+              name.c_str(), found ? 1 : 0, data.size(),
+              (unsigned long long)A[1], cap, n);
           return done((uint64_t)n);
         }
         case 2: {                  // FileWriteAsync: do it now, report
@@ -1468,14 +1479,24 @@ void steam_dispatch(GuestCtx& c, int slot) {
         case 7: return fail_call();          // FileShare: server feature
         case 8: return done(1);              // SetSyncPlatforms (local)
         case 9: case 10: {                   // FileExists / FilePersisted
+          std::string name = A[0] ? rn(c, A[0], 512) : "";
           std::vector<uint8_t> data;
-          return done(steam_remote_read(A[0] ? rn(c, A[0], 512) : "",
-                                        data) ? 1 : 0);
+          bool found = steam_remote_read(name, data);
+          std::fprintf(stderr,
+              "checkpoint steam_call remote FileExists slot=%d name=%s "
+              "found=%d size=%zu local_offline=1\n",
+              slot, name.c_str(), found ? 1 : 0, data.size());
+          return done(found ? 1 : 0);
         }
         case 11: {                           // GetFileSize
+          std::string name = A[0] ? rn(c, A[0], 512) : "";
           std::vector<uint8_t> data;
-          return done(steam_remote_read(A[0] ? rn(c, A[0], 512) : "", data)
-                          ? (uint64_t)(uint32_t)data.size() : 0);
+          bool found = steam_remote_read(name, data);
+          std::fprintf(stderr,
+              "checkpoint steam_call remote GetFileSize name=%s found=%d "
+              "size=%zu local_offline=1\n",
+              name.c_str(), found ? 1 : 0, data.size());
+          return done(found ? (uint64_t)(uint32_t)data.size() : 0);
         }
         case 12: {                           // GetFileTimestamp
           std::string path = steam_remote_path(A[0] ? rn(c, A[0], 512) : "");
@@ -1491,7 +1512,13 @@ void steam_dispatch(GuestCtx& c, int slot) {
           return done((uint64_t)secs);
         }
         case 13: return done(0xFFFFFFFFull);  // sync platforms: all
-        case 14: return done((uint64_t)steam_remote_list().size());
+        case 14: {
+          auto list = steam_remote_list();
+          std::fprintf(stderr,
+              "checkpoint steam_call remote GetFileCount count=%zu "
+              "local_offline=1\n", list.size());
+          return done((uint64_t)list.size());
+        }
         case 15: {                           // GetFileNameAndSize
           auto list = steam_remote_list();
           if ((uint32_t)A[0] >= list.size()) return str_ret("");

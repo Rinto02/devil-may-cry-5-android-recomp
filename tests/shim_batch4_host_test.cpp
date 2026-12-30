@@ -373,6 +373,7 @@ int main() {
   std::memset(ctx.mem+C,0,32);
   CHECK(steam_call(remote,1,A,C,32)==11);     // FileRead
   CHECK(std::memcmp(ctx.mem+C,"hello-steam",11)==0);
+  CHECK(steam_call(remote,1,A,0,0)==11);      // FileRead NULL-buf probe = size
   CHECK(steam_call(remote,14)>=1);            // GetFileCount
   guest_write(ctx,B,(int32_t)0); guest_write(ctx,C,(int32_t)0);
   CHECK(steam_call(remote,16,B,C)==1);        // GetQuota

@@ -1095,7 +1095,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                 memcpy(&q[i], (void *)(uintptr_t)(g[1] + i * 8), 8);
         int fresh = q[0] == 0x144520c18ULL;
         for (int i = 1; i < 10; i++) if (q[i]) fresh = 0;
-        if (g_c79c0_logs < 32 || fresh)
+        if (g_c79c0_logs < 32)
             fprintf(stderr,
                     "checkpoint c79c0_entry #%lu count=%lu guards=%lu "
                     "rcx=0x%llx rdx=0x%llx ret=0x%llx fresh=%d "
@@ -1107,12 +1107,13 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                     (unsigned long long)q[0], (unsigned long long)q[1],
                     (unsigned long long)q[2], (unsigned long long)q[3],
                     (unsigned long long)q[4]);
-        if (fresh && g[2] == 0x145828500ULL) {
+        if (fresh && (g[2] == 0x145828500ULL || g[2] == 0x145464720ULL)) {
             g_c79c0_guards++;
             fprintf(stderr,
                     "checkpoint sig11_guard_c79c0 count=%lu obj=0x%llx "
-                    "ret=0x%llx action=skip_return_obj\n",
+                    "desc=0x%llx ret=0x%llx action=skip_return_obj\n",
                     g_c79c0_guards, (unsigned long long)g[1],
+                    (unsigned long long)g[2],
                     (unsigned long long)ret_addr);
             fflush(stderr);
             g[0] = g[1]; g[4] = entry_rsp + 8; g[16] = ret_addr;
