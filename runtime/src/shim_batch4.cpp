@@ -938,24 +938,80 @@ std::string steam_remote_path(const std::string& name) {
   if (flat.size() > 180) flat.resize(180);
   return save_dir() + "/steam_remote/" + flat;
 }
+// Device 2026-12-30: "No save data exists" every launch. Writes
+// were plain fopen("wb") truncating in place: a crash/kill around
+// the 12.9MB data000.bin write left a truncated/corrupt save the
+// guest then rejected on the next launch, forever. Writes are now
+// atomic (tmp+fsync+rename+dir fsync, same as save.cpp) and mirrored
+// to guest_fs/win64_save so the Steam view and the local-file view
+// of the save can never disagree.
+bool steam_write_atomic(const std::string& path, const uint8_t* data,
+                        size_t n) {
+  std::error_code ec;
+  auto dir = std::filesystem::path(path).parent_path();
+  std::filesystem::create_directories(dir, ec);
+  if (ec) return false;
+  std::string tmp = path + ".tmp";
+  FILE* f = std::fopen(tmp.c_str(), "wb");
+  if (!f) return false;
+  bool ok = n == 0 || std::fwrite(data, 1, n, f) == n;
+  if (ok && std::fflush(f) != 0) ok = false;
+#if defined(__unix__) || defined(__ANDROID__)
+  if (ok && ::fsync(::fileno(f)) != 0) ok = false;
+#endif
+  ok = (std::fclose(f) == 0) && ok;
+  if (!ok) { std::remove(tmp.c_str()); return false; }
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) { std::remove(tmp.c_str()); return false; }
+#if defined(__unix__) || defined(__ANDROID__)
+  int dfd = ::open(dir.c_str(), O_RDONLY);
+  if (dfd >= 0) { ::fsync(dfd); ::close(dfd); }
+#endif
+  return true;
+}
+std::string steam_mirror_path(const std::string& name) {
+  std::string flat = std::filesystem::path(
+      steam_remote_path(name)).filename().string();
+  if (flat.empty()) return "";
+  const char* root = std::getenv("DMC5RT_GUEST_ROOT");
+  std::string base = root && *root ? root : "guest_fs";
+  return base + "/win64_save/" + flat;
+}
 bool steam_remote_write(const std::string& name, const uint8_t* data,
                         size_t n) {
   std::string path = steam_remote_path(name);
   if (path.empty()) return false;
-  std::error_code ec;
-  std::filesystem::create_directories(save_dir() + "/steam_remote", ec);
-  if (ec) return false;
-  FILE* f = std::fopen(path.c_str(), "wb");
-  if (!f) return false;
-  bool ok = n == 0 || std::fwrite(data, 1, n, f) == n;
-  ok = ok && std::fclose(f) == 0;
+  bool ok = steam_write_atomic(path, data, n);
+  std::string mirror = steam_mirror_path(name);
+  bool mok = !mirror.empty() && steam_write_atomic(mirror, data, n);
+  std::fprintf(stderr,
+      "checkpoint save_persist write name=%s bytes=%zu steam=%d "
+      "mirror=%d dir=%s\n", name.c_str(), n, ok ? 1 : 0, mok ? 1 : 0,
+      save_dir().c_str());
   return ok;
 }
 bool steam_remote_read(const std::string& name, std::vector<uint8_t>& out) {
+  static bool probed = false;
+  if (!probed) {  // one startup line: what saves exist at launch
+    probed = true;
+    std::error_code ec;
+    std::fprintf(stderr, "checkpoint save_persist probe dir=%s files=",
+                 save_dir().c_str());
+    for (auto& e : std::filesystem::directory_iterator(
+             save_dir() + "/steam_remote", ec))
+      if (e.is_regular_file(ec))
+        std::fprintf(stderr, "%s:%llu ", e.path().filename().string().c_str(),
+                     (unsigned long long)e.file_size(ec));
+    std::fprintf(stderr, "\n");
+  }
   std::string path = steam_remote_path(name);
   if (path.empty()) return false;
   FILE* f = std::fopen(path.c_str(), "rb");
-  if (!f) return false;
+  if (!f) {  // fall back to the guest_fs/win64_save mirror
+    std::string mirror = steam_mirror_path(name);
+    if (!mirror.empty()) f = std::fopen(mirror.c_str(), "rb");
+    if (!f) return false;
+  }
   out.clear();
   uint8_t buf[8192]; size_t n;
   while ((n = std::fread(buf, 1, sizeof buf, f)) > 0)
