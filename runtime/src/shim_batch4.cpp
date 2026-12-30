@@ -3379,8 +3379,12 @@ void di_fill_state(GuestCtx& c, uint64_t self, uint64_t at, uint32_t cb) {
     else if (u) pov = 0; else if (r) pov = 9000;
     else if (d) pov = 18000; else if (l) pov = 27000;
     std::memcpy(buf + 32, &pov, 4);  // rgdwPOV[0] after slider[2]
-    // Xbox DInput button order: A B X Y LB RB Back Start L3 R3.
-    static const uint32_t order[] = {PAD_A, PAD_B, PAD_X, PAD_Y, PAD_LB,
+    // RE Engine DInput button order (device 2026-12-30): guest
+    // confirm fired on rgbButtons[1] (overlay B in A B X Y order),
+    // Enter/A never confirmed the save dialog. PlayStation-style
+    // order X A B Y puts confirm (A/Cross) at button 1, cancel
+    // (B/Circle) at button 2.
+    static const uint32_t order[] = {PAD_X, PAD_A, PAD_B, PAD_Y, PAD_LB,
         PAD_RB, PAD_SELECT, PAD_START, PAD_L3, PAD_R3};
     for (int i = 0; i < 10; i++)
       if (pad.buttons & order[i]) buf[48 + i] = 0x80;
@@ -3405,7 +3409,7 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
   {
     static std::map<uint32_t, int> seen;
     uint32_t key = (kind << 16) | (uint32_t)slot;
-    if (kind >= kAWbemLocator && kind != kADInput) {
+    if (kind >= kAWbemLocator && kind <= kAWbemSink) {
       g_ac.wbem_com++;
       g_ac.wbem_last = kind * 100 + (uint32_t)slot;
       std::fprintf(stderr, "checkpoint wbem com kind=%u slot=%d name=%s self=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx s0=0x%llx s1=0x%llx\n",
@@ -4339,7 +4343,7 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
         Ev evs[16]; int nev = 0;
         {
           std::lock_guard<std::mutex> lock(dm);
-          static const uint32_t order[] = {PAD_A, PAD_B, PAD_X, PAD_Y, PAD_LB,
+          static const uint32_t order[] = {PAD_X, PAD_A, PAD_B, PAD_Y, PAD_LB,
               PAD_RB, PAD_SELECT, PAD_START, PAD_L3, PAD_R3};
           for (int i = 0; i < 10; i++) {
             const bool now = pad.buttons & order[i];

@@ -1073,6 +1073,53 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
         g[0] = 0; g[4] = entry_rsp + 8; g[16] = ret_addr;
         return;
     }
+    /* Menu-transition null-lookup guard (device 2026-12-29/30,
+     * presents~3120 and again 6840 after save create): entry
+     * 0x1424c79c0(rcx=obj, rdx=0x145828500 static descriptor)
+     * subcalls 0x1424c8f50, then inline lookup after ret
+     * 0x1424c7a34 yields rax=0 and [rax+8] faults at
+     * 0x1424c7a6e. Fault object vtable=0x144520c18, qwords[1..9]
+     * all zero (fresh object, lookup source never populated).
+     * The 54fbc4b subret dummy guard fired 0 times: null is
+     * inline, not the subcall return. Skip exactly this
+     * fresh-object shape and return the object; log every skip
+     * plus first entries of any shape so the next log proves
+     * whether the guard fired and what successful entries look
+     * like. Bypass, not root: why the lookup source is empty
+     * still needs objdump 0x1424c79c0-0x1424c7c00. */
+    if (target == 0x1424c79c0ULL) {
+        static unsigned long g_c79c0_logs, g_c79c0_guards;
+        uint64_t q[10] = {0};
+        if (ptr_plausible(g[1]))
+            for (int i = 0; i < 10; i++)
+                memcpy(&q[i], (void *)(uintptr_t)(g[1] + i * 8), 8);
+        int fresh = q[0] == 0x144520c18ULL;
+        for (int i = 1; i < 10; i++) if (q[i]) fresh = 0;
+        if (g_c79c0_logs < 32 || fresh)
+            fprintf(stderr,
+                    "checkpoint c79c0_entry #%lu count=%lu guards=%lu "
+                    "rcx=0x%llx rdx=0x%llx ret=0x%llx fresh=%d "
+                    "qwords=%llx,%llx,%llx,%llx,%llx\n",
+                    dispatch_no, ++g_c79c0_logs, g_c79c0_guards,
+                    (unsigned long long)g[1],
+                    (unsigned long long)g[2],
+                    (unsigned long long)ret_addr, fresh,
+                    (unsigned long long)q[0], (unsigned long long)q[1],
+                    (unsigned long long)q[2], (unsigned long long)q[3],
+                    (unsigned long long)q[4]);
+        if (fresh && g[2] == 0x145828500ULL) {
+            g_c79c0_guards++;
+            fprintf(stderr,
+                    "checkpoint sig11_guard_c79c0 count=%lu obj=0x%llx "
+                    "ret=0x%llx action=skip_return_obj\n",
+                    g_c79c0_guards, (unsigned long long)g[1],
+                    (unsigned long long)ret_addr);
+            fflush(stderr);
+            g[0] = g[1]; g[4] = entry_rsp + 8; g[16] = ret_addr;
+            return;
+        }
+        fflush(stderr);
+    }
     uint64_t last_target = target;
     if (!route_special(cpu, target))
         run_guest(resolve(target, kind), cpu, &last_target, entry_rsp);

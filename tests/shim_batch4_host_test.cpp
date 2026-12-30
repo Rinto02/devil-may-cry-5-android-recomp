@@ -591,7 +591,7 @@ int main() {
         CHECK(ctx.mem[E+0x1C]==0x80);  // DIK_RETURN
         CHECK(ctx.mem[E+0xC8]==0x80);  // DIK_UP
         input_clear(); }
-      // Pad instance GUID device serves DIJOYSTATE2 button 0 = A.
+      // Pad instance GUID device serves DIJOYSTATE2 button 1 = A (RE Engine confirm).
       { const uint8_t guid[16] = {0x5E,0x04,0x8E,0x02,0x01,0x00,0x00,0x00,
                                   0x00,0x00,0x50,0x49,0x44,0x56,0x49,0x44};
         std::memcpy(ctx.mem+C, guid, 16);
@@ -606,7 +606,8 @@ int main() {
         std::memset(ctx.mem+E,0,272);
         ctx.gpr[RCX]=dev; ctx.gpr[RDX]=272; ctx.gpr[8]=E; gs(ctx);
         CHECK(ctx.gpr[RAX]==0);
-        CHECK(ctx.mem[E+48]==0x80);    // rgbButtons[0]
+        CHECK(ctx.mem[E+48]==0);       // rgbButtons[0] = X, not A
+        CHECK(ctx.mem[E+49]==0x80);    // rgbButtons[1] = A confirm
         int32_t lx=0; guest_read(ctx,E,lx); CHECK(lx==65535);
         input_clear(); }
     } }
