@@ -44,6 +44,11 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -268,9 +273,53 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (nativeLoaded) nativeLifecycle(event);
     }
 
+
+    // Immersive fullscreen: hide status + navigation bars and lay the
+    // surface out edge-to-edge into the display cutout (notch), so the
+    // game fills the whole panel. Bars reappear transiently on swipe.
+    // Called on create/resume/focus: dialogs, recents and surface
+    // changes all make Android restore the bars.
+    private void applyImmersiveFullscreen() {
+        Window w = getWindow();
+        if (w == null) return;
+        w.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN
+                | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        w.setStatusBarColor(0x00000000);
+        w.setNavigationBarColor(0x00000000);
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams lp = w.getAttributes();
+            lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            w.setAttributes(lp);
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            w.setStatusBarContrastEnforced(false);
+            w.setNavigationBarContrastEnforced(false);
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            w.setDecorFitsSystemWindows(false);
+            WindowInsetsController c = w.getInsetsController();
+            if (c != null) {
+                c.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                c.hide(WindowInsets.Type.statusBars()
+                        | WindowInsets.Type.navigationBars());
+            }
+        } else {
+            w.getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        applyImmersiveFullscreen();
         installCrashLogger();
         lifecycle("onCreate sdk=" + Build.VERSION.SDK_INT
                 + " device=" + Build.MANUFACTURER + " " + Build.MODEL
@@ -304,6 +353,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 + (vulkanLevel ? "" : " (native fallback log expected)"));
 
         FrameLayout root = new FrameLayout(this);
+        root.setFitsSystemWindows(false);
+        root.setOnApplyWindowInsetsListener((v, insets) -> WindowInsets.CONSUMED);
         SurfaceView surfaceView = new SurfaceView(this);
         surfaceView.getHolder().addCallback(this);
         surfaceView.setFocusable(true);
@@ -351,6 +402,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // Added last so it stays on top: START hides the bars, never this.
         logButton = buildLogButton(); root.addView(logButton);
         setContentView(root);
+        applyImmersiveFullscreen();
         surfaceView.requestFocus();
         showLastExit();
     }
@@ -360,6 +412,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     protected void onResume() {
         super.onResume();
+        applyImmersiveFullscreen();
         lifecycle("onResume");
         if (nativeLoaded) nativeResume();
         handler.removeCallbacks(statusTick);
@@ -388,6 +441,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         lifecycle("onWindowFocusChanged focus=" + hasFocus);
+        if (hasFocus) applyImmersiveFullscreen();
         if (!hasFocus && gamepad != null) gamepad.releaseAll();
         if (!hasFocus && padButtons != 0) {
             // Focus loss while a button is held: clear pad state honestly.
