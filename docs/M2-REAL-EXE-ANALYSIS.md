@@ -105,4 +105,5 @@ stored in this repository. No whole-image lift or DMC5 boot is claimed.
 
 The HOLD below is superseded: **Gate B PASS** (2026-12-25),
 whole-image lift/compile complete, entry executing on device.
-Current gate is Wwise audio init. See status block above.
+Update 2026-12-30: game boots with picture/sound/save/input via
+custom Turnip; main menu/gameplay unproven. See `docs/STATUS.md`.

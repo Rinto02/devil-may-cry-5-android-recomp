@@ -672,3 +672,33 @@ proof pending: shader/present/title not claimed.
   survived before, 12M after.
 - Still open: plain loads/stores keep ARM ordering, weaker than x86.
 
+
+## 2026-12-29/30 Real draw, sound, black screen root, BOOT with picture
+
+- 2026-12-29: XAudio2 real-queue fix; real graphics draw and audible
+  sound device-proven, screen black. `bb_pixel nonzero=0/921600`
+  proved the backbuffer itself was black. Every stock-driver run:
+  17 DXVK pipeline compile failures (`-13 VK_ERROR_UNKNOWN`), mostly
+  `B10G11R11_UFLOAT` HDR, DXVK-native 3.2.1 and Sarek 3.0.2 alike.
+  Config batches exhausted (17→17→17). Audit conclusion: stock
+  Adreno 825 shader compiler fails RE Engine HDR pipelines, composite
+  stays black; proof = driver A/B.
+- Turnip loader (`6db08e2`): Driver System/Custom zip, internal
+  extract + `meta.json`, libadrenotools (BSD-2, credited), loud stock
+  fallback, DXVK `vkGetInstanceProcAddr` handoff.
+- **2026-12-30 BOOT:** custom Turnip A8xx driver, ATTENTION save
+  dialog rendered, presents=5040 shader=3650 (prewarm done)
+  draw=44145, `bb_pixel nonzero=921600/921600`. Screenshot:
+  `docs/assets/boot-2026-12-30.jpg`.
+- Input: DirectInput enumerated zero devices (root); gamepad device
+  merging touch overlay + physical pad (`d0a1779`), A=confirm button
+  order X A B Y (`c6a0c1d`). Save created (`data000.bin` 12.9 MB);
+  FileRead NULL-probe returning 0 caused save/network dialog loop,
+  fixed to return existing size (`16cba11`).
+- Fullscreen/notch/nav-hide (`e8e43ca`, launch-guarded `21821d6`),
+  owner-confirmed. Local leaderboard completion (`52d12a6`):
+  advanced presents=7080 shader=4071 draw=122878, then sig11
+  `rip=0x1424c7a6e rax=0` before main menu; guard had fired 5 times,
+  object mutated (`qwords[2]=0x57`) so fresh-shape check missed the
+  repeat. Repeat guard tracks obj+desc (`ab44a6a`) — bypass, device
+  proof pending. Main menu/gameplay/FPS unproven.

@@ -6,9 +6,18 @@ Current status and next steps: [STATUS.md](../docs/STATUS.md).
 
 Sections below describe the shell; dated status notes are history.
 
-## Status (Phase C/E prep, honest stub)
+## Current shell (2026-12-30)
 
-What exists now is a **diagnostic shell only**: a Java `MainActivity`
+The shell runs the game: it loads the Termux-built library
+(`docs/APP-LIB.md`), offers a Driver System/Custom-zip picker (custom
+Turnip required on Adreno 825 — stock driver renders black), immersive
+fullscreen with notch/nav/status bars hidden, touch overlay + physical
+gamepad input, LOG export and crash reporting. Boot/picture/save/input
+are device-proven; main menu/gameplay/FPS are not (`docs/STATUS.md`).
+
+## History: Phase C/E prep shell (dated record)
+
+What existed then was a **diagnostic shell only**: a Java `MainActivity`
 (lifecycle/surface/touch/gamepad/keyboard events, status overlay) plus a
 native Vulkan clear/present loop (`app/src/main/cpp/native_main.cpp`) that
 creates instance/surface/swapchain on the `ANativeWindow` and presents an

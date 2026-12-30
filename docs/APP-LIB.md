@@ -34,11 +34,15 @@ first press asks for "All files access" (the game folder is read from
 ## Limits
 
 - One run per app start; leaving the app while it runs loses the window.
-- Black screen after START is expected until the game draws: the
-  status line at the top shows the live milestone from the run log
-  (`presents=… shader=… draw=… clear=… log=…KB`), so black +
-  `presents=3 draw=0` means init reached Present but no draw yet.
-- **LOG** stays visible top-right after START (the bars hide, it does
+- Pick a **custom Turnip driver** (Driver button → Custom zip) on
+  Adreno 825: the stock driver fails the game's HDR pipeline compiles
+  and the picture stays black even though presents/draw rise
+  (2026-12-30, see `docs/STATUS.md`). With Turnip the game boots to
+  its save dialog; the status line shows the live milestone
+  (`presents=… shader=… draw=…`). Shader count flat at 3650 = prewarm
+  done, not stuck.
+- The game runs immersive fullscreen (notch/status/navigation bars
+  hidden). **LOG** stays visible top-right after START (the bars hide, it does
   not). It shows the log tail with **Copy all** and **Export** (full
   log to a file you pick). Once All-files access is granted the log
   is also mirrored to `Download/dmc5-app/run.log` for Termux:

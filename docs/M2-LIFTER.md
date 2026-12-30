@@ -271,5 +271,5 @@ tracing. Gate B not passed; Phase C not started. No boot/FPS claim.
 
 **Gate B PASS** (2026-12-25) supersedes every "M2 remains HOLD"
 below: whole-image lift/compile 179/179, differential 46/46, entry
-executing on device past 13.19M dispatches. Current gate is Wwise
-audio init. See status block above.
+executing on device past 13.19M dispatches. Update 2026-12-30: game boots with picture/sound/save/input via
+custom Turnip; main menu/gameplay unproven. See `docs/STATUS.md`.

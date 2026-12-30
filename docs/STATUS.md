@@ -1,62 +1,80 @@
-# Project status (2026-12-28)
+# Project status (2026-12-30)
 
 The one place for current status. Other documents link here.
 
-**The game does not boot yet.** No draw call, no game picture.
+**The game BOOTS with a real picture** on the owner's REDMI Turbo 4 Pro
+(Adreno 825) using a user-picked custom Turnip Vulkan driver.
+**Main menu / title (D5), gameplay (D6) and FPS are NOT proven yet** —
+the latest run advanced past the save dialog and crashed before the
+main menu; a repeat-guard bypass (`ab44a6a`) is pushed and awaiting
+device proof.
 
-Latest APK run (2026-12-28 evening): real DXVK device and swapchain,
-Presents reached, then loading stops (`reads=232`, `draw=0`). The old
-"Wwise" crash was DirectInput and is fixed on the build machine.
-Guest `xchg`/`lock` instructions were not atomic; fixed by
-postprocess (needs a phone rebuild), a likely cause of the stall.
+![Boot proof 2026-12-30](assets/boot-2026-12-30.jpg)
+
+*2026-12-30: "ATTENTION — No save data exists" dialog rendered by the
+game itself, presents=5040, shader=3650, draw=44145, custom Turnip.*
 
 ## Proven on the phone (REDMI Turbo 4 Pro, Adreno 825)
 
 | Item | Evidence |
 |---|---|
-| Lift and ARM64 compile of the whole exe | 179/179 chunks, Gate B PASS |
-| Game init in Termux: constructors, window, pak and patches, config | device logs |
-| Steam local/offline gate | `steam_init ret=1 local_offline=1` |
-| D3D11 device, swapchain, shader creation, clear, Present (fake COM, no picture) | `presents=20 shader=70 clear=50 draw=0` |
-| Android shell window (Vulkan clear/present) | screenshots |
-| DXVK D3D11 triangle on the stock driver (separate test app) | `RESULT: PASS` |
+| Lift and ARM64 compile of the whole exe | 179/179 chunks, 178,664 functions, Gate B PASS |
+| Boot + real picture (custom Turnip) | presents=5040 shader=3650 draw=44145, `bb_pixel nonzero=921600/921600`, screenshot above |
+| Shader prewarm complete | shader=3650 then flat while draw rises (`shader_prewarm_done` marker); later shader=4071 as menu assets load |
+| Audible sound | owner-confirmed 2026-12-29 (XAudio2/Wwise path) |
+| Save data created | `data000.bin` 12.9 MB + slot files written on device |
+| Input | touch overlay + physical gamepad via DirectInput gamepad device; A=confirm (X A B Y order) |
+| Fullscreen | immersive mode, notch/nav/status bars hidden, owner-confirmed 2026-12-30 |
+| Advanced past save dialog | presents=7080 shader=4071 draw=122878 before the crash below |
+| Steam local/offline gate | `steam_init ret=1 local_offline=1`, no online claim |
+| Custom driver loader | Driver System/Custom zip in app, libadrenotools (BSD-2), loud stock fallback |
 
-## Proven on the build machine only (not yet on the phone)
+## Known roots / honest labels
 
-| Item | Test |
-|---|---|
-| COM bridge to real DXVK: draw, depth clear, Map, Present | `dxvk-test/test_bridge_host.sh` |
-| APK loading a Termux-built library | same script (probe), `tests/test_app_lib_mock.sh` |
-| Loading-stall fixes (events, waitables, fences) | host tests |
-| Wwise pre-sink fixes and audio endpoint gaps | host tests |
-| Memory check fix (fresh heap pages read as unmapped) | `tests/guest_vma_host_test.cpp` |
-| Wait timeout read from the right register (WaitForMultiple, MsgWait), a possible cause of the stall | `tests/shim_batch3_host_test.cpp` |
-| APK: LOG button stays visible, live status line, log export | mock test and CI only |
+- **Black screen root (fixed by driver choice):** the stock Adreno 825
+  Vulkan driver fails 17 HDR (`B10G11R11_UFLOAT`) pipeline compiles
+  (`VK_ERROR_UNKNOWN -13`) in DXVK-native 3.2.1 and Sarek 3.0.2 alike,
+  so RE Engine's HDR scene composite stayed black. A custom Turnip
+  A8xx driver renders correctly. Config knobs were exhausted first
+  (fail count 17→17→17); do not reshuffle them.
+- **Crash before main menu (open):** sig11 `rip=0x1424c7a6e rax=0`,
+  inline lookup returns null. Guards `c6a0c1d`/`16cba11`/`ab44a6a`
+  skip the proven fresh/mutated object shapes — **bypass, not root
+  fix**. `ab44a6a` device proof pending; root needs objdump
+  `0x1424c79c0–0x1424c7c00` from the owner's copy.
+- **DXVK 3.2 UAV counter bug** (upstream issue #6126): D3D11
+  `InterlockedAdd` becomes two `OpAtomicAdd` in SPIR-V; reproducer
+  passes on DXVK 3.1.1. Our bundled DXVK-native 3.2.1 carries it —
+  not the proven menu-crash root, but prefer 3.1.1/fixed build when
+  choosing a DXVK version for gameplay compute correctness.
+- Wwise Term guard remains a bypass label; audible sound is proven
+  through the later XAudio2 path regardless.
 
-## Open problems
+## Open / unproven
 
-1. **Loading stall**: after 20 Presents the game stops reading files and
-   waits; `draw=0`. Fixes are in, device rerun needed.
-2. **Audio**: Wwise sink is never created. The Term guard is a bypass,
-   not a fix. No audible sound.
-3. **Picture**: Termux has no window, so DXVK can only present inside
-   the APK. The game has not been run inside the APK.
+1. **Main menu / title (D5)** — crash above; `ab44a6a` test pending.
+2. **Gameplay (D6), FPS, heat** — no claim; presents/sec in dialog
+   logs is not a gameplay FPS number. Resolution is clamped
+   1280x720 (owner-approved).
+3. **In-APK Prepare** (lift/compile inside the app) — scaffolding
+   only; the game library is still built in Termux
+   (`docs/APP-LIB.md`) and loaded by the app.
+4. Save load round-trip, DLC detection from the owner's files,
+   lifecycle/background survival.
 
 ## Next steps, in order
 
-1. **Game rerun in Termux** with the newest code:
+1. **Device test `ab44a6a`** (lib-only, no APK install):
 
-       git pull
-       rm -rf ~/dmc5-lift-local/rt-obj
-       ENTRY_CALL=1 bash tools/link_entry.sh 2>&1 | tee /sdcard/Download/dmc5-run.log
+       cd ~/dmc5 && git pull && bash tools/build_app_lib.sh
 
-   Success looks like: `presents` above 20, `reads` above 232, or
-   `draw` above 0. Send `dmc5-run.log`.
-2. **APK probe** (no game files), `docs/APP-LIB.md` step 1. Success:
-   colors on screen and `apptest RESULT: PASS`.
-3. After both: **game inside the APK** with DXVK, `docs/APP-LIB.md`
-   step 2. First target is the first `draw` and a first picture.
-4. Then title screen, audio, controls, saves, gameplay, FPS and heat.
+   Load only `libdmc5game.so` + `libc++_shared.so`, Driver Custom
+   Turnip, START, touch A at the dialog. Pass: crash-free main menu,
+   presents past 7080 / shader past 4071, screenshot + LOG.
+2. Main-menu navigation (touch + gamepad), then gameplay + FPS/heat
+   measurement at 1280x720.
+3. Root-fix the c79c0 null lookup with owner-supplied objdump;
+   remove guards only with evidence.
 
 No date is promised.
 
@@ -64,3 +82,4 @@ No date is promised.
 
 One workflow (`.github/workflows/build.yml`), one APK:
 `dmc5-recomp-apk`. It contains the shell and DXVK, no game code.
+The game library is built on the player's phone from their own copy.

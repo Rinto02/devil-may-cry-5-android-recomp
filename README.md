@@ -6,9 +6,22 @@ the game's x86_64 code is translated ahead of time, on the player's own
 machine, from the player's own legally owned copy, into native ARM64 code.
 No emulation, no JIT, no shader Prepare step.
 
-> **Status (2026-12-28):** the whole game is lifted and compiled, and
-> its init runs on the phone up to Present 20. **It does not boot yet**
-> (no draw, no picture). Details and next steps: [docs/STATUS.md](docs/STATUS.md).
+> **Status (2026-12-30): the game BOOTS with a real picture** on the
+> owner's REDMI Turbo 4 Pro (Adreno 825) using a user-picked custom
+> Turnip driver: shader prewarm 3,650, presents 5,040, draw 44,145,
+> backbuffer fully non-black, audible sound, save data created, touch +
+> gamepad input working, fullscreen. It has advanced past the save
+> dialog (presents 7,080, shader 4,071, draw 122,878) but then crashed
+> before the main menu; a repeat-guard bypass (`ab44a6a`) is pushed and
+> awaiting device proof. **Main menu / title (D5), gameplay (D6) and
+> FPS are NOT proven yet.** Details: [docs/STATUS.md](docs/STATUS.md).
+
+![Boot proof 2026-12-30](docs/assets/boot-2026-12-30.jpg)
+
+*2026-12-30, REDMI Turbo 4 Pro (Adreno 825), custom Turnip driver:
+the game rendering its "ATTENTION — No save data exists" dialog at
+presents=5040, shader=3650, draw=44145. Boot/picture proof only —
+main menu and gameplay are not proven yet.*
 > This repository contains no game code, no generated code, no game files,
 > no keys, and no assets. Generated code is produced locally by each player
 > from their own copy and must never be committed here.
@@ -27,7 +40,8 @@ is only host-tested, open problems and next steps.
 - Static recompilation is the only route to a genuinely native ARM64
   build. The lift itself finished on the owner's phone in a day
   (2026-12-25); the remaining work is runtime/render/audio gates.
-  No boot date is promised. See `PLAN.md`.
+  Boot/picture landed 2026-12-30 (above); main menu/gameplay/FPS
+  are still unproven and no date is promised. See `PLAN.md`.
 
 ## How it works
 
@@ -58,7 +72,9 @@ is only host-tested, open problems and next steps.
 
 ## Legal / clean-tree rules
 
-- Never commit: game executables/DLLs, generated code, game assets,
+- Never commit: game executables/DLLs, generated code, game assets
+  (the one boot screenshot above is the owner's own device capture,
+  kept as status evidence),
   shader caches, keys, firmware, saves, or dumps.
 - CI runs `tools/check_clean_tree.py` and fails if any appear.
 - Bring your own copy. This project ships no Capcom content.

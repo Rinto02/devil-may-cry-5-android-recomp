@@ -2,10 +2,15 @@
 
 **Document purpose:** the working, end-to-end plan from the current repository state to a tested Android build that can attempt to start the player's own Devil May Cry 5 installation.
 
-**Reality check (2026-12-28):** the game does not boot yet. Whole-image
-lift and compile are done, init runs on the phone to Present 20 with no
-draw. The current status table and next steps are in
-[docs/STATUS.md](docs/STATUS.md). No boot date is promised.
+**Reality check (2026-12-30): the game BOOTS with a real picture** on
+the owner's REDMI Turbo 4 Pro (Adreno 825) with a user-picked custom
+Turnip driver — shader prewarm 3,650, presents 5,040, draw 44,145,
+audible sound, save created, input and fullscreen working; advanced
+to presents 7,080 / shader 4,071 / draw 122,878 before a crash before
+the main menu (repeat-guard bypass `ab44a6a` awaiting device proof).
+That is D4 complete + first real game frame; **D5 title/main menu,
+D6 gameplay and FPS remain ⬜**. Current status:
+[docs/STATUS.md](docs/STATUS.md). No date is promised.
 
 No game executable, game assets, generated game code, shader cache, Steam credentials, or signing key may be committed. All executable analysis and code generation remain local to the player's legally owned copy. Do not unpack, patch, defeat, or bypass protection. If the clean-room workflow cannot analyze or execute the required code without circumvention, stop and document the blocker.
 
@@ -33,26 +38,28 @@ Every report must name the highest level actually demonstrated. Never call D1/D2
 
 Verified from the current `main` branch files:
 
-- `README.md` status: lift/compile complete, init to D3D11
-  swapchain/backbuffer on device, Wwise gate, game does not boot yet.
+- `README.md` status (2026-12-30): game boots with picture/sound/save/
+  input/fullscreen on device via custom Turnip; main menu/gameplay/FPS
+  unproven.
 - `PLAN.md` execution status below is the evidence record; Gate B PASS.
 - `docs/M2-REAL-EXE-ANALYSIS.md` / `docs/M2-LIFTER.md` are the dated
   M2 record; their HOLD claims are superseded by Gate B PASS.
 - `runtime/` is the hand-written Win32/COM/CRT shim surface (553/553
   imports registered), device-proven through entry, global ctors,
   window, pak load and D3D11 setup.
-- `android/` shell is D1/D3 device-proven (Vulkan clear/present);
-  game code is not integrated into the APK yet.
+- `android/` shell is device-proven running the game (Termux-built
+  library loaded in the APK, custom Turnip driver picker, immersive
+  fullscreen, touch/gamepad overlay).
 - `.github/workflows/build.yml` (the only workflow) builds and tests
   the runtime and DXVK bridge, and the one APK (stable signing via
   secrets).
-- D3D11/DXGI COM objects are device-proven to backbuffer RTV; the
-  DXVK COM bridge (factory→context slots 3–147) is host/CI-proven
-  opt-in (`DMC5RT_DXVK=1`), game shader/Present through it ⬜.
-- WASAPI/XAudio2 COM objects + PCM ring + AAudio output stream exist;
-  audible output ⬜ (Wwise init never reaches device creation yet).
-- Raw Input virtual keyboard/mouse/gamepad + Android frontend
-  device-arrival notification exist host/CI-side; device proof ⬜.
+- D3D11/DXGI COM bridge to DXVK-native is device-proven end to end:
+  real game draw/Present/picture (2026-12-30, custom Turnip; the stock
+  Adreno 825 driver fails 17 HDR pipeline compiles and renders black).
+- XAudio2/Wwise path is device-proven to audible sound (2026-12-29).
+- Input is device-proven: touch overlay + physical gamepad through a
+  DirectInput gamepad device (A=confirm after the X A B Y order fix),
+  Raw Input keyboard/mouse.
 
 ### Pinned executable identity
 
@@ -70,7 +77,30 @@ Use only the exact build represented by the following metadata. If the local exe
 
 ---
 
-## Execution status (evidence ticks, updated 2026-12-28)
+## Execution status (evidence ticks, updated 2026-12-30)
+
+2026-12-30 (device, REDMI Turbo 4 Pro / Adreno 825, custom Turnip):
+
+- ✅ **Game BOOTS with real picture**: ATTENTION save dialog rendered,
+  presents=5040 shader=3650 (prewarm done) draw=44145,
+  `bb_pixel nonzero=921600/921600`; screenshot in `README.md`.
+  Root of the earlier black screen: stock Adreno 825 driver fails 17
+  HDR (`B10G11R11_UFLOAT`) pipeline compiles (-13); the custom Turnip
+  loader (`6db08e2`, libadrenotools, user-picked driver zip) fixed it.
+- ✅ Audible sound (2026-12-29), save data created on device
+  (`data000.bin` 12.9 MB), touch + physical gamepad input (DirectInput
+  gamepad `d0a1779`; A=confirm order fix `c6a0c1d`), immersive
+  fullscreen/notch/nav-hide (`21821d6`, owner-confirmed).
+- ✅ Advanced past the save dialog: presents=7080 shader=4071
+  draw=122878 (menu asset load started), then sig11
+  `rip=0x1424c7a6e rax=0` before the main menu. Repeat-guard bypass
+  `ab44a6a` pushed; device proof ⬜. Honest label: bypass, not root fix.
+- ⬜ D5 title/main menu, D6 gameplay, FPS/heat, in-APK Prepare
+  (lift/compile on phone), save load round-trip proof.
+
+2026-12-29 (device): real graphics draw + audible sound, screen black
+(stock driver, above); DXVK config batches exhausted 17→17→17 pipeline
+fails; audit → Turnip loader decision.
 
 2026-12-28:
 
@@ -238,8 +268,8 @@ parallel; prep only, gates unchanged):
 - ✅ Phase G prep: audio ring + atomic private save (host test).
   2026-12-27: AAudio stream, save bundle import/export UI, remap +
   touch buttons host/CI ✅; audible/in-game proof ⬜ (below).
-- ⬜ Phase H title / Phase I gameplay: lift/compile/link/entry done
-  and device-proven to the Wwise gate (below); title/gameplay ⬜.
+- ⬜ Phase H title / Phase I gameplay: boot/picture/save/input proven
+  2026-12-30 (above); title/main menu and gameplay still ⬜.
 
 Entry/init on device (2026-12-26, owner Termux reruns, whole-category
 batches, CI green each; detail in `docs/ENGINEERING-LOG.md`):

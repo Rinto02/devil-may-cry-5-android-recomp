@@ -50,4 +50,5 @@ M2 lift on pinned build; AVX gate closes at first lift/cpuid-site check. Generat
 The OPEN items below are closed: instruction census measured
 (VEX/YMM/ZMM 19, x87 269, GS 136, indirect calls 31,061) and the
 function catalog is 178,664 functions, lifted and compiled 179/179.
-Current gate is Wwise audio init. See status block above.
+Update 2026-12-30: game boots with picture/sound/save/input via
+custom Turnip; main menu/gameplay unproven. See `docs/STATUS.md`.

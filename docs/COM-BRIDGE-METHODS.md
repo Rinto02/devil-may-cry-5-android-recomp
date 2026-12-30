@@ -183,4 +183,7 @@ rtv0!=0`, `bridge_com kind=5 slot=44 name=RSSetViewports`,
 `checkpoint d3d11 first_viewport num>=1 w>0 h>0`, then
 `milestone_summary ... om_rt>0 viewport>0`. Missing slot lines =
 guest still has not reached binding (stall upstream, not binding).
-Draw/frame/title remain unproven until `first_draw` + screenshot.
+Update 2026-12-30: draw/frame/picture are device-proven through this
+bridge (presents=5040 shader=3650 draw=44145, custom Turnip; stock
+Adreno 825 driver renders black). Title/main menu remain unproven.
+See `docs/STATUS.md`.
