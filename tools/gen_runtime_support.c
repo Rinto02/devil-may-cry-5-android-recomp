@@ -1088,33 +1088,68 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * like. Bypass, not root: why the lookup source is empty
      * still needs objdump 0x1424c79c0-0x1424c7c00. */
     if (target == 0x1424c79c0ULL) {
-        static unsigned long g_c79c0_logs, g_c79c0_guards;
-        uint64_t q[10] = {0};
+        /* Repeat-call evidence 2026-12-30 (lib 52d12a6): guard
+         * fired 5x, then SAME obj 0x700d808240 desc 0x145828500
+         * crashed rip 0x1424c7a6e rax=0 -- object mutated after
+         * first skip (qwords[2]=0x57, qwords[10]=obj+8), so the
+         * exact fresh shape missed the repeat call. Track every
+         * guarded obj+desc pair and skip repeats regardless of
+         * mutation (vtable must still match); also accept the
+         * mutated shape (q[1]=0, q[3..9]=0, q[2] free) for the
+         * two proven descriptors. Bypass, not root. */
+        static unsigned long g_c79c0_logs, g_c79c0_guards, g_c79c0_repeats;
+        static uint64_t g_c79c0_tracked[64][2];
+        static unsigned g_c79c0_tracked_n;
+        uint64_t q[11] = {0};
         if (ptr_plausible(g[1]))
-            for (int i = 0; i < 10; i++)
+            for (int i = 0; i < 11; i++)
                 memcpy(&q[i], (void *)(uintptr_t)(g[1] + i * 8), 8);
         int fresh = q[0] == 0x144520c18ULL;
         for (int i = 1; i < 10; i++) if (q[i]) fresh = 0;
+        int mutated = q[0] == 0x144520c18ULL && !q[1];
+        for (int i = 3; i < 10; i++) if (q[i]) mutated = 0;
+        int known_desc = g[2] == 0x145828500ULL || g[2] == 0x145464720ULL;
+        int tracked = 0;
+        for (unsigned i = 0; i < g_c79c0_tracked_n && i < 64; i++)
+            if (g_c79c0_tracked[i][0] == g[1] && g_c79c0_tracked[i][1] == g[2])
+                tracked = 1;
         if (g_c79c0_logs < 32)
             fprintf(stderr,
-                    "checkpoint c79c0_entry #%lu count=%lu guards=%lu "
-                    "rcx=0x%llx rdx=0x%llx ret=0x%llx fresh=%d "
-                    "qwords=%llx,%llx,%llx,%llx,%llx\n",
-                    dispatch_no, ++g_c79c0_logs, g_c79c0_guards,
+                    "checkpoint c79c0_entry #%lu count=%lu guards=%lu repeats=%lu "
+                    "rcx=0x%llx rdx=0x%llx ret=0x%llx fresh=%d mutated=%d tracked=%d "
+                    "qwords=%llx,%llx,%llx,%llx,%llx,%llx\n",
+                    dispatch_no, ++g_c79c0_logs, g_c79c0_guards, g_c79c0_repeats,
                     (unsigned long long)g[1],
                     (unsigned long long)g[2],
-                    (unsigned long long)ret_addr, fresh,
+                    (unsigned long long)ret_addr, fresh, mutated, tracked,
                     (unsigned long long)q[0], (unsigned long long)q[1],
                     (unsigned long long)q[2], (unsigned long long)q[3],
-                    (unsigned long long)q[4]);
-        if (fresh && (g[2] == 0x145828500ULL || g[2] == 0x145464720ULL)) {
-            g_c79c0_guards++;
-            fprintf(stderr,
-                    "checkpoint sig11_guard_c79c0 count=%lu obj=0x%llx "
-                    "desc=0x%llx ret=0x%llx action=skip_return_obj\n",
-                    g_c79c0_guards, (unsigned long long)g[1],
-                    (unsigned long long)g[2],
-                    (unsigned long long)ret_addr);
+                    (unsigned long long)q[4], (unsigned long long)q[10]);
+        if (known_desc && q[0] == 0x144520c18ULL && (fresh || mutated || tracked)) {
+            if (tracked) {
+                g_c79c0_repeats++;
+                if (g_c79c0_repeats <= 32 || (g_c79c0_repeats % 256) == 0)
+                    fprintf(stderr,
+                            "checkpoint sig11_guard_c79c0_repeat count=%lu obj=0x%llx "
+                            "desc=0x%llx ret=0x%llx q2=0x%llx action=skip_return_obj\n",
+                            g_c79c0_repeats, (unsigned long long)g[1],
+                            (unsigned long long)g[2],
+                            (unsigned long long)ret_addr,
+                            (unsigned long long)q[2]);
+            } else {
+                g_c79c0_guards++;
+                if (g_c79c0_tracked_n < 64) {
+                    g_c79c0_tracked[g_c79c0_tracked_n][0] = g[1];
+                    g_c79c0_tracked[g_c79c0_tracked_n][1] = g[2];
+                    g_c79c0_tracked_n++;
+                }
+                fprintf(stderr,
+                        "checkpoint sig11_guard_c79c0 count=%lu obj=0x%llx "
+                        "desc=0x%llx ret=0x%llx mutated=%d tracked_n=%u action=skip_return_obj\n",
+                        g_c79c0_guards, (unsigned long long)g[1],
+                        (unsigned long long)g[2],
+                        (unsigned long long)ret_addr, mutated, g_c79c0_tracked_n);
+            }
             fflush(stderr);
             g[0] = g[1]; g[4] = entry_rsp + 8; g[16] = ret_addr;
             return;
