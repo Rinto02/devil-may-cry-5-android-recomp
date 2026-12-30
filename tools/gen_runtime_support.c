@@ -1136,9 +1136,11 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                 tracked = 1;
         static unsigned long g_c79c0_known;
         if (known_desc) g_c79c0_known++;
+        /* 2026-12-30 menu run: known-desc sampling every 256 still
+         * flooded 5837 entry lines (352k menu-caller skips) and
+         * buried the crash tail. First 32 total, then 1/65536. */
         if (g_c79c0_logs < 32 ||
-            (known_desc && (g_c79c0_known <= 32 ||
-                            (g_c79c0_known % 256) == 0)))
+            (known_desc && (g_c79c0_known % 65536) == 0))
             fprintf(stderr,
                     "checkpoint c79c0_entry #%lu count=%lu guards=%lu repeats=%lu "
                     "rcx=0x%llx rdx=0x%llx ret=0x%llx fresh=%d mutated=%d tracked=%d "
@@ -1156,7 +1158,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
             (fresh || (menu_caller && (mutated || tracked)))) {
             if (tracked) {
                 g_c79c0_repeats++;
-                if (g_c79c0_repeats <= 32 || (g_c79c0_repeats % 256) == 0)
+                if (g_c79c0_repeats <= 32 || (g_c79c0_repeats % 65536) == 0)
                     fprintf(stderr,
                             "checkpoint sig11_guard_c79c0_repeat count=%lu obj=0x%llx "
                             "desc=0x%llx ret=0x%llx q2=0x%llx action=skip_return_obj\n",
@@ -1179,7 +1181,22 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                         (unsigned long long)ret_addr, mutated, g_c79c0_tracked_n);
             }
             fflush(stderr);
-            g[0] = g[1]; g[4] = entry_rsp + 8; g[16] = ret_addr;
+            /* 2026-12-30 auto-assist crash (presents7140, New Game
+             * menu reached, sig11 addr=0x8080808080808088 after
+             * NEXT): menu caller ret 0x1404f5060 was skipped
+             * 352,281 times returning the descriptor-typed obj;
+             * qwords[2] cycles ASCII-range values per call, so this
+             * is a hot lookup whose result the caller dereferences
+             * -- returning obj feeds it the wrong type and the
+             * unpopulated fields surface downstream as the 0x8080
+             * pattern deref. Return a zeroed dummy entry instead:
+             * caller reads empty fields, not descriptor data.
+             * Fresh-shape callers keep obj (proven tolerated).
+             * Bypass, not root: lookup source/objdump still owed. */
+            static uint64_t g_c79c0_dummy[64];
+            g[0] = menu_caller ? (uint64_t)(uintptr_t)g_c79c0_dummy
+                               : g[1];
+            g[4] = entry_rsp + 8; g[16] = ret_addr;
             return;
         }
         fflush(stderr);

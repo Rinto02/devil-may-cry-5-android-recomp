@@ -6,10 +6,9 @@
 the owner's REDMI Turbo 4 Pro (Adreno 825) with a user-picked custom
 Turnip driver — shader prewarm 3,650, presents 5,040, draw 44,145,
 audible sound, save created, input and fullscreen working; advanced
-to presents 7,080 / shader 4,071 / draw 122,878 before a crash before
-the main menu (guard bypass `605ccef` (supersedes `ab44a6a`) awaiting device proof).
-That is D4 complete + first real game frame; **D5 title/main menu,
-D6 gameplay and FPS remain ⬜**. Current status:
+to the **main menu** (New Game auto-assist, presents 7,140,
+draw 125,176) before a crash pressing NEXT into gameplay.
+That is **D4 + D5 complete**; **D6 gameplay and FPS remain ⬜**. Current status:
 [docs/STATUS.md](docs/STATUS.md). No date is promised.
 
 No game executable, game assets, generated game code, shader cache, Steam credentials, or signing key may be committed. All executable analysis and code generation remain local to the player's legally owned copy. Do not unpack, patch, defeat, or bypass protection. If the clean-room workflow cannot analyze or execute the required code without circumvention, stop and document the blocker.

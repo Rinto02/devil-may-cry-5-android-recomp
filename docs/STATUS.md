@@ -4,10 +4,10 @@ The one place for current status. Other documents link here.
 
 **The game BOOTS with a real picture** on the owner's REDMI Turbo 4 Pro
 (Adreno 825) using a user-picked custom Turnip Vulkan driver.
-**Main menu / title (D5), gameplay (D6) and FPS are NOT proven yet** —
-the latest run advanced past the save dialog and crashed before the
-main menu; a guard bypass (`605ccef`, superseding `ab44a6a`) is pushed and awaiting
-device proof.
+**Main menu (D5) is PROVEN** (2026-12-30: New Game auto-assist
+screen, presents 7,140, draw 125,176, DXVK 3.1.1 + custom Turnip);
+**gameplay (D6) and FPS are NOT proven yet** — pressing NEXT into
+gameplay crashes (sig11 `0x8080808080808088` pattern).
 
 ![Boot proof 2026-12-30](assets/boot-2026-12-30.jpg)
 
@@ -55,7 +55,7 @@ game itself, presents=5040, shader=3650, draw=44145, custom Turnip.*
 
 ## Open / unproven
 
-1. **Main menu / title (D5)** — crash above; `605ccef` test pending.
+1. ~~Main menu / title (D5)~~ — proven 2026-12-30 (auto-assist screen).
 2. **Gameplay (D6), FPS, heat** — no claim; presents/sec in dialog
    logs is not a gameplay FPS number. Resolution is clamped
    1280x720 (owner-approved).

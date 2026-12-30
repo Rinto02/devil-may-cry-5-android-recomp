@@ -11,9 +11,10 @@ No emulation, no JIT, no shader Prepare step.
 > Turnip driver: shader prewarm 3,650, presents 5,040, draw 44,145,
 > backbuffer fully non-black, audible sound, save data created, touch +
 > gamepad input working, fullscreen. It has advanced past the save
-> dialog (presents 7,080, shader 4,071, draw 122,878) but then crashed
-> before the main menu; a guard bypass (`605ccef`, superseding `ab44a6a`) is pushed and
-> awaiting device proof. **Main menu / title (D5), gameplay (D6) and
+> dialog and **reached the main menu** (New Game / auto-assist screen,
+> presents 7,140, draw 125,176, DXVK 3.1.1 + custom Turnip), then
+> crashed pressing NEXT into gameplay (sig11 pattern
+> `0x8080808080808088`). **Main menu (D5) proven; gameplay (D6) and
 > FPS are NOT proven yet.** Details: [docs/STATUS.md](docs/STATUS.md).
 
 ![Boot proof 2026-12-30](docs/assets/boot-2026-12-30.jpg)
@@ -21,7 +22,13 @@ No emulation, no JIT, no shader Prepare step.
 *2026-12-30, REDMI Turbo 4 Pro (Adreno 825), custom Turnip driver:
 the game rendering its "ATTENTION — No save data exists" dialog at
 presents=5040, shader=3650, draw=44145. Boot/picture proof only —
-main menu and gameplay are not proven yet.*
+main menu reached later the same day (below); gameplay not proven yet.*
+
+![Main menu proof 2026-12-30](docs/assets/main-menu-2026-12-30.jpg)
+
+*2026-12-30: New Game auto-assist screen (main menu reached),
+presents=7140, shader=3650, draw=125176. Crash on NEXT into gameplay
+is the open blocker.*
 > This repository contains no game code, no generated code, no game files,
 > no keys, and no assets. Generated code is produced locally by each player
 > from their own copy and must never be committed here.
@@ -40,7 +47,7 @@ is only host-tested, open problems and next steps.
 - Static recompilation is the only route to a genuinely native ARM64
   build. The lift itself finished on the owner's phone in a day
   (2026-12-25); the remaining work is runtime/render/audio gates.
-  Boot/picture landed 2026-12-30 (above); main menu/gameplay/FPS
+  Boot/picture/main menu landed 2026-12-30 (above); gameplay/FPS
   are still unproven and no date is promised. See `PLAN.md`.
 
 ## How it works
