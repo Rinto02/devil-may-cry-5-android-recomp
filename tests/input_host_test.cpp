@@ -21,6 +21,12 @@ int main() {
   PadState read = pad_state();
   assert(read.buttons == 0x25 && read.lx == -0.75f && read.ry == 0.5f);
 
+  PadState keys;
+  keys.buttons = PAD_A | PAD_DPAD_LEFT;
+  keys.ly = 0.9f;
+  assert(pad_keys(keys) == ((1u << 0) | (1u << 2) | (1u << 4)));
+  assert(pad_keys(PadState{}) == 0);
+
   // Input can target the thread queue before a window exists.
   assert(input_post_key(0, 0x41, true, 2));
   c.gpr[RCX] = 0x1000;

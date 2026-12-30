@@ -1,3 +1,4 @@
+#include "dmc5rt/input.h"
 #include "dmc5rt/window.h"
 #include "dmc5rt/log.h"
 #include "dmc5rt/win32_shim.h"
@@ -390,6 +391,7 @@ void activate_window(uint64_t hwnd) {
   enqueue(VirtualMessage{hwnd, 0x001c /*WM_ACTIVATEAPP*/, 1, 0});
   enqueue(VirtualMessage{hwnd, 0x0006 /*WM_ACTIVATE*/, 1 /*WA_ACTIVE*/, 0});
   enqueue(VirtualMessage{hwnd, 0x0007 /*WM_SETFOCUS*/, 0, 0});
+  start_pad_key_bridge(hwnd);
   uint32_t owner = 0;
   { std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_windows.find(hwnd);

@@ -70,6 +70,16 @@ XInputGamepad xinput_from_pad(const PadState& s) {
   out.rx = axis(s.rx); out.ry = axis(s.ry);
   return out;
 }
+uint32_t pad_keys(const PadState& s) {
+  uint32_t k = 0;
+  if ((s.buttons & PAD_DPAD_UP) || s.ly > 0.5f) k |= 1u << 0;
+  if ((s.buttons & PAD_DPAD_DOWN) || s.ly < -0.5f) k |= 1u << 1;
+  if ((s.buttons & PAD_DPAD_LEFT) || s.lx < -0.5f) k |= 1u << 2;
+  if ((s.buttons & PAD_DPAD_RIGHT) || s.lx > 0.5f) k |= 1u << 3;
+  if (s.buttons & PAD_A) k |= 1u << 4;
+  if (s.buttons & (PAD_B | PAD_START)) k |= 1u << 5;
+  return k;
+}
 bool input_set_remap(const uint32_t map[16]) {
   if (!map) return false;
   uint32_t used = 0;

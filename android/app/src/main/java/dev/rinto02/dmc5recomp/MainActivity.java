@@ -111,6 +111,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private TextView statusView;
     private LinearLayout actionBar, libBar;
     private Button logButton;
+    private GamepadView gamepad;
     private boolean gameStarted = false;
     private boolean surfaceLostAfterStart = false;
     private boolean libStarted = false;
@@ -329,10 +330,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT);
         statusLp.setMargins(0, 0, 190, 0); // keep clear of the LOG button
         root.addView(statusView, statusLp);
+        // Below the bars so their buttons win where they overlap.
+        gamepad = new GamepadView(this, new GamepadView.Listener() {
+            @Override public void onButton(int bit, boolean down) {
+                if (nativeLoaded) nativeOnTouchButton(bit, down);
+            }
+            @Override public void onSticks(float lx, float ly, float rx, float ry) {
+                padLx = lx;
+                padLy = ly;
+                padRx = rx;
+                padRy = ry;
+                sendPadState();
+            }
+        });
+        root.addView(gamepad, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
         actionBar = buildActionBar(); root.addView(actionBar);
         libBar = buildLibBar(); root.addView(libBar);
-        root.addView(buildTouchCluster(true));
-        root.addView(buildTouchCluster(false));
         // Added last so it stays on top: START hides the bars, never this.
         logButton = buildLogButton(); root.addView(logButton);
         setContentView(root);
@@ -373,6 +388,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         lifecycle("onWindowFocusChanged focus=" + hasFocus);
+        if (!hasFocus && gamepad != null) gamepad.releaseAll();
         if (!hasFocus && padButtons != 0) {
             // Focus loss while a button is held: clear pad state honestly.
             padButtons = 0;
@@ -502,9 +518,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 == InputDevice.SOURCE_JOYSTICK
                 && event.getActionMasked() == MotionEvent.ACTION_MOVE) {
             padLx = axis(event, MotionEvent.AXIS_X);
-            padLy = axis(event, MotionEvent.AXIS_Y);
+            padLy = -axis(event, MotionEvent.AXIS_Y);
             padRx = axis(event, MotionEvent.AXIS_Z);
-            padRy = axis(event, MotionEvent.AXIS_RZ);
+            padRy = -axis(event, MotionEvent.AXIS_RZ);
             float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X);
             float hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
             padButtons &= ~((1 << 8) | (1 << 9) | (1 << 10) | (1 << 11));
@@ -963,67 +979,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 .setNeutralButton("Export", (d, w) -> startExportLog())
                 .setNegativeButton("Close", null)
                 .show();
-    }
-
-    // Diagnostic touch layout (Phase G.5 wiring, not final HUD art):
-    // left = LT/LB + d-pad, right = RB/RT + Y/X/B/A diamond.
-    private Button touchButton(String label, int bit) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setTextSize(12);
-        b.setAlpha(0.75f);
-        b.setOnTouchListener((v, event) -> {
-            int a = event.getActionMasked();
-            if (nativeLoaded && (a == MotionEvent.ACTION_DOWN
-                    || a == MotionEvent.ACTION_UP
-                    || a == MotionEvent.ACTION_CANCEL)) {
-                nativeOnTouchButton(bit, a == MotionEvent.ACTION_DOWN);
-            }
-            return true;
-        });
-        return b;
-    }
-
-    private LinearLayout touchRow(Object... cells) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        for (Object c : cells) {
-            if (c instanceof Button) row.addView((Button) c);
-            else {
-                TextView spacer = new TextView(this);
-                spacer.setWidth(72);
-                row.addView(spacer);
-            }
-        }
-        return row;
-    }
-
-    private LinearLayout buildTouchCluster(boolean left) {
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        if (left) {
-            col.addView(touchRow(touchButton("LT", 1 << 7),
-                                 touchButton("LB", 1 << 6)));
-            col.addView(touchRow("", touchButton("UP", 1 << 8), ""));
-            col.addView(touchRow(touchButton("LEFT", 1 << 10), "",
-                                 touchButton("RIGHT", 1 << 11)));
-            col.addView(touchRow("", touchButton("DOWN", 1 << 9), ""));
-            col.addView(touchRow(touchButton("L3", 1 << 14), touchButton("SELECT", 1 << 13)));
-        } else {
-            col.addView(touchRow(touchButton("RB", 1 << 4),
-                                 touchButton("RT", 1 << 5)));
-            col.addView(touchRow("", touchButton("Y", 1), ""));
-            col.addView(touchRow(touchButton("X", 1 << 1), "",
-                                 touchButton("B", 1 << 2)));
-            col.addView(touchRow("", touchButton("A", 1 << 3), ""));
-            col.addView(touchRow(touchButton("R3", 1 << 15), touchButton("START", 1 << 12)));
-        }
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.BOTTOM | (left ? Gravity.LEFT : Gravity.RIGHT);
-        col.setLayoutParams(lp);
-        return col;
     }
 
     private void showStatus(String text) {

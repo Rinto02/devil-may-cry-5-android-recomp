@@ -3307,8 +3307,17 @@ PadState app_pad_state() {
   }();
   return shell ? shell() : pad_state();
 }
+// Says which XInput entry points the game really calls, and how often.
+void trace_xinput(const char* what, uint32_t index) {
+  static std::atomic<uint64_t> n{0};
+  const uint64_t k = ++n;
+  if (k <= 12 || k % 2000 == 0)
+    std::fprintf(stderr, "checkpoint input_xinput %s index=%u n=%llu\n", what,
+                 index, (unsigned long long)k);
+}
 // One virtual controller at index 0, fed by the on-screen buttons.
 void s_xinput_get_state(GuestCtx& c) {
+  trace_xinput("GetState", (uint32_t)c.gpr[RCX]);
   if ((uint32_t)c.gpr[RCX] != 0 || !c.gpr[RDX]) { s_xinput_not_connected(c); return; }
   const XInputGamepad pad = xinput_from_pad(app_pad_state());
   static std::mutex m;
@@ -3329,10 +3338,12 @@ void s_xinput_get_state(GuestCtx& c) {
   c.gpr[RAX] = guest_write(c, c.gpr[RDX], out) ? 0u : 87u;
 }
 void s_xinput_set_state(GuestCtx& c) {
+  trace_xinput("SetState", (uint32_t)c.gpr[RCX]);
   if ((uint32_t)c.gpr[RCX] != 0) { s_xinput_not_connected(c); return; }
   c.gpr[RAX] = 0;  // vibration accepted, not played
 }
 void s_xinput_get_capabilities(GuestCtx& c) {
+  trace_xinput("GetCapabilities", (uint32_t)c.gpr[RCX]);
   if ((uint32_t)c.gpr[RCX] != 0 || !c.gpr[8]) { s_xinput_not_connected(c); return; }
   struct { uint8_t type, subtype; uint16_t flags; XInputGamepad pad;
            uint16_t left_motor, right_motor; } caps{};
@@ -3346,7 +3357,10 @@ void s_xinput_keystroke(GuestCtx& c) {
   c.gpr[RAX] = (uint32_t)c.gpr[RCX] == 0 || (uint32_t)c.gpr[RCX] == 255
                    ? 4306u /* ERROR_EMPTY */ : 1167u;
 }
-void s_xinput_enable(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_xinput_enable(GuestCtx& c) {
+  trace_xinput("Enable", (uint32_t)c.gpr[RCX]);
+  c.gpr[RAX] = 0;
+}
 // Dynamic-probe exports: real documented failure, out-params nulled.
 // D3DCompile: no HLSL compiler in the runtime yet (game ships DXBC;
 // a compile request fails E_NOTIMPL instead of fake success).
@@ -3771,6 +3785,29 @@ void s_mf_shutdown(GuestCtx& c) {
   c.gpr[RAX] = 0;
 }
 }  // namespace
+
+void start_pad_key_bridge(uint64_t hwnd) {
+  static std::atomic<bool> started{false};
+  // Only inside the app, where the shell library holds the pad state.
+  void* shell = dlopen("libdmc5recomp_shell.so", RTLD_NOW | RTLD_NOLOAD);
+  if (!shell || started.exchange(true)) return;
+  std::thread([hwnd] {
+    uint32_t last = 0;
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(8));
+      const uint32_t now = pad_keys(app_pad_state());
+      if (now == last) continue;
+      for (uint32_t i = 0; i < kPadKeyCount; ++i)
+        if ((now ^ last) & (1u << i)) {
+          const bool down = (now >> i) & 1u;
+          input_post_key(hwnd, kPadKeyVk[i], down);
+          std::fprintf(stderr, "checkpoint input_key vk=0x%x down=%d\n",
+                       kPadKeyVk[i], down ? 1 : 0);
+        }
+      last = now;
+    }
+  }).detach();
+}
 
 bool batch3_close_handle(uint64_t handle) {
   std::shared_ptr<FileObj> o;

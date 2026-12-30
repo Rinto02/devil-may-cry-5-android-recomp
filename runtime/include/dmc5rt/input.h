@@ -25,6 +25,12 @@ struct XInputGamepad {
 };
 struct XInputState { uint32_t packet; XInputGamepad pad; };
 XInputGamepad xinput_from_pad(const PadState& s);
+// The game also takes a keyboard, so the pad is mirrored to menu keys:
+// d-pad/left stick = arrows, A = Enter, B/Start = Esc.
+constexpr uint32_t kPadKeyCount = 6;
+constexpr uint16_t kPadKeyVk[kPadKeyCount] = {0x26, 0x28, 0x25, 0x27, 0x0D, 0x1B};
+uint32_t pad_keys(const PadState& s);  // bit i = kPadKeyVk[i] held
+void start_pad_key_bridge(uint64_t hwnd);
 // Remap: map[i] = destination bit for source bit i (0 = unbound).
 // Each destination must be 0 or a single PAD_* bit, no duplicates;
 // invalid maps are rejected whole (previous map kept). Identity default.
