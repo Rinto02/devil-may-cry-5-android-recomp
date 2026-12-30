@@ -862,6 +862,9 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeRunApp(
   ANativeWindow* window = g_dxvk_window;
   ANativeWindow_acquire(window);
   g_lib_window = window;  // released when a new surface replaces it
+  // Initial hand-off too: game lib must know the real window
+  // before its first CreateSwapChain, not only on surface recreate.
+  if (g_lib_set_window) g_lib_set_window(window);
   std::string dxvk = g_lib_dir, files = g_files_dir;
   std::thread([=] {
     Dmc5AppParams p = {DMC5_APP_ABI, window, dxvk.c_str(), files.c_str(),

@@ -1,6 +1,7 @@
 /* The SDL3 functions DXVK's WSI resolves, backed by a plain window handle.
  * Android: SDL_Window* is the ANativeWindow*. Host test: a headless surface. */
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 #include <SDL3/SDL.h>
@@ -88,8 +89,16 @@ API char const *const *SDL_Vulkan_GetInstanceExtensions(Uint32 *n) {
 API bool SDL_Vulkan_CreateSurface(SDL_Window *w, VkInstance inst,
                                   const VkAllocationCallbacks *a, VkSurfaceKHR *out) {
 #ifdef __ANDROID__
+    /* w is a stable token, NOT an ANativeWindow (background
+     * survival). No current window = background/no surface yet:
+     * fail cleanly instead of handing the token to the driver,
+     * which hung CreateSwapChain (2026-12-30 presents=0 log). */
+    if (!g_current_window) {
+        fprintf(stderr, "checkpoint sdl_create_surface no_current_window\n");
+        return false;
+    }
     VkAndroidSurfaceCreateInfoKHR ci = { VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
-                                         0, 0, (ANativeWindow *)(g_current_window ? g_current_window : w) };
+                                         0, 0, (ANativeWindow *)g_current_window };
     PFN_vkCreateAndroidSurfaceKHR f = (PFN_vkCreateAndroidSurfaceKHR)
         vkGetInstanceProcAddr(inst, "vkCreateAndroidSurfaceKHR");
 #else

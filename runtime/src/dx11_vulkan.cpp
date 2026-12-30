@@ -755,6 +755,21 @@ void* window_token() { return &g_window_token_storage; }
 std::atomic<bool> g_window_changed{false};
 std::atomic<uint64_t> g_bg_occluded{0};
 std::atomic<bool> g_had_window{false};  // presented with a window
+// Forward the real ANativeWindow to the SDL shim. MUST run again
+// after libSDL3.so dlopen in load_backend: dx11_set_host_window is
+// first called from dxvk_shell_setup BEFORE the shim is loaded, so
+// dlsym found nothing and the shim's g_current_window stayed null;
+// the presenter then got the token address as ANativeWindow and
+// CreateSwapChain hung (presents=0 shader=396, 2026-12-30 log).
+bool forward_window_to_sdl(void* native_window) {
+  using SetWinFn = void (*)(void*);
+  auto set_win = reinterpret_cast<SetWinFn>(
+      dlsym(RTLD_DEFAULT, "dmc5_sdl_set_window"));
+  if (set_win) set_win(native_window);
+  std::fprintf(stderr, "checkpoint bg_forward_window window=%p shim=%d\n",
+               native_window, set_win ? 1 : 0);
+  return set_win != nullptr;
+}
 std::atomic<uint64_t> g_last_guest_hwnd{0x70000000ull};
 void* host_ptr_of(GuestCtx& c, uint64_t obj) {
   uint64_t v = 0;
@@ -3156,6 +3171,9 @@ const Backend* load_backend() {
         err ? err : "?");
     if (dir && *dir) return nullptr;
   }
+  // Shim just loaded: hand it the current real window now, before
+  // any swapchain creation (see forward_window_to_sdl).
+  if (sdl) forward_window_to_sdl(g_host_window.load());
   void* dxgi = dlopen(path("libdxvk_dxgi.so").c_str(),
                       RTLD_NOW | RTLD_GLOBAL);
   if (!dxgi) {
@@ -4815,16 +4833,11 @@ void s_d3d_compile(GuestCtx& c) {
 }  // namespace
 void dx11_set_host_window(void* native_window) {
   void* old = g_host_window.exchange(native_window);
-  if (old != native_window) g_window_changed.store(true);
-  // Forward to SDL shim in whichever copy loaded it (game lib or
-  // shell): presenter surface recreation uses the current window.
-  using SetWinFn = void (*)(void*);
-  static SetWinFn set_win = reinterpret_cast<SetWinFn>(
-      dlsym(RTLD_DEFAULT, "dmc5_sdl_set_window"));
-  if (!set_win)
-    set_win = reinterpret_cast<SetWinFn>(
-        dlsym(RTLD_DEFAULT, "dmc5_sdl_set_window"));
-  if (set_win) set_win(native_window);
+  // Only a resume (old surface -> new surface) needs ResizeBuffers;
+  // the initial window must take the known-good foreground path.
+  if (g_had_window.load() && native_window && old != native_window)
+    g_window_changed.store(true);
+  forward_window_to_sdl(native_window);
   std::fprintf(stderr, "checkpoint dxvk_bridge host_window=%p\n",
                native_window);
 }
