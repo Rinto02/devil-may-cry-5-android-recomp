@@ -4,8 +4,13 @@
 #   ANDROID_NDK=/path build_dxvk.sh android <outdir>
 set -euo pipefail
 MODE=$1; OUT=$(mkdir -p "$2" && cd "$2" && pwd); HERE=$(cd "$(dirname "$0")" && pwd)
-DXVK_REPO=https://github.com/zeyadadev/DXVK-Sarek
-DXVK_REV=b6653094a2b8f3b824ffcf8f50aaa3b3da41263b
+# DXVK 3.2.1 removed: UAV counter double-increment bug (upstream
+# issue #6126, D3D11 InterlockedAdd -> two OpAtomicAdd); v3.1.1 is
+# the last version passing the reproducer. DXVK itself stays: it is
+# the D3D11->Vulkan translator, removing it removes rendering.
+# Previously pinned Sarek v3.0.2-mali-compat; upstream v3.1.1 now.
+DXVK_REPO=https://github.com/doitsujin/dxvk
+DXVK_REV=b1a1c99ab52b687cf950d62c88bc2fa316b41663
 SDL_TAG=release-3.2.0
 WORK=$OUT/work; mkdir -p "$WORK/pc"
 

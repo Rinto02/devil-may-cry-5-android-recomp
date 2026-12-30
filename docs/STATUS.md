@@ -44,9 +44,12 @@ game itself, presents=5040, shader=3650, draw=44145, custom Turnip.*
   `0x1424c79c0–0x1424c7c00` from the owner's copy.
 - **DXVK 3.2 UAV counter bug** (upstream issue #6126): D3D11
   `InterlockedAdd` becomes two `OpAtomicAdd` in SPIR-V; reproducer
-  passes on DXVK 3.1.1. Our bundled DXVK-native 3.2.1 carries it —
-  not the proven menu-crash root, but prefer 3.1.1/fixed build when
-  choosing a DXVK version for gameplay compute correctness.
+  passes on DXVK 3.1.1. **3.2.1 removed 2026-12-30 (owner order):**
+  bundled DXVK is now upstream **v3.1.1** pinned in
+  `dxvk-test/build_dxvk.sh` (was Sarek v3.0.2-mali-compat). DXVK
+  itself stays — it is the D3D11->Vulkan translator. System-driver
+  A/B on 3.1.1 (17 HDR pipeline fails?) + Turnip boot regression
+  check are device-proof pending; no System fix claimed.
 - Wwise Term guard remains a bypass label; audible sound is proven
   through the later XAudio2 path regardless.
 
