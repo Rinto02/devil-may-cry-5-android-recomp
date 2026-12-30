@@ -241,7 +241,14 @@ uint64_t heap_alloc(GuestCtx& c, uint64_t size, bool zero) {
   if (!at) return 0;
   guest_write(c, at, size);
   guest_write(c, at + 8, kHeapMagic);
-  if (!zero && size) std::memset(c.mem + at + 16, 0xCD, (size_t)size);
+  // Zero-fill even for malloc: the old 0xCD debug fill turned every
+  // uninitialized guest field into a pattern pointer (0xcdcd...),
+  // and the menu/gameplay sig11s dereference exactly such pattern
+  // fields (0x8080..., 0xc8c8...). alloc_guest already callocs;
+  // overwriting with a pattern only manufactured crashes. Null
+  // fields are what guest null-checks expect. (2026-12-30)
+  (void)zero;
+  if (size) std::memset(c.mem + at + 16, 0, (size_t)size);
   return at + 16;
 }
 bool heap_size(GuestCtx& c, uint64_t ptr, uint64_t& size) {

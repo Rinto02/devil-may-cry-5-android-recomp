@@ -37,11 +37,19 @@ game itself, presents=5040, shader=3650, draw=44145, custom Turnip.*
   so RE Engine's HDR scene composite stayed black. A custom Turnip
   A8xx driver renders correctly. Config knobs were exhausted first
   (fail count 17→17→17); do not reshuffle them.
-- **Crash before main menu (open):** sig11 `rip=0x1424c7a6e rax=0`,
-  inline lookup returns null. Guards `c6a0c1d`/`16cba11`/`ab44a6a`/`605ccef`
-  skip the proven fresh/mutated object shapes — **bypass, not root
-  fix**. `605ccef` device proof pending; root needs objdump
-  `0x1424c79c0–0x1424c7c00` from the owner's copy.
+- **Sig11 pattern/null crashes (recovery landed, root per site open):**
+  menu/gameplay crashes dereference pattern pointers
+  (`0x8080808080808088`, `0xc8c8c8c8c8c8c8c8` at `0x142a25675`) and
+  the c79c0 inline lookup returns null (`rip=0x1424c7a6e rax=0`).
+  Our own pattern source is fixed: `heap_alloc` zero-fills instead
+  of the old `0xCD` debug fill. Every guest dispatch boundary is
+  now a recovery point (`sig11_recover` log): a fault on a null,
+  repeated-byte pattern, or non-canonical address returns 0 to the
+  caller instead of killing the app; plausible-address faults still
+  crash honestly. Site guards remain as safety. Device proof
+  pending; per-site roots still need owner objdump
+  `0x1424c79c0–0x1424c7c00`, `0x142a21880–0x142a21940`,
+  `0x142a25660–0x142a25700`.
 - **DXVK 3.2 UAV counter bug** (upstream issue #6126): D3D11
   `InterlockedAdd` becomes two `OpAtomicAdd` in SPIR-V; reproducer
   passes on DXVK 3.1.1. **3.2.1 removed 2026-12-30 (owner order):**

@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -832,6 +833,67 @@ static void run_guest(gen_fn fn, void *cpu, uint64_t *last,
         ((uint64_t *)cpu)[4] = frame.entry_rsp + 8;
     g_tramp_top = frame.prev;
 }
+/* Permanent sig11 recovery (2026-12-30, user: fix permanently).
+ * Site guards (c79c0, a25660, 58a760) each cover one faulting
+ * function; the next pattern/null deref in any other guest
+ * function still kills the app. Root pattern source on our side
+ * is fixed in heap_alloc (zero-fill, no 0xCD), but guest-side
+ * sentinel fills (stack buffer 0xc8c8..., menu 0x8080...) and
+ * empty container lookups (c79c0 rax=0) remain until objdump
+ * proves each caller. So every guest dispatch boundary is a
+ * recovery point: a SIGSEGV/SIGBUS on a null, repeated-byte
+ * pattern, or non-canonical address inside a dispatched guest
+ * function returns 0 to its caller (callee-saved restored, rsp
+ * popped, rip=ret) instead of killing the process. Faults on
+ * plausible addresses, and faults outside guest dispatch, chain
+ * to the previous handler unchanged -- real corruption still
+ * crashes honestly with forensics. Every recovery is logged
+ * (first 32 + 1/65536) with target/ret/fault so the site stays
+ * visible; this is recovery, not a root claim per site. */
+struct recover_frame {
+    sigjmp_buf jb;
+    volatile uint64_t fault;
+    uint64_t target, ret, entry_rsp;
+    struct tramp_frame *tramp_top;
+    struct recover_frame *prev;
+};
+static __thread struct recover_frame *g_recover_top;
+static unsigned long g_sig11_recoveries;
+static struct sigaction g_recover_old[2];
+static int fault_addr_recoverable(uint64_t a) {
+    if (a < 0x10000ULL) return 1;              /* null + offset */
+    if (a >= 0x800000000000ULL) return 1;      /* non-canonical */
+    uint64_t b = a & 0xffULL;
+    if (a == b * 0x0101010101010101ULL) return 1; /* pattern fill */
+    if ((a >> 48) == ((a >> 40) & 0xffULL) * 0x101ULL &&
+        (a & 0xffffULL) < 0x1000ULL) return 1; /* pattern + offset */
+    return 0;
+}
+static void on_recover_fault(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    uint64_t addr = si ? (uint64_t)(uintptr_t)si->si_addr : 0;
+    struct recover_frame *rf = g_recover_top;
+    if ((sig == SIGSEGV || sig == SIGBUS) && rf &&
+        fault_addr_recoverable(addr)) {
+        rf->fault = addr;
+        siglongjmp(rf->jb, 1);
+    }
+    /* Not ours: restore previous handler and re-fault into it. */
+    sigaction(sig, &g_recover_old[sig == SIGBUS ? 1 : 0], NULL);
+}
+static void install_recover_handler(void) {
+    static int installed;
+    if (!__sync_bool_compare_and_swap(&installed, 0, 1)) return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_recover_fault;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &g_recover_old[0]);
+    sigaction(SIGBUS, &sa, &g_recover_old[1]);
+    fprintf(stderr, "checkpoint sig11_recover handler installed\n");
+    fflush(stderr);
+}
 static void call_target(void *cpu, uint64_t target, const char *kind) {
     g_cur_cpu = cpu;
     uint64_t *g = (uint64_t *)cpu;
@@ -1227,8 +1289,49 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
         fflush(stderr);
     }
     uint64_t last_target = target;
-    if (!route_special(cpu, target))
-        run_guest(resolve(target, kind), cpu, &last_target, entry_rsp);
+    /* Arm sig11 recovery for guest targets only (imports/shims
+     * faulting on pattern data are our bug, crash honestly). */
+    struct recover_frame rf;
+    int recoverable = target_plausible(target) &&
+                      !(target >= IMPORT_BASE && target < IMPORT_END);
+    volatile int recovered = 0;
+    if (recoverable) {
+        install_recover_handler();
+        rf.fault = 0; rf.target = target; rf.ret = ret_addr;
+        rf.entry_rsp = entry_rsp; rf.tramp_top = g_tramp_top;
+        rf.prev = g_recover_top;
+        g_recover_top = &rf;
+        if (sigsetjmp(rf.jb, 1) != 0) recovered = 1;
+    }
+    if (!recovered) {
+        if (!route_special(cpu, target))
+            run_guest(resolve(target, kind), cpu, &last_target, entry_rsp);
+    }
+    if (recoverable) g_recover_top = rf.prev;
+    if (recovered) {
+        /* Abandoned host frames (run_guest/tramp) between here and
+         * the fault: restore tramp chain, drop pending tail jump.
+         * Captured continuations owned by abandoned frames are
+         * pruned by run_guest's owner-alive check. */
+        g_tramp_top = rf.tramp_top;
+        g_tail_target = 0; g_tail_from_jmp = 0;
+        unsigned long n =
+            __atomic_add_fetch(&g_sig11_recoveries, 1, __ATOMIC_RELAXED);
+        if (n <= 32 || (n % 65536) == 0)
+            fprintf(stderr,
+                    "checkpoint sig11_recover count=%lu target=0x%llx "
+                    "ret=0x%llx fault=0x%llx rip=0x%llx action=return_0\n",
+                    n, (unsigned long long)target,
+                    (unsigned long long)ret_addr,
+                    (unsigned long long)rf.fault,
+                    (unsigned long long)g[16]);
+        fflush(stderr);
+        if (n > (1UL << 20)) recomp_fatal("sig11_recover_cap");
+        for (int i = 0; i < 8; i++) g[kSaved[i]] = saved[i];
+        memcpy((char *)cpu + 184 + 6 * 16, saved_xmm, sizeof saved_xmm);
+        g[0] = 0; g[4] = entry_rsp + 8; g[16] = ret_addr;
+        return;
+    }
     /* Lifted ret is `rsp += 8; return;` -- it does NOT set rip to
      * the popped return address (the caller sets rip=next after
      * dispatch). Requiring rip==ret_addr made this restore dead
