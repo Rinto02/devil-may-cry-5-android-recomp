@@ -7,6 +7,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
@@ -92,6 +93,26 @@ void on_fault(int sig, siginfo_t *si, void *uc) {
         raise(sig);
 }
 
+/* Diagnostic switch for the random heap crashes: with this file
+ * present every guest thread (they inherit the mask) shares one core,
+ * so ARM's weaker memory ordering cannot be seen by the game. If the
+ * crashes stop, that ordering is the cause. */
+void maybe_pin_one_core() {
+    const char *flag = "/sdcard/Download/dmc5-app/one_core";
+    if (access(flag, F_OK) != 0) {
+        fprintf(stderr, "checkpoint one_core off\n");
+        return;
+    }
+    cpu_set_t have, one;
+    int cpu = -1;
+    if (sched_getaffinity(0, sizeof have, &have) == 0)
+        for (int i = 0; i < CPU_SETSIZE; i++)
+            if (CPU_ISSET(i, &have)) cpu = i;  // last = fastest core
+    CPU_ZERO(&one);
+    if (cpu >= 0) CPU_SET(cpu, &one);
+    int ok = cpu >= 0 && sched_setaffinity(0, sizeof one, &one) == 0;
+    fprintf(stderr, "checkpoint one_core on cpu=%d ok=%d\n", cpu, ok);
+}
 struct Run { void *fn; void *cpu; int ret; };
 void *run_thread(void *arg) {
     Run *r = static_cast<Run *>(arg);
@@ -99,6 +120,7 @@ void *run_thread(void *arg) {
     stack_t ss = {};
     ss.ss_sp = alt; ss.ss_size = sizeof alt;
     sigaltstack(&ss, nullptr);
+    maybe_pin_one_core();
     try {
         r->ret = recomp_run_entry(r->fn, r->cpu);
     } catch (const dmc5rt::GuestExit &e) {
