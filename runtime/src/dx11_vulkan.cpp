@@ -18,6 +18,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <unordered_set>
 #include <string>
@@ -31,6 +32,12 @@
 // calling through the vtable lands in com_dispatch with the slot index.
 namespace dmc5rt {
 static std::atomic<uint64_t> g_presents{0};
+// Frame-cost profiler (60fps target, 2026-12-30 menu 8-43 pps):
+// measured, not guessed. com_dispatch wall time (bridge+DXVK host
+// call), Present subset, call counts; draw_probe prints per-frame
+// deltas every 60 presents so next log names bridge vs guest/GPU.
+static std::atomic<uint64_t> g_fc_bridge_ns{0},g_fc_present_ns{0},
+    g_fc_com_calls{0},g_fc_ctx_calls{0};
 static bool g_init = false;
 bool dx11_init(void*) {
   g_init = true;
@@ -85,6 +92,17 @@ static std::atomic<bool> g_post_rtv_armed{false};
 void post_rtv_note(const char* name, uint32_t kind, int slot,
                    uint64_t rdx, uint64_t r8, uint64_t r9, uint64_t rax) {
   if (!g_post_rtv_armed.load()) return;
+  // Gate trace only: armed forever it took a mutex + map + snprintf
+  // on EVERY COM call for the whole session (frame-cost audit
+  // 2026-12-30). Once drawing is proven past loading, disarm.
+  if (g_draw.load() && dx11_present_count() > 1200) {
+    g_post_rtv_armed.store(false);
+    std::fprintf(stderr,
+        "checkpoint post_rtv disarmed presents=%llu draw=%llu\n",
+        (unsigned long long)dx11_present_count(),
+        (unsigned long long)g_draw.load());
+    return;
+  }
   uint64_t n = g_post_rtv_n++;
   PostRtv& e = g_post_rtv[n % 128];
   e.seq=n; e.kind=kind; e.slot=slot; e.rdx=rdx; e.r8=r8; e.r9=r9; e.rax=rax;
@@ -308,6 +326,29 @@ void draw_probe_print() {
     (unsigned long long)g_bb_blit.load(),
     (unsigned long long)g_frames_no_bb.load(),
     (unsigned long long)g_present_occluded.load());
+  { // frame_cost: bridge_ms/frame vs frame_ms separates our COM
+    // bridge+DXVK host-call cost from guest recomp/GPU wait.
+    static uint64_t last_bridge=0,last_present=0,last_com=0,last_ctx=0,
+                    last_draw=0,last_disp=0;
+    uint64_t b=g_fc_bridge_ns.load(),pr=g_fc_present_ns.load(),
+             cm=g_fc_com_calls.load(),cx=g_fc_ctx_calls.load(),
+             dr=g_draw.load(),di=g_dispatch.load();
+    double frames=60.0;
+    std::fprintf(stderr,
+      "checkpoint frame_cost presents=%llu fps=%.1f frame_ms=%.2f "
+      "bridge_ms_per_frame=%.2f present_ms_per_frame=%.2f "
+      "com_calls_per_frame=%.1f ctx_calls_per_frame=%.1f "
+      "draw_per_frame=%.1f dispatch_per_frame=%.1f target_fps=60\n",
+      (unsigned long long)dx11_present_count(),
+      interval_ms?60000.0/(double)interval_ms:0,
+      interval_ms?(double)interval_ms/60.0:0,
+      (double)(b-last_bridge)/1e6/frames,
+      (double)(pr-last_present)/1e6/frames,
+      (double)(cm-last_com)/frames,(double)(cx-last_ctx)/frames,
+      (double)(dr-last_draw)/frames,(double)(di-last_disp)/frames);
+    last_bridge=b;last_present=pr;last_com=cm;last_ctx=cx;
+    last_draw=dr;last_disp=di;
+  }
 }
 constexpr uint64_t kComBase = 0x7FF100000000ull;
 constexpr int kSlots = 160;
@@ -794,7 +835,7 @@ struct WrapKey {
     return mem < o.mem;
   }
 };
-std::mutex g_wrap_m;
+std::shared_mutex g_wrap_m;
 std::map<WrapKey, uint64_t> g_wrappers;
 // Every guest wrapper that ever held a host pointer (wrap_host /
 // materialized lazy query). host_ptr_of alone trusts field +232 of
@@ -815,7 +856,7 @@ uint64_t wrap_host(GuestCtx& c, Kind kind, void* host,
   ensure_thunks();
   WrapKey key{host, (uint32_t)kind, (uintptr_t)c.mem};
   {
-    std::lock_guard<std::mutex> lk(g_wrap_m);
+    std::unique_lock<std::shared_mutex> lk(g_wrap_m);
     auto it = g_wrappers.find(key);
     if (it != g_wrappers.end()) {
       uint64_t obj = it->second;
@@ -838,7 +879,7 @@ uint64_t wrap_host(GuestCtx& c, Kind kind, void* host,
   if (creation_slot) set_field32(c, obj, 212, creation_slot);
   if (owner) guest_write(c, obj + 16, owner);
   {
-    std::lock_guard<std::mutex> lk(g_wrap_m);
+    std::unique_lock<std::shared_mutex> lk(g_wrap_m);
     g_wrappers[key] = obj;
     g_wrapper_objs.insert(obj);
   }
@@ -859,7 +900,7 @@ void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
       slot0 != kComBase || slot2 != kComBase + 32)
     return nullptr;
   {
-    std::lock_guard<std::mutex> lk(g_wrap_m);
+    std::shared_lock<std::shared_mutex> lk(g_wrap_m);
     if (!g_wrapper_objs.count(obj)) return nullptr;
   }
   void* host = host_ptr_of(c, obj);
@@ -1044,7 +1085,7 @@ void* materialize_query(GuestCtx& c, uint64_t async_g) {
   guest_write(c, async_g + kHostPtrOff, (uint64_t)(uintptr_t)out);
   set_field32(c, async_g, 228, 0);
   {
-    std::lock_guard<std::mutex> lk(g_wrap_m);
+    std::unique_lock<std::shared_mutex> lk(g_wrap_m);
     g_wrappers[WrapKey{out, (uint32_t)kChild, (uintptr_t)c.mem}] =
         async_g;
     g_wrapper_objs.insert(async_g);
@@ -2329,7 +2370,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     if (!gr) {
       guest_write(c, self + kHostPtrOff, (uint64_t)0);
       set_field32(c, self, 12, kDead);
-      std::lock_guard<std::mutex> lk(g_wrap_m);
+      std::unique_lock<std::shared_mutex> lk(g_wrap_m);
       g_wrapper_objs.erase(self);
       for (auto it = g_wrappers.begin(); it != g_wrappers.end();) {
         if (it->second == self) it = g_wrappers.erase(it);
@@ -2586,10 +2627,13 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     c.gpr[RAX] = kENotImpl; return true;
   }
   // Strip spaces from the one spaced signature (CreateDeviceContextState).
-  std::string args;
-  for (const char* p = sig.args; *p; p++) if (*p != ' ') args += *p;
+  char args_buf[16]; int args_len = 0;
+  for (const char* p = sig.args; *p && args_len < 15; p++)
+    if (*p != ' ') args_buf[args_len++] = *p;
+  args_buf[args_len] = 0;
+  const char* args = args_buf;
   uint64_t ga[11] = {}, ha[11] = {};
-  int argc = (int)args.size();
+  int argc = args_len;
   for (int i = 0; i < argc && i < 11; i++) ga[i] = guest_arg(c, i);
   // CreateQuery/Predicate/Counter/CreateQuery1: desc is
   // {Query/Counter enum, MiscFlags} (8B), out is ppQuery (may be
@@ -2613,8 +2657,16 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   void* out2_host = nullptr;
   uint64_t out_hwnd = 0;
   int out_idx = -1, out2_idx = -1;
-  std::vector<void*> array_temp, array2_temp, out_array_temp,
-      out2_array_temp;
+  // Stack arrays: vector assign allocated per setter call.
+  void* array_temp_buf[128]{}; void* array2_temp_buf[128]{};
+  void* out_array_temp_buf[128]{}; void* out2_array_temp_buf[128]{};
+  struct ArrTemp { void** p; uint32_t n=0;
+    void assign(uint32_t c, void*) { n=c; for(uint32_t i=0;i<c;i++)p[i]=nullptr; }
+    void*& operator[](uint32_t i){ return p[i]; }
+    void* data(){ return p; } size_t size() const { return n; } };
+  ArrTemp array_temp{array_temp_buf}, array2_temp{array2_temp_buf},
+          out_array_temp{out_array_temp_buf},
+          out2_array_temp{out2_array_temp_buf};
   int out_array_idx = -1, out2_array_idx = -1;
   std::vector<uint8_t> desc_copy;
   auto fail = [&](uint32_t hr, const char* why) {
@@ -2711,7 +2763,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
       case 'a': case 'b': {
         int ac = args[i] == 'a' ? sig.array_count : sig.array2_count;
         uint32_t count = ac >= 0 ? (uint32_t)ga[ac] : 0;
-        if (count > 4096) return fail(kEInvalidArg, "COM array too large");
+        if (count > 128) return fail(kEInvalidArg, "COM array too large");
         auto& temp = args[i] == 'a' ? array_temp : array2_temp;
         temp.assign(count, nullptr);
         for (uint32_t j = 0; j < count; j++) {
@@ -2734,7 +2786,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
       case 'A': case 'B': {
         int ac = args[i] == 'A' ? sig.array_count : sig.array2_count;
         uint32_t count = ac >= 0 ? (uint32_t)ga[ac] : 0;
-        if (count > 4096) return fail(kEInvalidArg, "COM array too large");
+        if (count > 128) return fail(kEInvalidArg, "COM array too large");
         auto& temp = args[i] == 'A' ? out_array_temp : out2_array_temp;
         temp.assign(count, nullptr);
         if (args[i] == 'A') out_array_idx = i; else out2_array_idx = i;
@@ -2762,6 +2814,34 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         break;
       }
       default: return fail(kEFail, "bad signature");
+    }
+  }
+  // System-driver format remap (2026-12-30 prev log: plain SPIR-V
+  // on, still 17 pipeline -13, bb_pixel=0; failed attachments
+  // B10G11R11 / R16G16B16A16_SNORM / R32_FLOAT / A8). Stock
+  // Adreno compiler rejects those attachment combos; Turnip
+  // compiles them. On System only, create the HDR targets as
+  // RGBA16F (same HDR range, alpha=1 like R11G11B10, SNORM range
+  // preserved) and remap explicit view formats to match. Guest
+  // desc untouched (copy), Turnip path untouched. A8/R32 kept:
+  // alpha/single-channel semantics would change.
+  if (kind == kDevice && !std::getenv("DMC5RT_VK_GIPA") &&
+      ((slot >= 4 && slot <= 6) || (slot >= 7 && slot <= 10)) &&
+      ga[0] && guest_range(c, ga[0], 64)) {
+    uint32_t foff = slot == 4 ? 12 : (slot >= 7 ? 0 : 16);
+    uint32_t fmt = 0; guest_read(c, ga[0] + foff, fmt);
+    uint32_t remap = (fmt == 26 || fmt == 13) ? 10 : 0;
+    if (remap) {
+      desc_copy.assign(guest_ptr(c, ga[0]), guest_ptr(c, ga[0]) + 64);
+      std::memcpy(desc_copy.data() + foff, &remap, 4);
+      ha[0] = (uint64_t)(uintptr_t)desc_copy.data();
+      static std::atomic<uint64_t> remap_n{0};
+      uint64_t n = remap_n.fetch_add(1) + 1;
+      if (n <= 16 || n % 1000 == 0)
+        std::fprintf(stderr,
+            "checkpoint sysfmt_remap count=%llu slot=%d fmt=%u->%u "
+            "driver=system\n",
+            (unsigned long long)n, slot, fmt, remap);
     }
   }
   // Loading-phase Present sync override (2026-12-29 run_3):
@@ -2827,7 +2907,10 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         g_host_window.load());
     g_bb_pixel_samples.store(0);  // prove bb content post-resume
   }
-  uint64_t inflight = diag_inflight_begin(com_slot_name(kind, slot));
+  // Inflight registry took 2 mutex + 64-scan per bridge call;
+  // only Present (GPU wait) needs stuck-call naming.
+  uint64_t inflight = is_present
+      ? diag_inflight_begin(com_slot_name(kind, slot)) : 0;
   uint64_t ret = call_host(host, slot, ha);
   if (kind == kSwapChain && (slot == 8 || slot == 22) &&
       (uint32_t)ret == kEFail) {
@@ -2847,20 +2930,19 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     ret = 0x087a0001u;
     std::this_thread::sleep_for(std::chrono::milliseconds(16));
   }
-  diag_inflight_end(inflight);
+  if (inflight) diag_inflight_end(inflight);
   uint32_t hr = sig.is_void ? 0 : (uint32_t)ret;
   {  // Bridge calls were silent: a host hr failure (EnumOutputs /
      // CreateSwapChain / ...) left no live trace and the guest
      // retry loop looked like a waiter stall (2026-12-28 APK).
      // Name the first call per kind+slot and the first failures.
-    static std::map<uint32_t, int> seen, seen_fail;
-    static std::mutex seen_m;
-    uint32_t key = ((uint32_t)kind << 16) | (uint32_t)slot;
+    // Atomic counters, no mutex+map per bridge call (frame cost).
+    static std::atomic<int> seen[16][160]{}, seen_fail[16][160]{};
     bool fail_hr = !sig.ret64 && (int32_t)hr < 0;
-    int n_seen, n_fail = 0;
-    { std::lock_guard<std::mutex> g(seen_m);
-      n_seen = ++seen[key];
-      if (fail_hr) n_fail = ++seen_fail[key]; }
+    int n_seen = (kind < 16 && slot >= 0 && slot < 160)
+        ? ++seen[kind][slot] : 1;
+    int n_fail = (fail_hr && kind < 16 && slot >= 0 && slot < 160)
+        ? ++seen_fail[kind][slot] : 0;
     // First call + first failures + every 10000th repeat: a repeated
     // COM poll (GetData/Map/Present) was invisible after call 1.
     if (n_seen <= 1 || n_seen % 10000 == 0 ||
@@ -3031,7 +3113,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
       uint64_t ha2[11] = {}; call_host(out_host, 2, ha2);
     }
   }
-  auto wrap_array_out = [&](int idx, std::vector<void*>& temp,
+  auto wrap_array_out = [&](int idx, auto& temp,
                             Kind wk, uint32_t cs) {
     if (idx < 0) return true;
     uint64_t garr = ga[idx];
@@ -4528,9 +4610,17 @@ const char* com_slot_name(uint32_t kind, int slot) {
   return "COM";
 }
 void com_dispatch(GuestCtx& c, int slot) {
+  auto fc_t0 = std::chrono::steady_clock::now();
   uint64_t self=c.gpr[RCX], rdx=c.gpr[RDX], r8=c.gpr[8], r9=c.gpr[9];
   uint32_t kind = guest_range(c,self,160) ? field32(c,self,12) : 0;
   com_dispatch_inner(c, slot);
+  { uint64_t ns = (uint64_t)std::chrono::duration_cast<
+        std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - fc_t0).count();
+    g_fc_bridge_ns += ns; g_fc_com_calls++;
+    if (kind == kContext) g_fc_ctx_calls++;
+    if (kind == kSwapChain && (slot == 8 || slot == 22))
+      g_fc_present_ns += ns; }
   if (kind == kChild && guest_range(c,self,228)) {
     // Name by creation slot: Tex2D.GetDesc / SRV.GetDesc etc.
     static thread_local char buf[40];
