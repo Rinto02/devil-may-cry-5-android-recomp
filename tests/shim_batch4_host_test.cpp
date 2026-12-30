@@ -146,16 +146,18 @@ int main() {
   CHECK(call(WH,"WinHttpSetStatusCallback",hr,0x1111,0xffffffff,0)==0);
   CHECK(call(WH,"WinHttpSetStatusCallback",hr,0,0,0)==0x1111);
   CHECK(call(WH,"WinHttpSetStatusCallback",0xdead,0,0,0)==~0ull);
-  // Offline transfer: honest CANNOT_CONNECT, no fabricated response.
+  // Offline local completion: empty 204, no network-error dialog
+  // (device 2026-12-30). No real connection is claimed.
   stack(0,0); stack(1,0); stack(2,0); stack(3,0);
-  CHECK(call(WH,"WinHttpSendRequest",hr,0,0,0)==0);
-  CHECK(last_error()==12029);
-  CHECK(call(WH,"WinHttpReceiveResponse",hr,0)==0 && last_error()==12019);
+  CHECK(call(WH,"WinHttpSendRequest",hr,0,0,0)==1);
+  CHECK(call(WH,"WinHttpReceiveResponse",hr,0)==1);
   guest_write(ctx,F,(uint32_t)99);
   stack(0,F);
-  CHECK(call(WH,"WinHttpReadData",hr,E,16,0)==0);
+  CHECK(call(WH,"WinHttpReadData",hr,E,16,0)==1);
   guest_read(ctx,F,tmo); CHECK(tmo==0);
-  CHECK(call(WH,"WinHttpQueryHeaders",hr,19,0,E)==0 && last_error()==12150);
+  guest_write(ctx,F,(uint32_t)4); stack(0,F);
+  CHECK(call(WH,"WinHttpQueryHeaders",hr,19,0,E)==1);
+  guest_read(ctx,E,tmo); CHECK(tmo==204);
   // CrackUrl: full components, explicit port, userinfo, extra info.
   put16(A,"https://user:pass@example.com:8443/a/b?x=1");
   std::memset(ctx.mem+B,0,104);

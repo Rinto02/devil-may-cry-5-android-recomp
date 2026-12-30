@@ -488,25 +488,32 @@ void s_winhttp_send(GuestCtx& c) {
   if (!winhttp_get(o->parent, 2))
     { winhttp_fail(c, "SendRequest", c.gpr[RCX], 12019); return; }
   o->send_attempted = true;
-  winhttp_fail(c, "SendRequest", c.gpr[RCX], 12029);  // CANNOT_CONNECT
+  // Offline local completion (2026-12-30): failing Send with
+  // CANNOT_CONNECT made the guest show "A network error has
+  // occurred" at menu. No real network/Steam connection exists;
+  // complete locally with an empty 204-style response so the
+  // guest proceeds offline instead of error-dialog looping.
+  set_last_error(0); ret(c, 1);
+  std::fprintf(stderr,
+      "checkpoint winhttp SendRequest local_offline_empty=1\n");
 }
 void s_winhttp_receive(GuestCtx& c) {
   WinHttpObj* o = winhttp_get(c.gpr[RCX], 3);
   if (!o) { winhttp_fail(c, "ReceiveResponse", c.gpr[RCX], 12018); return; }
-  // No response can exist: send never connected.
-  winhttp_fail(c, "ReceiveResponse", c.gpr[RCX], 12019);
+  if (!o->send_attempted) { winhttp_fail(c, "ReceiveResponse", c.gpr[RCX], 12019); return; }
+  set_last_error(0); ret(c, 1); winhttp_log("ReceiveResponse", c.gpr[RCX], 1);
 }
 void s_winhttp_read(GuestCtx& c) {
   // (request, buffer, bytesToRead, bytesRead*)
   if (sarg(c, 0)) guest_write(c, sarg(c, 0), (uint32_t)0);
   if (!winhttp_get(c.gpr[RCX], 3)) { winhttp_fail(c, "ReadData", c.gpr[RCX], 12018); return; }
-  winhttp_fail(c, "ReadData", c.gpr[RCX], 12019);
+  set_last_error(0); ret(c, 1); winhttp_log("ReadData", c.gpr[RCX], 1);  // 0 bytes = EOF
 }
 void s_winhttp_query_data_available(GuestCtx& c) {
   if (c.gpr[RDX]) guest_write(c, c.gpr[RDX], (uint32_t)0);
   if (!winhttp_get(c.gpr[RCX], 3))
     { winhttp_fail(c, "QueryDataAvailable", c.gpr[RCX], 12018); return; }
-  winhttp_fail(c, "QueryDataAvailable", c.gpr[RCX], 12019);
+  set_last_error(0); ret(c, 1); winhttp_log("QueryDataAvailable", c.gpr[RCX], 1);
 }
 void s_winhttp_write_data(GuestCtx& c) {
   if (sarg(c, 0)) guest_write(c, sarg(c, 0), (uint32_t)0);
@@ -517,6 +524,18 @@ void s_winhttp_query_headers(GuestCtx& c) {
   // (request, infoLevel, name, buffer, bufferLength*, index*)
   if (!winhttp_get(c.gpr[RCX], 3))
     { winhttp_fail(c, "QueryHeaders", c.gpr[RCX], 12018); return; }
+  { // (request, infoLevel, name, buffer, bufferLength*, index*)
+    uint32_t info = (uint32_t)c.gpr[RDX] & 0xffff;
+    uint32_t cap = 0; if (sarg(c, 0)) guest_read(c, sarg(c, 0), cap);
+    // WINHTTP_QUERY_STATUS_CODE=19, CONTENT_LENGTH=5 (number flag
+    // 0x20000000). Empty local response: 204, length 0.
+    if ((info == 19 || info == 5) && c.gpr[9] && cap >= 4) {
+      guest_write(c, c.gpr[9], info == 19 ? 204u : 0u);
+      if (sarg(c, 0)) guest_write(c, sarg(c, 0), 4u);
+      set_last_error(0); ret(c, 1); winhttp_log("QueryHeaders", c.gpr[RCX], 1);
+      return;
+    }
+  }
   winhttp_fail(c, "QueryHeaders", c.gpr[RCX], 12150);  // HEADER_NOT_FOUND
 }
 void s_winhttp_set_option(GuestCtx& c) {

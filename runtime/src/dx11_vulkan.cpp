@@ -3272,7 +3272,8 @@ const Backend* load_backend() {
            "dxvk.numCompilerThreads=4;"
            "dxvk.enableUnifiedImageLayouts=False;"
            "dxvk.enableGraphicsPipelineLibrary=False;"
-           "dxgi.enableHDR=False;d3d11.relaxedBarriers=False",
+           "dxgi.enableHDR=False;d3d11.relaxedBarriers=True;"
+           "d3d11.constantBufferRangeCheck=False",
            1);
     std::fprintf(stderr,
         "checkpoint dxvk_config env=%s\n", std::getenv("DXVK_CONFIG"));
@@ -4622,17 +4623,26 @@ const char* com_slot_name(uint32_t kind, int slot) {
   return "COM";
 }
 void com_dispatch(GuestCtx& c, int slot) {
-  auto fc_t0 = std::chrono::steady_clock::now();
+  // Sampled profiler (2026-12-30 FPS): steady_clock x2 on EVERY
+  // COM call (hundreds/frame) was itself frame cost. Time 1/64,
+  // scale x64; counts stay exact.
+  static std::atomic<uint64_t> fc_seq{0};
+  bool fc_sample = (fc_seq.fetch_add(1) & 63) == 0;
+  auto fc_t0 = fc_sample ? std::chrono::steady_clock::now()
+                         : std::chrono::steady_clock::time_point{};
   uint64_t self=c.gpr[RCX], rdx=c.gpr[RDX], r8=c.gpr[8], r9=c.gpr[9];
   uint32_t kind = guest_range(c,self,160) ? field32(c,self,12) : 0;
   com_dispatch_inner(c, slot);
-  { uint64_t ns = (uint64_t)std::chrono::duration_cast<
-        std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - fc_t0).count();
-    g_fc_bridge_ns += ns; g_fc_com_calls++;
+  { g_fc_com_calls++;
     if (kind == kContext) g_fc_ctx_calls++;
-    if (kind == kSwapChain && (slot == 8 || slot == 22))
-      g_fc_present_ns += ns; }
+    if (fc_sample) {
+      uint64_t ns = (uint64_t)std::chrono::duration_cast<
+          std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - fc_t0).count() * 64;
+      g_fc_bridge_ns += ns;
+      if (kind == kSwapChain && (slot == 8 || slot == 22))
+        g_fc_present_ns += ns;
+    } }
   if (kind == kChild && guest_range(c,self,228)) {
     // Name by creation slot: Tex2D.GetDesc / SRV.GetDesc etc.
     static thread_local char buf[40];
