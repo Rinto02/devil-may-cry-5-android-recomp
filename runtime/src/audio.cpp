@@ -17,6 +17,7 @@ std::vector<int16_t> g_ring(kCapFrames * 2);
 size_t g_head = 0, g_count = 0;
 uint64_t g_dropped = 0, g_underrun = 0;
 bool g_init = false, g_paused = false;
+bool g_refill = false;  // ran dry: wait for a cushion before resuming
 #if defined(__ANDROID__)
 AAudioStream* g_stream = nullptr;
 bool g_device_open = false;
@@ -99,13 +100,18 @@ aaudio_data_callback_result_t data_cb(AAudioStream*, void*, void* audio_data,
   int got = 0;
   {
     std::lock_guard<std::mutex> lk(g_mu);
-    if (!g_paused) {
+    // One clean pause is far less audible than many tiny ones.
+    if (g_refill && g_count >= 1920) g_refill = false;  // 40ms
+    if (!g_paused && !g_refill) {
       while (got < num_frames && g_count > 0) {
         out[got * 2] = g_ring[g_head * 2];
         out[got * 2 + 1] = g_ring[g_head * 2 + 1];
         g_head = (g_head + 1) % kCapFrames; --g_count; ++got;
       }
-      if (got < num_frames) g_underrun += (uint64_t)(num_frames - got);
+      if (got < num_frames) g_refill = true;
+    }
+    if (!g_paused && got < num_frames) {
+      g_underrun += (uint64_t)(num_frames - got);
     }
   }
   if (got < num_frames)
@@ -134,7 +140,7 @@ bool open_stream_locked() {
   aa->builder_setSampleRate(b, kAudioSampleRate);
   aa->builder_setChannelCount(b, kAudioChannels);
   aa->builder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
-  aa->builder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+  aa->builder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
   aa->builder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
   aa->builder_setDataCallback(b, data_cb, nullptr);
   aa->builder_setErrorCallback(b, error_cb, nullptr);

@@ -4,6 +4,9 @@
 #include "dmc5rt/log.h"
 #include "dmc5rt/save.h"
 #include "dmc5rt/input.h"
+#if defined(__ANDROID__)
+#include <sys/resource.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -3050,9 +3053,24 @@ void xaudio_pump_start(GuestCtx& c, uint64_t obj, uint64_t cb) {
   GuestCtx pc = c;
   std::thread([run, pc, cb, obj]() mutable {
     uint64_t passes = 0;
+#if defined(__ANDROID__)
+    setpriority(PRIO_PROCESS, 0, -16);  // ANDROID_PRIORITY_AUDIO
+#endif
+    // The speaker sets the pace. A fixed "sleep 10ms, deliver 10ms"
+    // loop delivers less than realtime (sleep + mixing time), which
+    // left gaps every few callbacks: crackling sound. With a device,
+    // run a pass whenever less than 60ms is buffered; without one
+    // (host), keep one pass per 10ms.
+    auto next = std::chrono::steady_clock::now();
+    uint64_t reported = 0;
     while (run->load()) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      const bool device = audio_device_open();
+      next += std::chrono::milliseconds(device ? 5 : 10);
+      auto now = std::chrono::steady_clock::now();
+      if (next < now) next = now;  // never burst after a long stall
+      std::this_thread::sleep_until(next);
       if (!run->load()) break;
+      if (device && audio_buffered_frames() >= 2880) continue;
       call_guest_com(pc, cb, 0, 0, 0, 0, "xaudio2_engine");  // OnProcessingPassStart
       // Voice pass callbacks: BytesRequired = one 10ms quantum
       // (480 frames @48k x ch x bytes; 3840 for 2ch float32).
@@ -3111,6 +3129,12 @@ void xaudio_pump_start(GuestCtx& c, uint64_t obj, uint64_t cb) {
       }
       if (any_started) xaudio_samples_clock() += 480;
       call_guest_com(pc, cb, 1, 0, 0, 0, "xaudio2_engine");  // OnProcessingPassEnd
+      if (passes && passes % 1000 == 0) {  // about every 10s
+        uint64_t u = audio_underrun_frames();
+        std::fprintf(stderr, "checkpoint audio gaps frames=%llu (+%llu)\n",
+                     (unsigned long long)u, (unsigned long long)(u - reported));
+        reported = u;
+      }
       if (++passes == 1 || passes % 100 == 0)
         std::fprintf(stderr, "checkpoint xaudio2 engine_pump passes=%llu cb=0x%llx voices=%zu\n",
                      (unsigned long long)passes, (unsigned long long)cb, voices.size());
