@@ -257,9 +257,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (!prevSessionDied || lastExitText == null) return;
         Log.i(TAG, "[last-exit] " + lastExitText);
         appendCrash("last_exit_dialog " + lastExitText.replace('\n', ' '));
-        new AlertDialog.Builder(this).setTitle("Last exit")
-                .setMessage(lastExitText)
-                .setPositiveButton("OK", null).show();
+        try {
+            new AlertDialog.Builder(this).setTitle("Last exit")
+                    .setMessage(lastExitText)
+                    .setPositiveButton("OK", null).show();
+        } catch (Throwable t) {
+            appendCrash("last_exit_dialog_failed " + t);
+        }
     }
 
     private void markCleanClose(String reason) {
@@ -280,6 +284,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // Called on create/resume/focus: dialogs, recents and surface
     // changes all make Android restore the bars.
     private void applyImmersiveFullscreen() {
+        // Fullscreen is cosmetic: it must never take the app down at
+        // launch. Any OEM/API surprise is logged and swallowed, and
+        // the game still opens (bars may show, launch may not fail).
+        try {
+            applyImmersiveFullscreenInner();
+        } catch (Throwable t) {
+            Log.e(TAG, "[fullscreen] apply failed: " + t);
+            try { appendCrash("fullscreen_apply_failed " + t); }
+            catch (Throwable ignored) { }
+        }
+    }
+
+    private void applyImmersiveFullscreenInner() {
         Window w = getWindow();
         if (w == null) return;
         w.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN
@@ -319,8 +336,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        applyImmersiveFullscreen();
         installCrashLogger();
+        applyImmersiveFullscreen();
         lifecycle("onCreate sdk=" + Build.VERSION.SDK_INT
                 + " device=" + Build.MANUFACTURER + " " + Build.MODEL
                 + " abi=" + Build.SUPPORTED_ABIS[0]);
@@ -354,7 +371,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
         FrameLayout root = new FrameLayout(this);
         root.setFitsSystemWindows(false);
-        root.setOnApplyWindowInsetsListener((v, insets) -> WindowInsets.CONSUMED);
+        // WindowInsets.CONSUMED exists only on API 30+; on older
+        // releases return the insets unchanged instead of touching it.
+        if (Build.VERSION.SDK_INT >= 30) {
+            root.setOnApplyWindowInsetsListener(
+                    (v, insets) -> WindowInsets.CONSUMED);
+        }
         SurfaceView surfaceView = new SurfaceView(this);
         surfaceView.getHolder().addCallback(this);
         surfaceView.setFocusable(true);
