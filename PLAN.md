@@ -7,7 +7,7 @@ the owner's REDMI Turbo 4 Pro (Adreno 825) with a user-picked custom
 Turnip driver — shader prewarm 3,650, presents 5,040, draw 44,145,
 audible sound, save created, input and fullscreen working; advanced
 to presents 7,080 / shader 4,071 / draw 122,878 before a crash before
-the main menu (repeat-guard bypass `ab44a6a` awaiting device proof).
+the main menu (guard bypass `605ccef` (supersedes `ab44a6a`) awaiting device proof).
 That is D4 complete + first real game frame; **D5 title/main menu,
 D6 gameplay and FPS remain ⬜**. Current status:
 [docs/STATUS.md](docs/STATUS.md). No date is promised.
@@ -94,7 +94,7 @@ Use only the exact build represented by the following metadata. If the local exe
 - ✅ Advanced past the save dialog: presents=7080 shader=4071
   draw=122878 (menu asset load started), then sig11
   `rip=0x1424c7a6e rax=0` before the main menu. Repeat-guard bypass
-  `ab44a6a` pushed; device proof ⬜. Honest label: bypass, not root fix.
+  `605ccef` pushed (fresh-only guard, repeats execute except menu caller); device proof ⬜. Honest label: bypass, not root fix.
 - ⬜ D5 title/main menu, D6 gameplay, FPS/heat, in-APK Prepare
   (lift/compile on phone), save load round-trip proof.
 

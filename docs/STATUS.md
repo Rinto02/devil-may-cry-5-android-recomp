@@ -6,7 +6,7 @@ The one place for current status. Other documents link here.
 (Adreno 825) using a user-picked custom Turnip Vulkan driver.
 **Main menu / title (D5), gameplay (D6) and FPS are NOT proven yet** —
 the latest run advanced past the save dialog and crashed before the
-main menu; a repeat-guard bypass (`ab44a6a`) is pushed and awaiting
+main menu; a guard bypass (`605ccef`, superseding `ab44a6a`) is pushed and awaiting
 device proof.
 
 ![Boot proof 2026-12-30](assets/boot-2026-12-30.jpg)
@@ -38,9 +38,9 @@ game itself, presents=5040, shader=3650, draw=44145, custom Turnip.*
   A8xx driver renders correctly. Config knobs were exhausted first
   (fail count 17→17→17); do not reshuffle them.
 - **Crash before main menu (open):** sig11 `rip=0x1424c7a6e rax=0`,
-  inline lookup returns null. Guards `c6a0c1d`/`16cba11`/`ab44a6a`
+  inline lookup returns null. Guards `c6a0c1d`/`16cba11`/`ab44a6a`/`605ccef`
   skip the proven fresh/mutated object shapes — **bypass, not root
-  fix**. `ab44a6a` device proof pending; root needs objdump
+  fix**. `605ccef` device proof pending; root needs objdump
   `0x1424c79c0–0x1424c7c00` from the owner's copy.
 - **DXVK 3.2 UAV counter bug** (upstream issue #6126): D3D11
   `InterlockedAdd` becomes two `OpAtomicAdd` in SPIR-V; reproducer
@@ -52,7 +52,7 @@ game itself, presents=5040, shader=3650, draw=44145, custom Turnip.*
 
 ## Open / unproven
 
-1. **Main menu / title (D5)** — crash above; `ab44a6a` test pending.
+1. **Main menu / title (D5)** — crash above; `605ccef` test pending.
 2. **Gameplay (D6), FPS, heat** — no claim; presents/sec in dialog
    logs is not a gameplay FPS number. Resolution is clamped
    1280x720 (owner-approved).
@@ -64,7 +64,7 @@ game itself, presents=5040, shader=3650, draw=44145, custom Turnip.*
 
 ## Next steps, in order
 
-1. **Device test `ab44a6a`** (lib-only, no APK install):
+1. **Device test `605ccef`** (lib-only, no APK install):
 
        cd ~/dmc5 && git pull && bash tools/build_app_lib.sh
 

@@ -12,7 +12,7 @@ No emulation, no JIT, no shader Prepare step.
 > backbuffer fully non-black, audible sound, save data created, touch +
 > gamepad input working, fullscreen. It has advanced past the save
 > dialog (presents 7,080, shader 4,071, draw 122,878) but then crashed
-> before the main menu; a repeat-guard bypass (`ab44a6a`) is pushed and
+> before the main menu; a guard bypass (`605ccef`, superseding `ab44a6a`) is pushed and
 > awaiting device proof. **Main menu / title (D5), gameplay (D6) and
 > FPS are NOT proven yet.** Details: [docs/STATUS.md](docs/STATUS.md).
 
