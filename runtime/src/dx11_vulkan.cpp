@@ -3325,22 +3325,42 @@ const Backend* load_backend() {
   }
   std::fprintf(stderr, "checkpoint dxvk_hud env=%s\n",
                std::getenv("DXVK_HUD"));
+  // System-driver black-screen, dump audit 2026-12-30
+  // (run_4_jodw, lib d645002): plain SPIR-V on + sysfmt remap
+  // on, still 17 pipeline -13 fails, bb_pixel=0; prev run same
+  // lib/driver had 0 fails and a (dark) picture. Dumped failed
+  // shaders carry no float-control modes; capabilities
+  // 5345/5347 are VulkanMemoryModel /
+  // PhysicalStorageBufferAddresses (stripping = invalid SPIR-V).
+  // Run-to-run variance points at state-cache poison / stock
+  // compiler race under parallel compile. System only:
+  // state cache off + serialize compiler (1 thread). Turnip
+  // baseline (4 threads, cache on) untouched.
+  const bool system_driver = !std::getenv("DMC5RT_VK_GIPA");
+  if (system_driver && !std::getenv("DXVK_STATE_CACHE")) {
+    setenv("DXVK_STATE_CACHE", "0", 1);
+  }
+  std::fprintf(stderr,
+      "checkpoint dxvk_system_guard driver=%s state_cache=%s "
+      "compiler_threads=%s\n",
+      system_driver ? "system" : "custom",
+      system_driver ? "off" : "default",
+      system_driver ? "1" : "4");
   // A user-set DXVK_CONFIG always wins.
   if (!std::getenv("DXVK_CONFIG")) {
-    setenv("DXVK_CONFIG",
-           "DXVK_HUD=full;"
-           "dxvk.tilerMode=False;dxvk.lowerSinCos=True;"
-           "dxvk.enableImplicitResolves=False;"
-           // Compiler threads was 1 from the stock-driver
-           // black-screen diagnosis; root was float-controls2
-           // (plain SPIR-V on System now), and 1 thread made
-           // shader building crawl (shader_per_sec 5-10).
-           "dxvk.numCompilerThreads=4;"
-           "dxvk.enableUnifiedImageLayouts=False;"
-           "dxvk.enableGraphicsPipelineLibrary=False;"
-           "dxgi.enableHDR=False;d3d11.relaxedBarriers=True;"
-           "d3d11.constantBufferRangeCheck=False",
-           1);
+    std::string cfg =
+        "DXVK_HUD=full;"
+        "dxvk.tilerMode=False;dxvk.lowerSinCos=True;"
+        "dxvk.enableImplicitResolves=False;";
+    cfg += system_driver
+        ? "dxvk.numCompilerThreads=1;dxvk.enableStateCache=False;"
+        : "dxvk.numCompilerThreads=4;";
+    cfg +=
+        "dxvk.enableUnifiedImageLayouts=False;"
+        "dxvk.enableGraphicsPipelineLibrary=False;"
+        "dxgi.enableHDR=False;d3d11.relaxedBarriers=True;"
+        "d3d11.constantBufferRangeCheck=False";
+    setenv("DXVK_CONFIG", cfg.c_str(), 1);
     std::fprintf(stderr,
         "checkpoint dxvk_config env=%s\n", std::getenv("DXVK_CONFIG"));
   }
