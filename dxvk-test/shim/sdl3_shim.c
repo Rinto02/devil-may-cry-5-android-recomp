@@ -97,12 +97,21 @@ API bool SDL_Vulkan_CreateSurface(SDL_Window *w, VkInstance inst,
         fprintf(stderr, "checkpoint sdl_create_surface no_current_window\n");
         return false;
     }
-    /* Resume: the NEW ANativeWindow may carry panel geometry;
-     * re-pin guest buffers before surface creation so the
-     * swapchain extent/compositor pair matches the first boot. */
-    int32_t grc = ANativeWindow_setBuffersGeometry(
-        (ANativeWindow *)g_current_window, g_win_w, g_win_h,
-        WINDOW_FORMAT_RGBA_8888);
+    /* Resume only: the NEW ANativeWindow may carry panel geometry;
+     * re-pin guest buffers before surface recreation so the
+     * swapchain extent/compositor pair matches the first boot.
+     * Initial surface must take the known-good foreground path:
+     * re-pinning geometry here (3a2826a) regressed boot to
+     * presents8880 shader1996 draw0 clear-only stall
+     * (2026-12-30 run_1_44ew). SDL_SetWindowSize already pinned
+     * the initial window. */
+    static int surface_creates = 0;
+    int32_t grc = 0;
+    if (surface_creates > 0)
+        grc = ANativeWindow_setBuffersGeometry(
+            (ANativeWindow *)g_current_window, g_win_w, g_win_h,
+            WINDOW_FORMAT_RGBA_8888);
+    surface_creates++;
     VkAndroidSurfaceCreateInfoKHR ci = { VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
                                          0, 0, (ANativeWindow *)g_current_window };
     PFN_vkCreateAndroidSurfaceKHR f = (PFN_vkCreateAndroidSurfaceKHR)
@@ -111,9 +120,9 @@ API bool SDL_Vulkan_CreateSurface(SDL_Window *w, VkInstance inst,
     VkResult vr = f(inst, &ci, a, out);
     fprintf(stderr,
             "checkpoint sdl_create_surface window=%p geometry=%dx%d "
-            "rc=%d vr=%d surface=%p\n",
+            "rc=%d vr=%d surface=%p creates=%d\n",
             g_current_window, g_win_w, g_win_h, (int)grc, (int)vr,
-            (void *)(uintptr_t)*out);
+            (void *)(uintptr_t)*out, surface_creates);
     return vr == VK_SUCCESS;
 #else
     (void)w;

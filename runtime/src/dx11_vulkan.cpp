@@ -755,6 +755,7 @@ void* window_token() { return &g_window_token_storage; }
 std::atomic<bool> g_window_changed{false};
 std::atomic<uint64_t> g_bg_occluded{0};
 std::atomic<bool> g_had_window{false};  // presented with a window
+std::atomic<bool> g_bg_seen{false};  // window lost after presenting
 // Resume black (run_8_ih4a): ResizeBuffers alone recreated the
 // swapchain on the dead VkSurface (caps SURFACE_LOST, frame went
 // nowhere, bb_pixel full, screen black). DXVK patch exports an
@@ -4858,9 +4859,12 @@ void s_d3d_compile(GuestCtx& c) {
 }  // namespace
 void dx11_set_host_window(void* native_window) {
   void* old = g_host_window.exchange(native_window);
-  // Only a resume (old surface -> new surface) needs ResizeBuffers;
-  // the initial window must take the known-good foreground path.
-  if (g_had_window.load() && native_window && old != native_window)
+  // Only a true resume (presented, window lost to background,
+  // new window) needs invalidate+ResizeBuffers; initial/foreground
+  // window changes must take the known-good path untouched
+  // (3a2826a regression: shader1996 draw0 clear-only stall).
+  if (g_had_window.load() && !native_window) g_bg_seen.store(true);
+  if (g_bg_seen.load() && native_window && old != native_window)
     g_window_changed.store(true);
   forward_window_to_sdl(native_window);
   std::fprintf(stderr, "checkpoint dxvk_bridge host_window=%p\n",
