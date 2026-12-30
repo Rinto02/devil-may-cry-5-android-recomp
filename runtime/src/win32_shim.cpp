@@ -340,9 +340,19 @@ static void s_vquery(GuestCtx& c) {  // (addr, buffer, length) -> bytes written
 }
 
 // --- M2 batch 2: CRT memory/string + sync + misc (census surface) ---
+// A skipped copy or clear leaves stale data the game later trusts,
+// so never do it silently.
+static void span_refused(const char* fn, uint64_t at, uint64_t n) {
+  static unsigned long logs = 0;
+  if (logs++ < 64)
+    std::fprintf(stderr, "checkpoint span_refused fn=%s at=0x%llx n=%llu\n",
+                 fn, (unsigned long long)at, (unsigned long long)n);
+}
 static bool gcopy(GuestCtx& c, uint64_t d, uint64_t src, uint64_t n) {
   if (!n) return true;  // memmove(NULL, src, 0): dispatch 5341, bionic faults on null
-  if (!guest_span_ok(c, d, n, true) || !guest_span_ok(c, src, n, false)) return false;
+  if (!guest_span_ok(c, d, n, true) || !guest_span_ok(c, src, n, false)) {
+    span_refused("memcpy", d, n); return false;
+  }
   std::memmove(c.mem + d, c.mem + src, (size_t)n); return true;
 }
 static void s_memcpy(GuestCtx& c) {
@@ -353,7 +363,9 @@ static void s_memcpy(GuestCtx& c) {
 }
 static void s_memset(GuestCtx& c) {
   if (!c.gpr[8]) { c.gpr[RAX] = c.gpr[RCX] ? c.gpr[RCX] : alloc_guest(c, 64); return; }
-  if (!guest_span_ok(c, c.gpr[RCX], c.gpr[8], true)) { c.gpr[RAX] = 0; return; }
+  if (!guest_span_ok(c, c.gpr[RCX], c.gpr[8], true)) {
+    span_refused("memset", c.gpr[RCX], c.gpr[8]); c.gpr[RAX] = 0; return;
+  }
   std::memset(c.mem + c.gpr[RCX], (int)c.gpr[RDX], (size_t)c.gpr[8]);
   c.gpr[RAX] = c.gpr[RCX];
 }

@@ -67,7 +67,7 @@ inline uint8_t* guest_ptr(const GuestCtx& c, uint64_t a) {
 // cache keeps per-unit scans cheap, a miss re-parses so fresh
 // allocations are seen. A page unmapped after a positive probe can
 // still fault -- generated code dereferences it directly anyway.
-inline bool guest_page_access(uint64_t a, bool writable) {
+inline bool guest_page_probe(uint64_t a, bool writable) {
 #if defined(__unix__) || defined(__ANDROID__)
   uint64_t addr = a & 0x00FFFFFFFFFFFFFFull;
   // 64-entry direct-mapped VMA cache (device 2026-12-27 slow dispatch
@@ -144,6 +144,27 @@ inline bool guest_page_access(uint64_t a, bool writable) {
 #else
   (void)a; (void)writable; return true;
 #endif
+}
+// /proc/self/maps is read in chunks: while other threads map and
+// unmap, one pass can miss a region that exists, and a shim then
+// skips its copy or clear. When the kernel says the page is mapped
+// (mincore is a single atomic call), read the maps again.
+inline bool guest_page_access(uint64_t a, bool writable) {
+  if (guest_page_probe(a, writable)) return true;
+#if defined(__unix__) || defined(__ANDROID__)
+  uint64_t addr = a & 0x00FFFFFFFFFFFFFFull;
+  unsigned char vec = 0;
+  if (mincore(reinterpret_cast<void*>(addr & ~0xFFFull), 1, &vec) != 0)
+    return false;
+  for (int i = 0; i < 3; i++)
+    if (guest_page_probe(a, writable)) {
+      std::fprintf(stderr,
+          "checkpoint page_probe_retry ok addr=0x%llx try=%d\n",
+          (unsigned long long)addr, i + 1);
+      return true;
+    }
+#endif
+  return false;
 }
 inline bool guest_page_mapped(uint64_t a) { return guest_page_access(a, false); }
 inline bool guest_page_writable(uint64_t a) { return guest_page_access(a, true); }

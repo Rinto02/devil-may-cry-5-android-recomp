@@ -3069,6 +3069,12 @@ const Backend* load_backend() {
   // log already shows GPL unsupported, SRGB swapchain, and
   // relaxedBarriers defaults False -- no-ops kept so a future
   // driver/DXVK change cannot silently enable them.
+  // Stock Adreno test switch, read by our DXVK patch (needs the
+  // APK built from the same commit).
+  if (access("/sdcard/Download/dmc5-app/plain_shaders", F_OK) == 0) {
+    setenv("DMC5RT_SPIRV_PLAIN", "1", 1);
+    std::fprintf(stderr, "checkpoint dxvk_plain_shaders on\n");
+  }
   // Stock-driver diagnosis: with this flag file DXVK writes every
   // shader's SPIR-V, so the ones named in "Failed to compile
   // pipeline" can be inspected. Game-derived: never commit them.

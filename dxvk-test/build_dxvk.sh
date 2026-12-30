@@ -67,6 +67,41 @@ if "dmc5rt-suboptimal" not in s:
     open(p, "w").write(s)
 print("dxvk presenter suboptimal patch ok")
 PY
+# Stock Adreno black screen: even a plain texture copy fails to
+# compile (-13), so the cause is not shader logic. DXVK adds float
+# control modes to every shader; DMC5RT_SPIRV_PLAIN=1 leaves them out.
+python3 - "$WORK/dxvk/src/dxvk/dxvk_device.cpp" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+if "DMC5RT_SPIRV_PLAIN" not in s:
+    a = """    if (canUseDescriptorHeap())
+      m_shaderOptions.spirv.set(DxvkShaderSpirvFlag::SupportsDescriptorHeap);"""
+    b = """    if (env::getEnvVar("DMC5RT_SPIRV_PLAIN") == "1") {
+      m_shaderOptions.spirv.clr(
+        DxvkShaderSpirvFlag::SupportsSzInfNanPreserve16,
+        DxvkShaderSpirvFlag::SupportsSzInfNanPreserve32,
+        DxvkShaderSpirvFlag::SupportsSzInfNanPreserve64,
+        DxvkShaderSpirvFlag::SupportsRte16,
+        DxvkShaderSpirvFlag::SupportsRte32,
+        DxvkShaderSpirvFlag::SupportsRte64,
+        DxvkShaderSpirvFlag::SupportsRtz16,
+        DxvkShaderSpirvFlag::SupportsRtz32,
+        DxvkShaderSpirvFlag::SupportsRtz64,
+        DxvkShaderSpirvFlag::SupportsDenormFlush16,
+        DxvkShaderSpirvFlag::SupportsDenormFlush32,
+        DxvkShaderSpirvFlag::SupportsDenormFlush64,
+        DxvkShaderSpirvFlag::SupportsDenormPreserve16,
+        DxvkShaderSpirvFlag::SupportsDenormPreserve32,
+        DxvkShaderSpirvFlag::SupportsDenormPreserve64,
+        DxvkShaderSpirvFlag::SupportsFloatControls2);
+      Logger::info("dmc5rt: plain SPIR-V (no float control modes)");
+    }
+
+""" + a
+    assert a in s; s = s.replace(a, b, 1)
+    open(p, "w").write(s)
+print("dxvk plain spirv patch ok")
+PY
 # Custom GPU driver (Turnip): DXVK loader only dlopens system
 # libvulkan.so, which on stock Adreno 825 fails 17 pipeline
 # compiles (-13) and black-screens DMC5. Export a setter so the
