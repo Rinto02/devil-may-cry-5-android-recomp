@@ -745,6 +745,16 @@ constexpr uint64_t kHostPtrOff = 232;
 const char* com_slot_name(uint32_t kind, int slot);
 void ensure_thunks();
 std::atomic<void*> g_host_window{nullptr};
+// Background survival: DXVK presenter keeps its SDL_Window* forever;
+// hand it this stable token, real ANativeWindow swaps in the SDL
+// shim (dmc5_sdl_set_window). g_window_changed forces a
+// ResizeBuffers on next Present so presenter recreates its Vulkan
+// surface on the new window after recents/lock return.
+static char g_window_token_storage;
+void* window_token() { return &g_window_token_storage; }
+std::atomic<bool> g_window_changed{false};
+std::atomic<uint64_t> g_bg_occluded{0};
+std::atomic<bool> g_had_window{false};  // presented with a window
 std::atomic<uint64_t> g_last_guest_hwnd{0x70000000ull};
 void* host_ptr_of(GuestCtx& c, uint64_t obj) {
   uint64_t v = 0;
@@ -2347,7 +2357,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     }
     void* out = nullptr;
     uint64_t ha[11] = {(uint64_t)(uintptr_t)dev_h,
-                       (uint64_t)(uintptr_t)hw,
+                       (uint64_t)(uintptr_t)window_token(),
                        (uint64_t)(uintptr_t)guest_ptr(c, desc_g),
                        0,  // no fullscreen desc: windowed surface
                        (uint64_t)(uintptr_t)restrict_h,
@@ -2669,7 +2679,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
             (kind == kFactory && (slot == 15 || slot == 18 || slot == 21)))
           return fail(kDxgiUnsupported,
                       "no host window set (APK shell must set it)");
-        ha[i] = ga[i] ? (uint64_t)(uintptr_t)hw : 0;
+        ha[i] = ga[i] ? (uint64_t)(uintptr_t)window_token() : 0;
         break;
       }
       case 'H': ha[i] = (uint64_t)(uintptr_t)&out_hwnd; break;
@@ -2721,7 +2731,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         if (ghwnd && !hw)
           return fail(kDxgiUnsupported,
                       "no host window set (APK shell must set it)");
-        uint64_t hv = (uint64_t)(uintptr_t)hw;
+        uint64_t hv = ghwnd ? (uint64_t)(uintptr_t)window_token() : 0;
         std::memcpy(desc_copy.data() + 48, &hv, 8);
         ha[i] = (uint64_t)(uintptr_t)desc_copy.data();
         break;
@@ -2755,6 +2765,26 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   sig.is_void = void_method(kind, slot);
   if (kind == kSwapChain && (slot == 8 || slot == 22))
     bb_pixel_sample(c);
+  bool is_present = kind == kSwapChain && (slot == 8 || slot == 22);
+  if (is_present && g_host_window.load()) g_had_window.store(true);
+  if (is_present && g_had_window.load() && !g_host_window.load()) {
+    // Background (recents/lock): no surface. DXGI occluded contract,
+    // throttle, keep process/game alive; resume on new surface.
+    uint64_t n = ++g_bg_occluded;
+    if (n <= 4 || n % 600 == 0)
+      std::fprintf(stderr, "checkpoint bg_present_occluded count=%llu\n",
+                   (unsigned long long)n);
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    c.gpr[RAX] = 0x087a0001u;  // DXGI_STATUS_OCCLUDED
+    return true;
+  }
+  if (is_present && g_window_changed.exchange(false)) {
+    uint64_t ra[12] = {};  // ResizeBuffers(0,0,0,0,0): presenter
+    uint32_t rhr = (uint32_t)call_host(host, 13, ra);  // recreates
+    std::fprintf(stderr,  // Vulkan surface on the new window
+        "checkpoint bg_resume_resize hr=0x%x window=%p\n", rhr,
+        g_host_window.load());
+  }
   uint64_t inflight = diag_inflight_begin(com_slot_name(kind, slot));
   uint64_t ret = call_host(host, slot, ha);
   if (kind == kSwapChain && (slot == 8 || slot == 22) &&
@@ -4617,7 +4647,7 @@ void d3d11_create_common(GuestCtx& c, bool with_swap) {
       if (ghwnd && !hw) {
         fail(kDxgiUnsupported, "dxvk_bridge no host window set"); return;
       }
-      uint64_t hv = (uint64_t)(uintptr_t)hw;
+      uint64_t hv = ghwnd ? (uint64_t)(uintptr_t)window_token() : 0;
       std::memcpy(desc_copy.data() + 48, &hv, 8);
       desc_ptr = desc_copy.data();
     }
@@ -4784,7 +4814,17 @@ void s_d3d_compile(GuestCtx& c) {
 }
 }  // namespace
 void dx11_set_host_window(void* native_window) {
-  g_host_window.store(native_window);
+  void* old = g_host_window.exchange(native_window);
+  if (old != native_window) g_window_changed.store(true);
+  // Forward to SDL shim in whichever copy loaded it (game lib or
+  // shell): presenter surface recreation uses the current window.
+  using SetWinFn = void (*)(void*);
+  static SetWinFn set_win = reinterpret_cast<SetWinFn>(
+      dlsym(RTLD_DEFAULT, "dmc5_sdl_set_window"));
+  if (!set_win)
+    set_win = reinterpret_cast<SetWinFn>(
+        dlsym(RTLD_DEFAULT, "dmc5_sdl_set_window"));
+  if (set_win) set_win(native_window);
   std::fprintf(stderr, "checkpoint dxvk_bridge host_window=%p\n",
                native_window);
 }

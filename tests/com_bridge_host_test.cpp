@@ -447,10 +447,19 @@ int main() {
   guest_write(ctx,F,(uint64_t)0);
   CHECK(com_call(factory,24,device,G,0,F)==0);
   CHECK(g_composition_calls==0 && g_forhwnd_calls==1);
-  CHECK(g_forhwnd_hwnd==0x1234);
+  CHECK(g_forhwnd_hwnd!=0 && g_forhwnd_hwnd!=0x1234);  // stable token
   uint64_t cswap=0; guest_read(ctx,F,cswap);
   CHECK(cswap && com_bridge_host_ptr(ctx,cswap)==&g_swap);
+  // Background: window lost -> Present occluded, no host call;
+  // new window -> ResizeBuffers then Present resumes.
+  CHECK(com_call(swap,8,1,0)==0);  // present with window first
   dx11_set_host_window(nullptr);
+  { int pc=g_present_calls;
+    CHECK(com_call(swap,8,1,0)==0x087a0001u);
+    CHECK(g_present_calls==pc);
+    dx11_set_host_window((void*)(uintptr_t)0x5678);
+    CHECK(com_call(swap,8,1,0)==0);
+    CHECK(g_present_calls==pc+1); }  // window stays set
   // Output CheckOverlaySupport + DxgiDevice SetGPUThreadPriority sigs.
   guest_write(ctx,G,(uint32_t)0);
   CHECK(com_call(output,24,28,G)==0);

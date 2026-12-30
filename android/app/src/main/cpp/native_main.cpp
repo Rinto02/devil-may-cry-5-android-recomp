@@ -100,6 +100,12 @@ std::atomic<uint32_t> g_touch_buttons{0};
 // A player-built library (tools/build_app_lib.sh) runs once per process.
 
 std::atomic<bool> g_app_started{false};
+// Background survival: game lib's dmc5_app_set_window, resolved at
+// START; surface destroy/create forwards null/new window so the
+// game holds occluded in recents and resumes on return.
+using SetWindowFn = void (*)(void*);
+SetWindowFn g_lib_set_window = nullptr;
+ANativeWindow* g_lib_window = nullptr;  // acquired ref held for lib
 // ---- Custom GPU driver (Turnip) loader, 2026-12-30 black screen:
 // stock Adreno 825 driver fails 17 DXVK pipeline compiles (-13,
 // B10G11R11 HDR), bb_pixel nonzero=0 on DXVK 3.2.1 and Sarek
@@ -784,15 +790,16 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceCreated(JNIEnv* env,
     // screen is black and the status milestone line + LOG say
     // how far init got. No frame claim.
     g_dxvk_window = window;  // released on surfaceDestroyed
-    if (g_app_started && g_surface_lost_after_start) {
-      // Two runtime copies: game lib still holds the OLD window;
-      // shell "ready" here was a lie (black screen, START blocked
-      // "already started"). Java restarts the process on this
-      // transition; status says so honestly until then.
-      set_status("surface lost after START: restarting app "
-                 "(game window cannot move to new surface yet)");
-      shell_log("[shell-v1] surface recreated after start+destroy: "
-                "restart required, not ready");
+    if (g_app_started && g_lib_set_window) {
+      // Return from recents/lock: hand the NEW window to the game
+      // lib; its next Present recreates the swapchain surface.
+      ANativeWindow_acquire(window);
+      if (g_lib_window) ANativeWindow_release(g_lib_window);
+      g_lib_window = window;
+      g_lib_set_window(window);
+      g_surface_lost_after_start = false;
+      set_status("surface restored: game resuming (no restart)");
+      shell_log("[shell-v1] bg surface restored, window handed to lib");
     } else if (setup.enabled) {
       set_status("DXVK bridge ready (libs+window+backend ok); "
                  "Load libs + START, no frame yet");
@@ -834,9 +841,6 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeRunApp(
               game = read(game_dir), log = read(log_path);
   if (!g_dxvk_window)
     return reply("FAIL no DXVK window (needs the DXVK APK, surface visible)");
-  if (g_app_started && g_surface_lost_after_start)
-    return reply("surface lost after START: app restarting, "
-                 "press START again after restart");
   if (g_app_started) return reply("already started; close the app to run again");
   if (!cxx.empty() && !dlopen(cxx.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
     const char* e = dlerror();
@@ -847,12 +851,17 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeRunApp(
     const char* e = dlerror();
     return reply(std::string("FAIL load: ") + (e ? e : "?"));
   }
+  g_lib_set_window = reinterpret_cast<SetWindowFn>(
+      dlsym(h, "dmc5_app_set_window"));
+  shell_log(fmt("[shell-v1] lib set_window=%d (background survival)",
+                g_lib_set_window ? 1 : 0));
   auto run = reinterpret_cast<Dmc5AppRunFn>(dlsym(h, DMC5_APP_RUN_SYMBOL));
   if (!run) return reply("FAIL library has no dmc5_app_run");
   if (g_app_started.exchange(true))
     return reply("already started; close the app to run again");
   ANativeWindow* window = g_dxvk_window;
-  ANativeWindow_acquire(window);  // the library keeps it for the process
+  ANativeWindow_acquire(window);
+  g_lib_window = window;  // released when a new surface replaces it
   std::string dxvk = g_lib_dir, files = g_files_dir;
   std::thread([=] {
     Dmc5AppParams p = {DMC5_APP_ABI, window, dxvk.c_str(), files.c_str(),
@@ -881,8 +890,9 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceChanged(JNIEnv*, jobject,
 
 JNIEXPORT void JNICALL
 Java_dev_rinto02_dmc5recomp_MainActivity_nativeSurfaceDestroyed(JNIEnv*, jobject) {
-  shell_log("[shell-v1] surface destroyed; joining Vulkan clear thread");
+  shell_log("[shell-v1] surface destroyed; game holds occluded");
   if (g_app_started) g_surface_lost_after_start = true;
+  if (g_lib_set_window) g_lib_set_window(nullptr);
   dx11_set_host_window(nullptr);
   stop_render_thread();
   release_dxvk_window();

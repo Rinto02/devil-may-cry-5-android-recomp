@@ -494,22 +494,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         lifecycle("surfaceCreated");
         if (nativeLoaded) nativeSurfaceCreated(holder.getSurface());
         if (libStarted && surfaceLostAfterStart) {
-            // Game library holds the old ANativeWindow (two runtime
-            // copies, no surface callback yet): returning showed
-            // black screen + "ready" + START blocked. Restart the
-            // process honestly instead of a dead surface.
-            Log.i(TAG, "[shell-v1] surface recreated after start+destroy:"
-                    + " restarting process");
-            Intent i = getPackageManager()
-                    .getLaunchIntentForPackage(getPackageName());
-            if (i != null) {
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                        | Intent.FLAG_ACTIVITY_CLEAR_TASK);
-                startActivity(i);
-            }
-            markCleanClose("surface_restart");
-            finish();
-            Runtime.getRuntime().exit(0);
+            // Background survival: native hands the new surface to
+            // the running game; no process restart, game resumes.
+            Log.i(TAG, "[shell-v1] surface recreated after start:"
+                    + " game resumes, no restart");
+            surfaceLostAfterStart = false;
         }
     }
 

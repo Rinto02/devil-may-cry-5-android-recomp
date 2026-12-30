@@ -141,6 +141,15 @@ void *run_thread(void *arg) {
 }
 }  // namespace
 
+/* Shell surface handoff (recents/lock): new ANativeWindow or null.
+ * Runtime presents OCCLUDED while null, recreates swapchain surface
+ * on the new window at next Present. Process/game stay alive. */
+extern "C" __attribute__((visibility("default")))
+void dmc5_app_set_window(void *window) {
+    dmc5rt::dx11_set_host_window(window);
+    fprintf(stderr, "checkpoint bg_set_window window=%p\n", window);
+    fflush(stderr);
+}
 extern "C" __attribute__((visibility("default")))
 int dmc5_app_run(const Dmc5AppParams *p) {
     // Which lib is actually running? Device 2026-12-29 run_1:

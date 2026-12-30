@@ -45,6 +45,15 @@ API SDL_WindowFlags SDL_GetWindowFlags(SDL_Window *w) { (void)w; return 0; }
  * currentExtent matches the swapchain extent; the compositor
  * scales to the panel. */
 static int g_win_w = 1280, g_win_h = 720;
+/* Background survival: DXVK's presenter keeps the SDL_Window* it was
+ * created with forever, but Android destroys/recreates the surface
+ * (recents, lock). So SDL_Window* is a stable token and the real
+ * ANativeWindow lives here, swapped by the shell via
+ * dmc5_sdl_set_window() on surfaceCreated/Destroyed. Presenter
+ * surface recreation then lands on the NEW window. */
+static void *g_current_window = 0;
+API void dmc5_sdl_set_window(void *w) { g_current_window = w; }
+API void *dmc5_sdl_current_window(void) { return g_current_window; }
 API bool SDL_GetWindowSizeInPixels(SDL_Window *w, int *cx, int *cy) {
     (void)w;
     if (cx) *cx = g_win_w;
@@ -56,7 +65,7 @@ API bool SDL_SetWindowSize(SDL_Window *w, int x, int y) {
         g_win_w = x; g_win_h = y;
         g_mode.w = x; g_mode.h = y;
 #ifdef __ANDROID__
-        if (w) ANativeWindow_setBuffersGeometry((ANativeWindow *)w, x, y,
+        if (g_current_window) ANativeWindow_setBuffersGeometry((ANativeWindow *)g_current_window, x, y,
                                                 WINDOW_FORMAT_RGBA_8888);
 #endif
     }
@@ -80,7 +89,7 @@ API bool SDL_Vulkan_CreateSurface(SDL_Window *w, VkInstance inst,
                                   const VkAllocationCallbacks *a, VkSurfaceKHR *out) {
 #ifdef __ANDROID__
     VkAndroidSurfaceCreateInfoKHR ci = { VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
-                                         0, 0, (ANativeWindow *)w };
+                                         0, 0, (ANativeWindow *)(g_current_window ? g_current_window : w) };
     PFN_vkCreateAndroidSurfaceKHR f = (PFN_vkCreateAndroidSurfaceKHR)
         vkGetInstanceProcAddr(inst, "vkCreateAndroidSurfaceKHR");
 #else
