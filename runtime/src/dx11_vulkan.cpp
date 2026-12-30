@@ -3316,9 +3316,20 @@ const Backend* load_backend() {
     setenv("DXVK_SHADER_DUMP_PATH", dir, 1);
     std::fprintf(stderr, "checkpoint dxvk_shader_dump dir=%s\n", dir);
   }
+  // DXVK HUD full (user request 2026-12-30): visible FPS /
+  // frametime / drawcall stats on screen. Set both the env var
+  // DXVK reads at HUD init and the config key below, so it shows
+  // regardless of which path this DXVK build honours. A user-set
+  // DXVK_HUD always wins.
+  if (!std::getenv("DXVK_HUD")) {
+    setenv("DXVK_HUD", "full", 1);
+  }
+  std::fprintf(stderr, "checkpoint dxvk_hud env=%s\n",
+               std::getenv("DXVK_HUD"));
   // A user-set DXVK_CONFIG always wins.
   if (!std::getenv("DXVK_CONFIG")) {
     setenv("DXVK_CONFIG",
+           "dxvk.hud=full;"
            "dxvk.tilerMode=False;dxvk.lowerSinCos=True;"
            "dxvk.enableImplicitResolves=False;"
            // Compiler threads was 1 from the stock-driver
