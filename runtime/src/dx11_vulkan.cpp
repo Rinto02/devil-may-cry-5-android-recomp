@@ -218,6 +218,21 @@ void draw_probe_print() {
   // calling it stalled; until then it is loading_no_bind_yet.
   static int zero_intervals = 0;
   zero_intervals = loading ? 0 : zero_intervals + 1;
+  // Shader count plateau != shader build stuck (2026-12-30:
+  // shader=3650 from presents~3900 while draw/presents kept
+  // rising at the save/network dialog). Name it once so the
+  // next log proves prewarm done and the gate is transition.
+  static bool shader_done_logged = false;
+  if (!shader_done_logged && g_draw.load() && dsh == 0 &&
+      zero_intervals >= 3) {
+    shader_done_logged = true;
+    std::fprintf(stderr,
+        "checkpoint shader_prewarm_done shader=%llu presents=%llu "
+        "draw=%llu gate=transition_not_shader\n",
+        (unsigned long long)sh,
+        (unsigned long long)dx11_present_count(),
+        (unsigned long long)g_draw.load());
+  }
   const char* phase = g_draw.load() ? "drawing"
     : (g_om_rt.load()||g_viewport.load()) ? "binding_started"
     : loading ? "loading_progressing"

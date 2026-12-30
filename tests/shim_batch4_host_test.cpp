@@ -352,7 +352,7 @@ int main() {
   std::memset(ctx.mem+C,0xFF,32); guest_write(ctx,B,(uint8_t)0);
   stack(0,0); stack(1,B);
   CHECK(steam_call(utils,13,lb_call,C,32)==1);  // GetAPICallResult
-  CHECK(ctx.mem[C]==0 && ctx.mem[B]==0);
+  CHECK(ctx.mem[C]==1 && ctx.mem[C+8]==1 && ctx.mem[B]==0);  // leaderboard found
   CHECK(steam_call(utils,12,lb_call)==0);     // failure reason: none
   // Stats/achievements round-trip + persist.
   put8(A,"kills");
@@ -365,6 +365,11 @@ int main() {
   guest_write(ctx,B,(uint8_t)0);
   CHECK(steam_call(stats,6,A,B)==1 && ctx.mem[B]==1);
   CHECK(steam_call(stats,10)==1);             // StoreStats
+  put8(A,"DMC5_SCORE");
+  CHECK(steam_call(stats,21,A)!=0);           // FindLeaderboard local call
+  CHECK(steam_call(stats,20,A,2,1)!=0);       // FindOrCreateLeaderboard
+  CHECK(steam_call(stats,26,1,0,1)!=0);    // DownloadEntries local
+  CHECK(steam_call(stats,29,1,0,100)!=0); // UploadScore local
   // Remote storage backed by save_dir files.
   put8(A,"save1.dat"); put8(B,"hello-steam");
   CHECK(steam_call(remote,0,A,B,11)==1);      // FileWrite

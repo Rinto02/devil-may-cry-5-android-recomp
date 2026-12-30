@@ -721,6 +721,7 @@ bool g_steam_init = false;
 std::string g_steam_persona = "Player";
 std::map<std::string, std::string> g_steam_rich;
 std::map<uint64_t, bool> g_steam_calls;  // apicall -> io_failed
+std::set<uint64_t> g_steam_leaderboard_calls;
 std::atomic<uint64_t> g_steam_next_call{0x1000};
 std::atomic<uint64_t> g_steam_next_handle{0x100};
 struct SteamCallResult { uint64_t cb, call; };
@@ -1027,6 +1028,11 @@ bool steam_call_result_fill(GuestCtx& c, uint64_t call, uint64_t buf,
     // Most result structs start with EResult; k_EResultOK=1 on the
     // calls we completed locally, 0 + ioFailure on offline failures.
     if (!failed && size >= 4) guest_write(c, buf, (uint32_t)1);
+    // LeaderboardFindResult_t { SteamLeaderboard_t handle; bool found; }
+    if (g_steam_leaderboard_calls.count(call) && size >= 9) {
+      guest_write(c, buf, (uint64_t)1);       // local leaderboard handle
+      guest_write(c, buf + 8, (uint8_t)1);    // found (local, offline)
+    }
   }
   return true;
 }
@@ -1433,11 +1439,19 @@ void steam_dispatch(GuestCtx& c, int slot) {
               : std::min(data.size(), (size_t)cap);
           if (found && A[1] && cap > 0 && n && guest_range(c, A[1], n))
             std::memcpy(guest_ptr(c, A[1]), data.data(), n);
-          std::fprintf(stderr,
-              "checkpoint steam_call remote FileRead name=%s found=%d "
-              "size=%zu buf=0x%llx cap=%d ret=%zu local_offline=1\n",
-              name.c_str(), found ? 1 : 0, data.size(),
-              (unsigned long long)A[1], cap, n);
+          // Save-slot scan probes data000..data255 every dialog
+          // pass (2026-12-30 run_1_dwbu: 255 not-found lines per
+          // scan buried the transition). Log found always, cap
+          // not-found to first 8 + every 256th with a count.
+          static uint64_t notfound_logs = 0;
+          if (found || ++notfound_logs <= 8 || notfound_logs % 256 == 0)
+            std::fprintf(stderr,
+                "checkpoint steam_call remote FileRead name=%s found=%d "
+                "size=%zu buf=0x%llx cap=%d ret=%zu notfound=%llu "
+                "local_offline=1\n",
+                name.c_str(), found ? 1 : 0, data.size(),
+                (unsigned long long)A[1], cap, n,
+                (unsigned long long)notfound_logs);
           return done((uint64_t)n);
         }
         case 2: {                  // FileWriteAsync: do it now, report
@@ -1588,8 +1602,23 @@ void steam_dispatch(GuestCtx& c, int slot) {
         case 11: return done(0);             // achievement icon: none
         case 12: return str_ret("");         // display attribute
         case 13: return done(1);             // IndicateAchievementProgress
-        case 14: case 20: case 21: case 26: case 27: case 29:
-        case 30: case 31: case 32: case 36: return fail_call();
+        case 14: case 31: case 32: case 36: return fail_call();
+        case 20: case 21: {  // FindOrCreate/FindLeaderboard (local)
+          // Device 2026-12-30: slot23-era call returned call=0 and
+          // the title looped save-scan -> network-error dialog ->
+          // save-scan, never main menu. A zero SteamAPICall_t is
+          // invalid; complete locally with a found leaderboard
+          // (empty entries), no online claim.
+          uint64_t call = steam_new_call(false);
+          g_steam_leaderboard_calls.insert(call);
+          std::fprintf(stderr,
+              "checkpoint steam_call leaderboard_find slot=%d name=%s "
+              "call=%llu local_offline=1\n", slot, name().c_str(),
+              (unsigned long long)call);
+          return done(call);
+        }
+        case 26: case 27: case 29: case 30:
+          return ok_call();  // download/upload/attach: local empty
         case 16:                             // GetUserStat int32 (MSVC overload order)
           if (A[2]) guest_write(c, A[2], (int32_t)0);
           return done(A[0] == kSteamIdLocal ? 1 : 0);
