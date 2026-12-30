@@ -1,5 +1,9 @@
 #include "dmc5rt/dx11_vulkan.h"
 #include "dmc5rt/com_bridge.h"
+#if defined(__unix__) || defined(__ANDROID__)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <dlfcn.h>
 #include <map>
 #include "dmc5rt/guest.h"
@@ -3065,6 +3069,15 @@ const Backend* load_backend() {
   // log already shows GPL unsupported, SRGB swapchain, and
   // relaxedBarriers defaults False -- no-ops kept so a future
   // driver/DXVK change cannot silently enable them.
+  // Stock-driver diagnosis: with this flag file DXVK writes every
+  // shader's SPIR-V, so the ones named in "Failed to compile
+  // pipeline" can be inspected. Game-derived: never commit them.
+  if (access("/sdcard/Download/dmc5-app/dump_shaders", F_OK) == 0) {
+    const char* dir = "/sdcard/Download/dmc5-app/shaders";
+    mkdir(dir, 0775);
+    setenv("DXVK_SHADER_DUMP_PATH", dir, 1);
+    std::fprintf(stderr, "checkpoint dxvk_shader_dump dir=%s\n", dir);
+  }
   // A user-set DXVK_CONFIG always wins.
   if (!std::getenv("DXVK_CONFIG")) {
     setenv("DXVK_CONFIG",
