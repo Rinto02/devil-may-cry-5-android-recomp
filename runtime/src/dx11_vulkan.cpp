@@ -755,6 +755,15 @@ void* window_token() { return &g_window_token_storage; }
 std::atomic<bool> g_window_changed{false};
 std::atomic<uint64_t> g_bg_occluded{0};
 std::atomic<bool> g_had_window{false};  // presented with a window
+// Resume black (run_8_ih4a): ResizeBuffers alone recreated the
+// swapchain on the dead VkSurface (caps SURFACE_LOST, frame went
+// nowhere, bb_pixel full, screen black). DXVK patch exports an
+// invalidate setter; call it on both libs before ResizeBuffers
+// so presenter destroys surface+swapchain and createSurface()
+// runs on the NEW ANativeWindow via the SDL shim.
+using InvalidateSurfaceFn = void (*)();
+std::atomic<InvalidateSurfaceFn> g_invalidate_dxgi{nullptr};
+std::atomic<InvalidateSurfaceFn> g_invalidate_d3d{nullptr};
 // Forward the real ANativeWindow to the SDL shim. MUST run again
 // after libSDL3.so dlopen in load_backend: dx11_set_host_window is
 // first called from dxvk_shell_setup BEFORE the shim is loaded, so
@@ -2794,6 +2803,14 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     return true;
   }
   if (is_present && g_window_changed.exchange(false)) {
+    auto inv_dxgi = g_invalidate_dxgi.load();
+    auto inv_d3d = g_invalidate_d3d.load();
+    if (inv_dxgi) inv_dxgi();
+    if (inv_d3d) inv_d3d();
+    std::fprintf(stderr,
+        "checkpoint bg_invalidate_surface dxgi=%d d3d11=%d%s\n",
+        inv_dxgi ? 1 : 0, inv_d3d ? 1 : 0,
+        (inv_dxgi && inv_d3d) ? "" : " FAIL setter missing, old DXVK");
     uint64_t ra[12] = {};  // ResizeBuffers(0,0,0,0,0): presenter
     uint32_t rhr = (uint32_t)call_host(host, 13, ra);  // recreates
     std::fprintf(stderr,  // Vulkan surface on the new window
@@ -3218,6 +3235,14 @@ const Backend* load_backend() {
   } else {
     std::fprintf(stderr, "checkpoint gpu_driver_dxvk name=stock gipa=none\n");
   }
+  g_invalidate_dxgi.store(reinterpret_cast<InvalidateSurfaceFn>(
+      dlsym(dxgi, "dmc5rt_dxvk_invalidate_surface")));
+  g_invalidate_d3d.store(reinterpret_cast<InvalidateSurfaceFn>(
+      dlsym(d3d, "dmc5rt_dxvk_invalidate_surface")));
+  std::fprintf(stderr,
+      "checkpoint bg_invalidate_setters dxgi=%d d3d11=%d\n",
+      g_invalidate_dxgi.load() ? 1 : 0,
+      g_invalidate_d3d.load() ? 1 : 0);
   g_backend.create_device = dlsym(d3d, "D3D11CreateDevice");
   g_backend.create_device_and_swapchain =
       dlsym(d3d, "D3D11CreateDeviceAndSwapChain");

@@ -67,6 +67,46 @@ if "dmc5rt-suboptimal" not in s:
     open(p, "w").write(s)
 print("dxvk presenter suboptimal patch ok")
 PY
+# Resume black screen (2026-12-30 run_8_ih4a): recents return,
+# bg_resume_resize hr=0, presents/draw continue, bb_pixel full,
+# buttons work, screen black. Presenter recreated the swapchain
+# but only destroyed the VkSurface after caps returned
+# SURFACE_LOST; the new Android surface/window pair must be
+# forced explicitly. Export an invalidate setter the runtime
+# calls on resume: next acquire destroys swapchain AND surface,
+# createSurface() then runs through the SDL shim on the NEW
+# ANativeWindow, and the swapchain/backbuffer rebind on it.
+python3 - "$WORK/dxvk/src/dxvk/dxvk_presenter.cpp" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+if "dmc5rt_dxvk_invalidate_surface" not in s:
+    a = "#include <algorithm>\n"
+    b = "#include <algorithm>\n#include <atomic>\n"
+    assert a in s; s = s.replace(a, b, 1)
+    a = "namespace dxvk {\n"
+    b = """namespace dxvk {
+
+  static std::atomic<bool> g_dmc5rt_invalidate_surface{false};
+"""
+    assert a in s; s = s.replace(a, b, 1)
+    a = """  void Presenter::updateSwapChain() {
+    if (m_dirtySurface || m_dirtySwapchain) {"""
+    b = """  void Presenter::updateSwapChain() {
+    if (g_dmc5rt_invalidate_surface.exchange(false)) {
+      Logger::info("dmc5rt: invalidate surface (resume, new window)");
+      m_dirtySurface = true;
+    }
+    if (m_dirtySurface || m_dirtySwapchain) {"""
+    assert a in s; s = s.replace(a, b, 1)
+    s += """
+extern "C" __attribute__((visibility("default")))
+void dmc5rt_dxvk_invalidate_surface() {
+  dxvk::g_dmc5rt_invalidate_surface.store(true);
+}
+"""
+    open(p, "w").write(s)
+print("dxvk presenter invalidate-surface patch ok")
+PY
 # Stock Adreno black screen: even a plain texture copy fails to
 # compile (-13), so the cause is not shader logic. DXVK adds float
 # control modes to every shader; DMC5RT_SPIRV_PLAIN=1 leaves them out.
@@ -141,6 +181,9 @@ for sym in "$WORK/dxvk/src/d3d11/d3d11.sym" "$WORK/dxvk/src/dxgi/dxgi.sym"; do
   grep -q dmc5rt_dxvk_set_instance_proc_addr "$sym" || \
     sed -i 's/^    CreateDXGIFactory;/    CreateDXGIFactory;\n    dmc5rt_dxvk_set_instance_proc_addr;/' "$sym"
   grep -q dmc5rt_dxvk_set_instance_proc_addr "$sym" || { echo "FAIL cannot export setter in $sym"; cat "$sym"; exit 1; }
+  grep -q dmc5rt_dxvk_invalidate_surface "$sym" || \
+    sed -i 's/^    dmc5rt_dxvk_set_instance_proc_addr;/    dmc5rt_dxvk_set_instance_proc_addr;\n    dmc5rt_dxvk_invalidate_surface;/' "$sym"
+  grep -q dmc5rt_dxvk_invalidate_surface "$sym" || { echo "FAIL cannot export invalidate in $sym"; cat "$sym"; exit 1; }
 done
 # SDL3 headers only: the library itself is replaced by shim/sdl3_shim.c.
 [ -d "$WORK/SDL" ] || git clone -q --depth 1 -b "$SDL_TAG" https://github.com/libsdl-org/SDL "$WORK/SDL"
@@ -186,5 +229,7 @@ cp -L "$WORK/build/src/dxgi/libdxvk_dxgi.so" "$OUT/libdxvk_dxgi.so"
 for lib in libdxvk_d3d11.so libdxvk_dxgi.so; do
   nm -D "$OUT/$lib" 2>/dev/null | grep -q dmc5rt_dxvk_set_instance_proc_addr \
     || { echo "FAIL $lib missing dmc5rt_dxvk_set_instance_proc_addr"; exit 1; }
+  nm -D "$OUT/$lib" 2>/dev/null | grep -q dmc5rt_dxvk_invalidate_surface \
+    || { echo "FAIL $lib missing dmc5rt_dxvk_invalidate_surface"; exit 1; }
 done
 echo "built: $(ls "$OUT"/*.so | xargs -n1 basename | tr '\n' ' ')"
