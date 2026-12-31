@@ -934,6 +934,20 @@ static struct sigaction g_recover_old[2];
 static int fault_addr_recoverable(uint64_t a) {
     if (a < 0x10000ULL) return 1;              /* null + offset */
     if (a >= 0x800000000000ULL) return 1;      /* non-canonical */
+    /* Corrupted mid-range pointer (device 2026-12-31, lib
+     * c74b903, Turnip, presents 11040 past the 10920 dispatch
+     * crash): sig11 addr=0x3d445d99f0 in guest fn 0x1429ec440
+     * (ret 0x142a2576d), rax=0x3d445d99c8, rcx obj
+     * qwords[0]=0x5b445d99c8 -- a mangled heap pointer, neither
+     * guest image (0x140000000..0x150000000) nor host
+     * stack/heap/libs (0x6f00000000..0x8000000000 on device).
+     * No mapping can live in 0x200000000..0x6000000000 here, so
+     * a deref there is the same bad-object class as null/pattern
+     * and recovers the same way; plausible host/guest faults
+     * still crash honestly. Recovery, not object-layout root:
+     * objdump 0x1429ec300-0x1429ec500 + 0x142a25660-0x142a25800
+     * still owed. */
+    if (a >= 0x200000000ULL && a < 0x6000000000ULL) return 1;
     uint64_t b = a & 0xffULL;
     if (a == b * 0x0101010101010101ULL) return 1; /* pattern fill */
     if ((a >> 48) == ((a >> 40) & 0xffULL) * 0x101ULL &&
