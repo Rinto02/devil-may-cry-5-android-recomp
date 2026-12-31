@@ -890,8 +890,16 @@ uint64_t wrap_host(GuestCtx& c, Kind kind, void* host,
 // unregistered, or garbage-field guest objects.
 void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
   if (!obj || !guest_range(c, obj, 240)) return nullptr;
-  uint32_t kind = field32(c, obj, 12);
-  uint32_t refs = field32(c, obj, 8);
+  // Garbage hot path (2026-12-31 fps13.1 frame76 bridge17.7,
+  // com11861/frame): field32 x2 + host_ptr_of = 3 guest_read =
+  // 6 page probes per array element before the cache check.
+  // One span probe, then direct field reads (identity VA==host).
+  if (c.identity_mem && !guest_span_ok(c, obj, 240, false))
+    return nullptr;
+  const uint8_t* op = guest_ptr(c, obj);
+  uint32_t kind, refs;
+  std::memcpy(&refs, op + 8, 4);
+  std::memcpy(&kind, op + 12, 4);
   if (kind == kDead || kind > kOutput || !refs || refs > 1000000u)
     return nullptr;
   // Fast path (2026-12-31: 10k ctx calls/frame, every array
@@ -903,7 +911,9 @@ void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
   struct VCache { uint64_t obj = 0; void* host = nullptr; };
   static thread_local VCache vcache[256];
   VCache& vc = vcache[(obj >> 4) & 255];
-  if (vc.obj == obj && vc.host && host_ptr_of(c, obj) == vc.host)
+  void* host_field = nullptr;
+  std::memcpy(&host_field, op + kHostPtrOff, 8);
+  if (vc.obj == obj && vc.host && host_field == vc.host)
     return vc.host;
   uint64_t vt = 0, slot0 = 0, slot2 = 0;
   if (!guest_read(c, obj, vt) || !vt || !guest_range(c, vt, 24) ||
@@ -914,7 +924,7 @@ void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
     std::shared_lock<std::shared_mutex> lk(g_wrap_m);
     if (!g_wrapper_objs.count(obj)) return nullptr;
   }
-  void* host = host_ptr_of(c, obj);
+  void* host = host_field;
   // Bionic heap pointers are TBI-tagged (0xb400...): DXVK host
   // objects carry the tag, so a canonical-range check on the raw
   // value rejects EVERY real wrapper and silently demotes the
@@ -2778,9 +2788,16 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         if (count > 128) return fail(kEInvalidArg, "COM array too large");
         auto& temp = args[i] == 'a' ? array_temp : array2_temp;
         temp.assign(count, nullptr);
+        // One span probe for the whole array, raw element reads:
+        // guest_read per element was 2 page probes each.
+        const uint8_t* arrp = nullptr;
+        if (ga[i] && count &&
+            (!c.identity_mem || guest_span_ok(c, ga[i], count * 8ull, false)))
+          arrp = guest_ptr(c, ga[i]);
         for (uint32_t j = 0; j < count; j++) {
           uint64_t gobj = 0;
-          if (ga[i]) guest_read(c, ga[i] + j * 8, gobj);
+          if (arrp) std::memcpy(&gobj, arrp + j * 8, 8);
+          else if (ga[i]) guest_read(c, ga[i] + j * 8, gobj);
           if (gobj) {
             // Null is legal for every D3D11 setter array (SRV/
             // sampler/CB/UAV/RTV/VB/SO): a stale/fake entry unbinds
@@ -2943,6 +2960,8 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   static std::atomic<uint64_t> dedupe_skipped{0}, dedupe_seen{0};
   static uint64_t dedupe_hash[160] = {};
   static uint64_t dedupe_self[160] = {};
+  static uint64_t dedupe_gen[160] = {};
+  static uint64_t dedupe_cur_gen = 1;
   // Resource-bind slots are NEVER deduped and invalidate the
   // cache (2026-12-31 Turnip Nero black, presents9240 draw851250
   // bb max_rgb=12): D3D11 hazard rules auto-unbind a resource
@@ -2955,9 +2974,15 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
       (slot == 8 || slot == 25 || slot == 31 || slot == 33 ||
        slot == 34 || slot == 37 || slot == 59 || slot == 63 ||
        slot == 67 || slot == 68);
-  if (kind == kContext && (slot == 110 || slot == 56 || resource_bind)) {
-    for (int i = 0; i < 160; i++) dedupe_hash[i] = 0;
-  } else if (kind == kContext && slot >= 7 && slot <= 70 &&
+  // Garbage (2026-12-31): resource_bind cleared all 160 entries
+  // on EVERY bind (~5k/frame) and killed shader/CB/sampler
+  // dedupe entirely (setter_dedupe skipped=0 in log) -- hazard
+  // unbind only affects resource slots, which are never
+  // deduped; shader/CB/sampler/state stay bound. ClearState /
+  // ExecuteCommandList bump a generation, no 160-loop.
+  if (kind == kContext && (slot == 110 || slot == 56)) {
+    dedupe_cur_gen++;
+  } else if (!resource_bind && kind == kContext && slot >= 7 && slot <= 70 &&
              slot != 17 && slot != 42 && slot != 43 &&
              slot != 12 && slot != 13 && slot != 19 && slot != 20 &&
              slot != 26 && slot != 27 && slot != 38 && slot != 39 &&
@@ -2985,7 +3010,8 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     }
     if (h) {
       dedupe_seen.fetch_add(1, std::memory_order_relaxed);
-      if (dedupe_hash[slot] == h && dedupe_self[slot] == self) {
+      if (dedupe_gen[slot] == dedupe_cur_gen &&
+          dedupe_hash[slot] == h && dedupe_self[slot] == self) {
         uint64_t n = dedupe_skipped.fetch_add(1) + 1;
         if (n == 1 || n % 100000 == 0)
           std::fprintf(stderr,
@@ -2997,6 +3023,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         c.gpr[RAX] = 0; return true;  // void setter, state already set
       }
       dedupe_hash[slot] = h; dedupe_self[slot] = self;
+      dedupe_gen[slot] = dedupe_cur_gen;
     }
   }
   // Inflight registry took 2 mutex + 64-scan per bridge call;

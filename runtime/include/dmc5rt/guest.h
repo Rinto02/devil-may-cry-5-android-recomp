@@ -88,10 +88,19 @@ inline bool guest_page_probe(uint64_t a, bool writable) {
   // working set; the 1024-entry direct cache backs it up.
   thread_local VmaSlot recent[16];
   thread_local int recent_next = 0;
+  thread_local int recent_last = -1;
   const int need = writable ? 2 : 1;
-  for (const VmaSlot& r : recent)
+  if (recent_last >= 0) {
+    const VmaSlot& r = recent[recent_last];
     if (r.valid && addr >= r.lo && addr < r.hi && (r.perms & need))
       return true;
+  }
+  for (int ri = 0; ri < 16; ri++) {
+    const VmaSlot& r = recent[ri];
+    if (r.valid && addr >= r.lo && addr < r.hi && (r.perms & need)) {
+      recent_last = ri; return true;
+    }
+  }
   thread_local VmaSlot cache[1024];
   VmaSlot& slot = cache[(addr >> 12) & 1023];
   if (!slot.valid || addr < slot.lo || addr >= slot.hi || !(slot.perms & need)) {
@@ -188,13 +197,15 @@ inline bool guest_span_ok(const GuestCtx& c, uint64_t a, uint64_t n,
 template <typename T> bool guest_read(const GuestCtx& c, uint64_t a, T& v) {
   if (!guest_range(c, a, sizeof(T))) return false;
   if (c.identity_mem && (!guest_page_mapped(a) ||
-      !guest_page_mapped(a + sizeof(T) - 1))) return false;
+      (((a ^ (a + sizeof(T) - 1)) >> 12) &&
+       !guest_page_mapped(a + sizeof(T) - 1)))) return false;
   std::memcpy(&v, guest_ptr(c, a), sizeof(T)); return true;
 }
 template <typename T> bool guest_write(GuestCtx& c, uint64_t a, const T& v) {
   if (!guest_range(c, a, sizeof(T))) return false;
   if (c.identity_mem && (!guest_page_writable(a) ||
-      !guest_page_writable(a + sizeof(T) - 1))) return false;
+      (((a ^ (a + sizeof(T) - 1)) >> 12) &&
+       !guest_page_writable(a + sizeof(T) - 1)))) return false;
   std::memcpy(guest_ptr(c, a), &v, sizeof(T)); return true;
 }
 // EFLAGS helpers for lifted cmp/test.
