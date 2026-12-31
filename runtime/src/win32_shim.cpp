@@ -426,6 +426,13 @@ struct SyncObj {
   uint64_t created_ret = 0; uint32_t created_tid = 0;
   uint64_t signal_count = 0; uint64_t consume_count = 0;
 };
+// Uncontended-lock shortcuts are opt-in with the fast call path; see
+// fast_calls in tools/gen_runtime_support.c for why.
+static bool fast_sync() {
+  static const bool on =
+      ::access("/sdcard/Download/dmc5-app/fast_calls", F_OK) == 0;
+  return on;
+}
 static std::unordered_map<uint64_t, std::shared_ptr<SyncObj>>& syncs() {
   static std::unordered_map<uint64_t, std::shared_ptr<SyncObj>> m; return m;
 }
@@ -889,7 +896,7 @@ static void srw_release(const std::shared_ptr<SyncObj>& o, bool shared,
         o->srw_reader_owners.erase(it); }
     else { o->srw_writer = false; o->srw_writer_owner = {}; }
     waiting = o->srw_waiters > 0; }
-  if (!waiting) return;  // uncontended: no futex syscall, no trace lock
+  if (!waiting && fast_sync()) return;  // no futex syscall, no trace lock
   o->cv.notify_all();
   diag_wait_event(shared ? "ReleaseSRWLockShared" : "ReleaseSRWLockExclusive",
                   addr, "released");
@@ -934,7 +941,7 @@ static void s_cs_enter(GuestCtx& c) {
     }
     // Free lock: take it here. Wait tracking (global mutex, slot
     // scans, formatting) is only for threads that really block.
-    if (!o->cs_owned) {
+    if (!o->cs_owned && fast_sync()) {
       o->cs_owned = true; o->cs_owner = me; o->cs_recursion = 1;
       c.gpr[RAX] = 0; return;
     }
@@ -957,7 +964,7 @@ static void s_cs_leave(GuestCtx& c) {
       non_owner = true;  // silent no-op hid a stuck CS owner
     else if (o->cs_owned && --o->cs_recursion <= 0) {
       o->cs_owned = false; o->cs_recursion = 0;
-      if (o->cs_waiters) o->cs_cv.notify_all();
+      if (o->cs_waiters || !fast_sync()) o->cs_cv.notify_all();
     }
   }
   if (non_owner) {

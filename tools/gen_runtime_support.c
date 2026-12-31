@@ -908,8 +908,7 @@ static void on_recover_fault(int sig, siginfo_t *si, void *uc) {
     if ((sig == SIGSEGV || sig == SIGBUS) && rf &&
         fault_addr_recoverable(addr)) {
         rf->fault = addr;
-        /* jb is saved without the signal mask (a syscall per guest
-         * call otherwise), so unblock here, on the fault path only. */
+        /* In fast mode jb has no signal mask, so unblock here. */
         sigset_t set;
         sigemptyset(&set);
         sigaddset(&set, sig);
@@ -934,7 +933,26 @@ static void install_recover_handler(void) {
     fprintf(stderr, "checkpoint sig11_recover handler installed\n");
     fflush(stderr);
 }
+/* Fast calls skip the per-call syscall and shared atomic. On device
+ * (2026-12-31, lib df586c0) that exposed guest thread races: 32+
+ * sig11 recoveries at presents 9180 (0 before), black cutscene, then
+ * a hang at the logo. So the old, slower sync is the default and the
+ * fast one is opt-in by flag file. */
+static unsigned long g_sync_seq;
+static int fast_calls(void) {
+    static int mode; /* 0 unknown, 1 safe, 2 fast */
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    if (!m) {
+        m = access("/sdcard/Download/dmc5-app/fast_calls", F_OK) == 0 ? 2 : 1;
+        __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
+        fprintf(stderr, "checkpoint call_sync=%s\n", m == 2 ? "fast" : "safe");
+    }
+    return m == 2;
+}
 static void call_target(void *cpu, uint64_t target, const char *kind) {
+    const int fast = fast_calls();
+    if (fast) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    else __sync_fetch_and_add(&g_sync_seq, 1);
     g_cur_cpu = cpu;
     uint64_t *g = (uint64_t *)cpu;
     static const int kSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
@@ -1343,7 +1361,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
         rf.entry_rsp = entry_rsp; rf.tramp_top = g_tramp_top;
         rf.prev = g_recover_top;
         g_recover_top = &rf;
-        if (sigsetjmp(rf.jb, 0) != 0) recovered = 1;
+        if (sigsetjmp(rf.jb, !fast) != 0) recovered = 1;
     }
     if (!recovered) {
         if (!route_special(cpu, target))
