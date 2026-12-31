@@ -21,7 +21,11 @@ mkdir -p "$OBJ" "$LOG"
 [ -d "$GEN" ] || { echo "FAIL: no generated dir $GEN (run lift first)"; exit 1; }
 CC="${CC:-clang}"; command -v "$CC" >/dev/null || CC=cc
 command -v "$CC" >/dev/null || { echo "FAIL: no clang/cc (pkg install clang)"; exit 1; }
-WORKERS="${WORKERS:-8}"; OPT="${OPT:--O0}"; MAX_CHUNKS="${MAX_CHUNKS:-100000}"
+WORKERS="${WORKERS:-8}"; MAX_CHUNKS="${MAX_CHUNKS:-100000}"
+# Remember an explicit OPT: link_entry.sh calls this script without it
+# and must not recompile an optimised build back to -O0.
+if [ -n "${OPT:-}" ]; then printf '%s\n' "$OPT" > "$OUT/opt-level"
+else OPT="$(cat "$OUT/opt-level" 2>/dev/null || echo -O0)"; fi
 CHUNK_TIMEOUT="${CHUNK_TIMEOUT:-900}"
 # Optimised builds (OPT=-O1) need x86 semantics kept: no aliasing or
 # overflow assumptions, no null-check removal (fault recovery needs
