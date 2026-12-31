@@ -894,6 +894,17 @@ void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
   uint32_t refs = field32(c, obj, 8);
   if (kind == kDead || kind > kOutput || !refs || refs > 1000000u)
     return nullptr;
+  // Fast path (2026-12-31: 10k ctx calls/frame, every array
+  // element took shared_lock + unordered_set + 2 page probes).
+  // Thread-local direct-mapped cache of fully-validated
+  // obj->host; hit still re-checks kind/refs above and the host
+  // field below, so a released/reused wrapper (refs=0, kind
+  // dead, or different host) misses and revalidates fully.
+  struct VCache { uint64_t obj = 0; void* host = nullptr; };
+  static thread_local VCache vcache[256];
+  VCache& vc = vcache[(obj >> 4) & 255];
+  if (vc.obj == obj && vc.host && host_ptr_of(c, obj) == vc.host)
+    return vc.host;
   uint64_t vt = 0, slot0 = 0, slot2 = 0;
   if (!guest_read(c, obj, vt) || !vt || !guest_range(c, vt, 24) ||
       !guest_read(c, vt, slot0) || !guest_read(c, vt + 16, slot2) ||
@@ -940,6 +951,7 @@ void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
         !guest_page_mapped(hvt))
       return demoted("hvt_canonical");
   }
+  vc.obj = obj; vc.host = host;
   return host;  // tagged original, see above
 }
 std::atomic<uint64_t> g_array_guard{0};
@@ -2931,7 +2943,19 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   static std::atomic<uint64_t> dedupe_skipped{0}, dedupe_seen{0};
   static uint64_t dedupe_hash[160] = {};
   static uint64_t dedupe_self[160] = {};
-  if (kind == kContext && (slot == 110 || slot == 56)) {
+  // Resource-bind slots are NEVER deduped and invalidate the
+  // cache (2026-12-31 Turnip Nero black, presents9240 draw851250
+  // bb max_rgb=12): D3D11 hazard rules auto-unbind a resource
+  // bound as RTV when it is bound as SRV/UAV and vice versa, so
+  // re-setting the identical OMSetRenderTargets/PSSetShader-
+  // Resources/CSSetUAV array is NOT a no-op -- skipping it left
+  // no RT/SRV bound and the animation composited black. Only
+  // shader/CB/sampler/state setters (no hazard unbind) dedupe.
+  const bool resource_bind = kind == kContext &&
+      (slot == 8 || slot == 25 || slot == 31 || slot == 33 ||
+       slot == 34 || slot == 37 || slot == 59 || slot == 63 ||
+       slot == 67 || slot == 68);
+  if (kind == kContext && (slot == 110 || slot == 56 || resource_bind)) {
     for (int i = 0; i < 160; i++) dedupe_hash[i] = 0;
   } else if (kind == kContext && slot >= 7 && slot <= 70 &&
              slot != 17 && slot != 42 && slot != 43 &&
