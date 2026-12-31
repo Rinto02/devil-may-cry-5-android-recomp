@@ -598,8 +598,46 @@ void recomp_dump_fault_forensics(long fault_tid, uint64_t fault_addr) {
     fflush(stderr);
 }
 
-static void guard_target(void *cpu, uint64_t target, const char *kind) {
-    if (target_plausible(target)) return;
+static unsigned long g_dispatch_recoveries;
+/* Returns 1 when the implausible target was recovered (skip the
+ * call, return 0 to the stacked caller) instead of aborting the
+ * whole app. Device 2026-12-31 (lib 0823a14, Turnip, presents
+ * 10920, Nero picture back max_rgb=249): dispatch #492621824
+ * target=0x202444c6060a1fb4 = instruction bytes at
+ * [0x141c97b70+0x38]; rcx object slot[0]=0x141c97b70 is a .text
+ * function address where a vtable was expected, caller
+ * 0x1429ec3cc / 0x142b7a93a. The object layout root needs
+ * objdump 0x1429ec300-0x1429ec400 + 0x141c97b70, but one bad
+ * virtual call must not kill a running game: same recovery
+ * contract as sig11_recover (return 0, callee-saved untouched,
+ * rsp popped, rip=ret), logged rate-limited, cap 1M then fatal
+ * so a tight retry loop still surfaces honestly. */
+static int guard_target(void *cpu, uint64_t target, const char *kind) {
+    if (target_plausible(target)) return 0;
+    {
+        uint64_t *g = (uint64_t *)cpu;
+        uint64_t ret = 0;
+        if (g[4] > 0x10000ULL)
+            memcpy(&ret, (void *)(uintptr_t)g[4], 8);
+        if (ret && ret != EXIT_SENTINEL && target_plausible(ret)) {
+            unsigned long n = __atomic_add_fetch(
+                &g_dispatch_recoveries, 1, __ATOMIC_RELAXED);
+            if (n <= 32 || (n & 0xffffUL) == 0)
+                fprintf(stderr,
+                        "checkpoint dispatch_recover count=%lu kind=%s "
+                        "target=0x%llx rax=0x%llx rcx=0x%llx ret=0x%llx "
+                        "action=skip_return_0\n",
+                        n, kind, (unsigned long long)target,
+                        (unsigned long long)g[0],
+                        (unsigned long long)g[1],
+                        (unsigned long long)ret);
+            if (n > (1UL << 20)) recomp_fatal("dispatch_recover_cap");
+            g[0] = 0;      /* rax = 0 return value */
+            g[16] = ret;   /* rip = caller continuation */
+            g[4] += 8;     /* pop return address */
+            return 1;
+        }
+    }
     uint64_t *g = (uint64_t *)cpu;
     fprintf(stderr,
             "checkpoint FATAL dispatch_guard %s #%lu target=0x%llx "
@@ -650,6 +688,7 @@ static void guard_target(void *cpu, uint64_t target, const char *kind) {
     fprintf(stderr, "\n");
     fflush(stderr);
     recomp_fatal("dispatch_guard");
+    return 0;
 }
 /* Win64 ABI enforcement at every dispatch boundary (device #68):
  * caller 0x1424a4c80 kept the dest wstring `this` in a callee-saved
@@ -1503,7 +1542,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
 }
 void dispatch(void *cpu, uint64_t target) {
     ensure_tls_slot();
-    guard_target(cpu, target, "dispatch");
+    if (guard_target(cpu, target, "dispatch")) return;
     g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
     /* Explicit-stack collapse: at depth 256, capture continuations
      * and longjmp to a shallow frame instead of recursing host
@@ -1593,7 +1632,7 @@ int recomp_run_entry(void *fn, void *cpu) {
 
 void dispatch_jmp(void *cpu, uint64_t target) {
     g_cur_cpu = cpu;
-    guard_target(cpu, target, "dispatch_jmp");
+    if (guard_target(cpu, target, "dispatch_jmp")) return;
     struct tramp_frame *top = g_tramp_top;
     if (!top || top->cpu != cpu) {
         /* No trampoline frame to return to: execute now (old path).
