@@ -414,6 +414,9 @@ struct SyncObj {
   std::unordered_map<std::thread::id, int> srw_reader_owners;
   // CriticalSection ownership (recursive, unlike SRW): guarded by cs_m.
   std::mutex cs_m; std::condition_variable cs_cv;
+  // Threads parked on cs_cv / cv. bionic's notify is a syscall even
+  // with nobody waiting, so releases check these first.
+  int cs_waiters = 0; int srw_waiters = 0;
   bool cs_owned = false; std::thread::id cs_owner{}; int cs_recursion = 0;
   // ConditionVariable wake tokens: a wake with no waiter is lost, as Win32.
   int cv_waiters = 0; int cv_tokens = 0;
@@ -861,11 +864,13 @@ static bool srw_acquire(const std::shared_ptr<SyncObj>& o, bool shared,
         addr, 0xffffffffu, ret);
     lk.lock();
   }
-  if (!shared && !can()) {
-    o->srw_writer_waiters++;
+  if (!can()) {
+    o->srw_waiters++;
+    if (!shared) o->srw_writer_waiters++;
     o->cv.wait(lk, can);
-    o->srw_writer_waiters--;
-  } else if (!can()) o->cv.wait(lk, can);
+    if (!shared) o->srw_writer_waiters--;
+    o->srw_waiters--;
+  }
   if (shared) { o->srw_readers++;
                 o->srw_reader_owners[std::this_thread::get_id()]++; }
   else { o->srw_writer = true;
@@ -876,12 +881,15 @@ static bool srw_acquire(const std::shared_ptr<SyncObj>& o, bool shared,
 }
 static void srw_release(const std::shared_ptr<SyncObj>& o, bool shared,
                         uint64_t addr) {
+  bool waiting = false;
   { std::lock_guard<std::mutex> g(o->m);
     if (shared) { if (o->srw_readers > 0) o->srw_readers--;
       auto it = o->srw_reader_owners.find(std::this_thread::get_id());
       if (it != o->srw_reader_owners.end() && --it->second <= 0)
         o->srw_reader_owners.erase(it); }
-    else { o->srw_writer = false; o->srw_writer_owner = {}; } }
+    else { o->srw_writer = false; o->srw_writer_owner = {}; }
+    waiting = o->srw_waiters > 0; }
+  if (!waiting) return;  // uncontended: no futex syscall, no trace lock
   o->cv.notify_all();
   diag_wait_event(shared ? "ReleaseSRWLockShared" : "ReleaseSRWLockExclusive",
                   addr, "released");
@@ -911,23 +919,29 @@ static void s_cs_init(GuestCtx& c) {
 static void cs_acquire(const std::shared_ptr<SyncObj>& o, int recursion) {
   std::unique_lock<std::mutex> lk(o->cs_m);
   auto me = std::this_thread::get_id();
+  o->cs_waiters++;
   o->cs_cv.wait(lk, [&] { return !o->cs_owned || o->cs_owner == me; });
+  o->cs_waiters--;
   o->cs_owned = true; o->cs_owner = me; o->cs_recursion = recursion;
 }
 static void s_cs_enter(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX]);
-  bool contended = false;
   {
     std::lock_guard<std::mutex> g(o->cs_m);
-    if (o->cs_owned && o->cs_owner == std::this_thread::get_id()) {
+    auto me = std::this_thread::get_id();
+    if (o->cs_owned && o->cs_owner == me) {
       o->cs_recursion++; c.gpr[RAX] = 0; return;
     }
-    contended = o->cs_owned;
+    // Free lock: take it here. Wait tracking (global mutex, slot
+    // scans, formatting) is only for threads that really block.
+    if (!o->cs_owned) {
+      o->cs_owned = true; o->cs_owner = me; o->cs_recursion = 1;
+      c.gpr[RAX] = 0; return;
+    }
   }
   // Contended CS waits were invisible in heartbeat (only 3 waiters
   // shown while 28 threads existed, presents=3 stall): register so
   // heartbeat names the CS address + guest ret of blocked threads.
-  (void)contended;
   uint64_t tok = diag_wait_begin("EnterCriticalSection",
                                  c.gpr[RCX], 0xffffffffu, guest_ret(c));
   cs_acquire(o, 1);
@@ -942,7 +956,8 @@ static void s_cs_leave(GuestCtx& c) {
     if (o->cs_owned && o->cs_owner != std::this_thread::get_id())
       non_owner = true;  // silent no-op hid a stuck CS owner
     else if (o->cs_owned && --o->cs_recursion <= 0) {
-      o->cs_owned = false; o->cs_recursion = 0; o->cs_cv.notify_all();
+      o->cs_owned = false; o->cs_recursion = 0;
+      if (o->cs_waiters) o->cs_cv.notify_all();
     }
   }
   if (non_owner) {

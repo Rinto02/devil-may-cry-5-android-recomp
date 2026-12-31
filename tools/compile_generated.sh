@@ -23,6 +23,13 @@ CC="${CC:-clang}"; command -v "$CC" >/dev/null || CC=cc
 command -v "$CC" >/dev/null || { echo "FAIL: no clang/cc (pkg install clang)"; exit 1; }
 WORKERS="${WORKERS:-8}"; OPT="${OPT:--O0}"; MAX_CHUNKS="${MAX_CHUNKS:-100000}"
 CHUNK_TIMEOUT="${CHUNK_TIMEOUT:-900}"
+# Optimised builds (OPT=-O1) need x86 semantics kept: no aliasing or
+# overflow assumptions, no null-check removal (fault recovery needs
+# the access), no fused multiply-add. Volatile guest accesses are
+# patched into cpu64.h below.
+if [ "$OPT" != "-O0" ]; then
+  OPT="$OPT -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks -ffp-contract=off"
+fi
 # Flags signature stamped per object; bump vN when compile semantics
 # change so old objects invalidate instead of being silently reused.
 FLAGS_SIG="v4 cc=$CC opt=$OPT -fPIC -g0 extra=${EXTRA_CFLAGS:-}"
@@ -162,6 +169,25 @@ for hdr in glob.glob(os.path.join(root, '**', '*.h'), recursive=True):
     print('RECOMP_TODO log patch: %s (%s)' %
           ('repaired v1' if broken else 'applied', hdr))
 PY2
+fi
+
+# Optimised builds only: guest loads/stores must stay real accesses,
+# or a spin wait on another thread's flag is hoisted out of its loop.
+if [ "$OPT" != "-O0" ] && [ -d "$OUT/pcrecomp" ]; then
+python3 - "$OUT/pcrecomp" <<'PY4' || exit 1
+import glob, os, re, sys
+pat = re.compile(r'^(static inline [^\n]*\b(?:rd|wr)(?:8|16|32|64)\s*\([^\n]*)$', re.M)
+def vol(m):
+    return re.sub(r'\*\((u?int(?:8|16|32|64)_t)\s*\*\)\(uintptr_t\)',
+                  r'*(volatile \1 *)(uintptr_t)', m.group(1))
+for hdr in glob.glob(os.path.join(sys.argv[1], '**', 'cpu64.h'), recursive=True):
+    text = open(hdr, errors='ignore').read()
+    new = pat.sub(vol, text)
+    if new != text:
+        open(hdr, 'w').write(new)
+    print('cpu64.h volatile guest access: %d sites (%s)'
+          % (new.count('*(volatile '), hdr))
+PY4
 fi
 ls "$GEN"/chunk-*.c >/dev/null 2>&1 || { echo "FAIL: no chunk-*.c in $GEN"; exit 1; }
 # Postprocess exactly-translatable RECOMP_TODOs in place (bnd jcc ==

@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -46,6 +47,16 @@ extern __attribute__((weak)) const char *recomp_import_label(int index);
  * would longjmp into another thread's stack. */
 static __thread jmp_buf g_entry_jmp; static __thread int g_entry_armed;
 static unsigned long g_dispatch_count;
+/* A shared counter bumped on every guest call bounces one cache line
+ * between all guest threads. Exact while boot logs need it, then
+ * each thread publishes in blocks of 1024. */
+static inline void count_dispatch(void) {
+    static __thread unsigned n;
+    if (__atomic_load_n(&g_dispatch_count, __ATOMIC_RELAXED) < 4096)
+        g_dispatch_count++;
+    else if (!(++n & 1023))
+        g_dispatch_count += 1024;
+}
 static uint64_t g_last_dispatch; static unsigned long g_last_dispatch_no;
 /* Current guest cpu on this host thread, for unresolved-target
  * forensics: device 2026-12-28 FATAL unresolved 0x14438aabc named
@@ -100,12 +111,14 @@ static void ensure_tls_slot(void) {
  * normalize entry/caller that fed it an empty string invisible).
  * Harness fault handler dumps this via recomp_dump_dispatch_ring. */
 #define RING_SIZE 128
-static struct {
+/* Per thread: a shared sequence cost one contended atomic per guest
+ * call. The dump runs on the faulting thread, so it shows its chain. */
+static __thread struct {
     unsigned long seq, no;
     long tid;
     uint64_t target, ret, rcx, rdx, r8, r9, rsp, rbx, rdi;
 } g_ring[RING_SIZE];
-static unsigned long g_ring_seq;
+static __thread unsigned long g_ring_seq;
 void recomp_dump_dispatch_ring(void) {
     unsigned long seq = g_ring_seq;
     unsigned long start = seq > 64 ? seq - 64 : 0; /* tail-readable */
@@ -179,15 +192,18 @@ void recomp_set_self_handle(void *handle) { g_self_handle = handle; }
 
 /* Own-library handle via dladdr on this function, cached. Works
  * even if the harness never registered a handle. */
+/* pthread_once: a second thread used to see "tried" before the handle
+ * was stored and died with a false unresolved_dispatch. */
+static void *g_own_handle;
+static void open_own_handle(void) {
+    Dl_info info;
+    if (dladdr((void *)open_own_handle, &info) && info.dli_fname)
+        g_own_handle = dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL);
+}
 static void *own_handle(void) {
-    static void *cached; static int tried;
-    if (!tried) {
-        tried = 1;
-        Dl_info info;
-        if (dladdr((void *)own_handle, &info) && info.dli_fname)
-            cached = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_GLOBAL);
-    }
-    return cached;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, open_own_handle);
+    return g_own_handle;
 }
 
 static gen_fn try_handle(void *handle, const char *name) {
@@ -231,12 +247,21 @@ static gen_fn lookup(uint64_t target, char *name_out, size_t name_sz,
 static uint64_t g_cache_key[CACHE_SIZE];
 static gen_fn g_cache_fn[CACHE_SIZE];
 
+/* Insert-only, probed: overwriting a colliding slot let another
+ * thread pair the new key with the old function. */
+#define CACHE_PROBES 16
 static gen_fn resolve(uint64_t target, const char *kind) {
-    unsigned slot = (unsigned)((target >> 4) * 2654435761u) &
+    unsigned home = (unsigned)((target >> 4) * 2654435761u) &
                     (CACHE_SIZE - 1);
-    if (g_cache_fn[slot] && g_cache_key[slot] == target) {
-        g_dispatch_count++;
-        return g_cache_fn[slot];
+    for (unsigned p = 0; p < CACHE_PROBES; p++) {
+        unsigned slot = (home + p) & (CACHE_SIZE - 1);
+        uint64_t key = __atomic_load_n(&g_cache_key[slot], __ATOMIC_ACQUIRE);
+        if (!key) break;
+        if (key != target) continue;
+        gen_fn hit = __atomic_load_n(&g_cache_fn[slot], __ATOMIC_ACQUIRE);
+        if (!hit) break; /* another thread is still filling it */
+        count_dispatch();
+        return hit;
     }
     char name[32]; const char *via = "none";
     gen_fn fn = lookup(target, name, sizeof name, &via);
@@ -244,7 +269,7 @@ static gen_fn resolve(uint64_t target, const char *kind) {
         fprintf(stderr, "checkpoint %s #%lu target=0x%llx %s=%s via=%s\n",
                 kind, g_dispatch_count, (unsigned long long)target, name,
                 fn ? "resolved" : "UNRESOLVED", via);
-    g_dispatch_count++;
+    count_dispatch();
     if (!fn) {
         const char *err = dlerror();
         Dl_info info; const char *fname = "?";
@@ -293,8 +318,16 @@ static gen_fn resolve(uint64_t target, const char *kind) {
         fflush(stderr);
         recomp_fatal("unresolved_dispatch");
     }
-    g_cache_key[slot] = target;
-    g_cache_fn[slot] = fn;
+    for (unsigned p = 0; p < CACHE_PROBES; p++) {
+        unsigned slot = (home + p) & (CACHE_SIZE - 1);
+        uint64_t empty = 0;
+        if (__atomic_compare_exchange_n(&g_cache_key[slot], &empty, target, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&g_cache_fn[slot], fn, __ATOMIC_RELEASE);
+            break;
+        }
+        if (empty == target) break;
+    }
     return fn;
 }
 
@@ -311,7 +344,7 @@ static int route_special(void *cpu, uint64_t target) {
                     "synthetic_import index=%d %s\n",
                     g_dispatch_count, (unsigned long long)target, index,
                     recomp_import_label(index));
-        g_dispatch_count++;
+        count_dispatch();
         recomp_call_import(cpu, index);
         return 1;
     }
@@ -325,7 +358,7 @@ static int route_special(void *cpu, uint64_t target) {
                     "checkpoint dispatch #%lu target=0x%llx "
                     "registered_guest_fn\n",
                     g_dispatch_count, (unsigned long long)target);
-        g_dispatch_count++;
+        count_dispatch();
         if (!recomp_call_registered_guest_fn(cpu, target)) {
             fprintf(stderr,
                     "checkpoint FATAL unregistered guest_fn target=0x%llx\n",
@@ -674,7 +707,7 @@ static unsigned long g_callee_saved_restores;
  * later call on this thread. */
 static __thread uint64_t g_tail_target;
 static __thread int g_tail_from_jmp;
-static unsigned long g_tail_hops;
+static __thread unsigned long g_tail_hops;
 static unsigned long g_tail_unwinds;
 struct tramp_frame {
     jmp_buf jb;
@@ -777,8 +810,7 @@ static void run_guest(gen_fn fn, void *cpu, uint64_t *last,
             g_last_dispatch_no = g_dispatch_count;
             if (last) *last = t;
             g[16] = t;
-            unsigned long hops =
-                __atomic_add_fetch(&g_tail_hops, 1, __ATOMIC_RELAXED);
+            unsigned long hops = ++g_tail_hops;
             if (hops == 1 || hops % 1000000 == 0)
                 fprintf(stderr, "checkpoint tail_trampoline hops=%lu "
                                 "target=0x%llx\n", hops,
@@ -876,6 +908,12 @@ static void on_recover_fault(int sig, siginfo_t *si, void *uc) {
     if ((sig == SIGSEGV || sig == SIGBUS) && rf &&
         fault_addr_recoverable(addr)) {
         rf->fault = addr;
+        /* jb is saved without the signal mask (a syscall per guest
+         * call otherwise), so unblock here, on the fault path only. */
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, sig);
+        pthread_sigmask(SIG_UNBLOCK, &set, NULL);
         siglongjmp(rf->jb, 1);
     }
     /* Not ours: restore previous handler and re-fault into it. */
@@ -883,6 +921,8 @@ static void on_recover_fault(int sig, siginfo_t *si, void *uc) {
 }
 static void install_recover_handler(void) {
     static int installed;
+    /* Read first: a CAS per guest call is a contended write. */
+    if (__atomic_load_n(&installed, __ATOMIC_ACQUIRE)) return;
     if (!__sync_bool_compare_and_swap(&installed, 0, 1)) return;
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -910,7 +950,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
     if (entry_rsp) memcpy(&ret_addr, (void *)(uintptr_t)entry_rsp, 8);
     unsigned long dispatch_no = g_dispatch_count;
     {
-        unsigned long seq = __sync_fetch_and_add(&g_ring_seq, 1);
+        unsigned long seq = g_ring_seq++;
         __typeof__(g_ring[0]) *e = &g_ring[seq % RING_SIZE];
         e->seq = seq; e->no = dispatch_no; e->tid = host_tid();
         e->target = target;
@@ -918,7 +958,9 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
         e->ret = ret_addr; e->rcx = g[1]; e->rdx = g[2];
         e->r8 = g[8]; e->r9 = g[9]; e->rsp = entry_rsp;
         e->rbx = g[3]; e->rdi = g[7];
-        if (ww_range(target) || ww_range(ret_addr)) {
+        /* Boot-time audio trace only: stop after 64K hits, it was a
+         * shared atomic plus a table scan on every audio call. */
+        if ((ww_range(target) || ww_range(ret_addr)) && g_ww_seq < 65536) {
             unsigned long ws = __sync_fetch_and_add(&g_ww_seq, 1);
             __typeof__(g_ww_ring[0]) *w = &g_ww_ring[ws % WW_RING_SIZE];
             w->seq = ws; w->no = dispatch_no; w->tid = host_tid();
@@ -1301,7 +1343,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
         rf.entry_rsp = entry_rsp; rf.tramp_top = g_tramp_top;
         rf.prev = g_recover_top;
         g_recover_top = &rf;
-        if (sigsetjmp(rf.jb, 1) != 0) recovered = 1;
+        if (sigsetjmp(rf.jb, 0) != 0) recovered = 1;
     }
     if (!recovered) {
         if (!route_special(cpu, target))

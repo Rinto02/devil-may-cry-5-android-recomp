@@ -26,6 +26,11 @@ std::vector<Binding> g_bindings;
 bool g_registered = false;
 unsigned long g_import_calls = 0;
 char g_last_import[320] = "-";
+// Raw fields of the newest import; formatted only when someone asks.
+// snprintf on every import call was a large part of the call cost.
+struct LastImport {
+  unsigned long no; uint64_t rcx, rdx, r8; char dll[48]; char name[112];
+} g_li;
 // Call histogram for the post-load stall (device 2026-12-29: presents
 // climb, draws stay 0, one last_import sample per heartbeat says
 // nothing about what the frame loop polls). Relaxed atomics only.
@@ -33,7 +38,14 @@ constexpr int kHistN = 8192;
 std::atomic<uint32_t> g_hist_import[kHistN];
 std::atomic<uint32_t> g_hist_guest[kHistN];
 std::atomic<uint64_t> g_hist_guest_va[kHistN];
-extern "C" const char *recomp_last_import(void) { return g_last_import; }
+extern "C" const char *recomp_last_import(void) {
+  if (g_li.dll[0])
+    std::snprintf(g_last_import, sizeof g_last_import,
+                  "#%lu %s!%s rcx=0x%llx rdx=0x%llx r8=0x%llx", g_li.no,
+                  g_li.dll, g_li.name, (unsigned long long)g_li.rcx,
+                  (unsigned long long)g_li.rdx, (unsigned long long)g_li.r8);
+  return g_last_import;
+}
 extern "C" uint64_t recomp_synthetic_import(const char *dll, const char *name);
 extern "C" uint64_t recomp_data_import(const char *dll, const char *name);
 struct GenCpu {
@@ -64,7 +76,7 @@ extern "C" int recomp_bind_import(int index, const char *dll,
       }
       std::fprintf(stderr,
           "checkpoint abort_summary source=std_terminate type=%s "
-          "what=%s last_import=%s\n", type, what, g_last_import);
+          "what=%s last_import=%s\n", type, what, recomp_last_import());
       std::fflush(stderr);
       std::_Exit(134);
     });
@@ -82,10 +94,10 @@ extern "C" int recomp_bind_import(int index, const char *dll,
 namespace {
 void call_shim(GenCpu *cpu, dmc5rt::ShimFn fn, const char *dll,
                const char *name) {
-  std::snprintf(g_last_import, sizeof g_last_import, "#%lu %s!%s rcx=0x%llx rdx=0x%llx r8=0x%llx",
-                g_import_calls, dll, name,
-                (unsigned long long)cpu->gpr[1], (unsigned long long)cpu->gpr[2],
-                (unsigned long long)cpu->gpr[8]);
+  g_li.no = g_import_calls;
+  g_li.rcx = cpu->gpr[1]; g_li.rdx = cpu->gpr[2]; g_li.r8 = cpu->gpr[8];
+  *stpncpy(g_li.dll, dll, sizeof g_li.dll - 1) = 0;
+  *stpncpy(g_li.name, name, sizeof g_li.name - 1) = 0;
   if (g_import_calls < 128)
     std::fprintf(stderr, "checkpoint import #%lu %s!%s rcx=0x%llx rdx=0x%llx\n",
                  g_import_calls, dll, name,
