@@ -3012,7 +3012,15 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
             temp[j] = h;
           }
         }
-        ha[i] = ga[i] ? (uint64_t)(uintptr_t)temp.data() : 0;
+        // Null pp array with count>0 (2027-01-01 freeze presents4620,
+        // lib 2f66a83, -Os 926MB): VSSetConstantBuffers(0,2,null)
+        // forwarded ha=0, DXVK dereferenced null (fault=0), sig11
+        // recovery returned 0 and guest retried forever = freeze,
+        // then crash/force-stop. D3D11 unbind is null ENTRIES, so
+        // forward the zero-filled temp array, never a null pp.
+        if (!ga[i] && count)
+          log_array_guard(c, kind, slot, -1, 0, "null_pp_unbind");
+        ha[i] = count ? (uint64_t)(uintptr_t)temp.data() : 0;
         break;
       }
       case 'A': case 'B': {

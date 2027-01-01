@@ -1420,8 +1420,12 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
     /* Arm sig11 recovery for guest targets only (imports/shims
      * faulting on pattern data are our bug, crash honestly). */
     struct recover_frame rf;
-    int recoverable = target_plausible(target) &&
-                      !(target >= IMPORT_BASE && target < IMPORT_END);
+    /* Guest .text only: synthetic import/COM (0x7FF1...) targets
+     * are host shim code; recovering their faults hid the null-pp
+     * DXVK deref above as an infinite retry freeze (count 9-20,
+     * same target/ret) instead of an honest crash with forensics. */
+    int recoverable = target >= 0x140001000ULL &&
+                      target < 0x144600000ULL;
     uint64_t lock_mark = (recoverable && recomp_lock_journal_mark)
                              ? recomp_lock_journal_mark() : 0;
     volatile int recovered = 0;
