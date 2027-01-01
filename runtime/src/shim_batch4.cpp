@@ -3572,8 +3572,8 @@ void di_fill_state(GuestCtx& c, uint64_t self, uint64_t at, uint32_t cb) {
   if (guest_range(c, at, n)) std::memcpy(guest_ptr(c, at), buf, n);
   static std::atomic<uint64_t> polls{0};
   const uint64_t k = ++polls;
-  if (k <= 8 || k % 2000 == 0 || pad.buttons)
-    if (k <= 64 || pad.buttons)
+  static std::atomic<uint32_t> last_btn{0xffffffffu};
+  if (k <= 8 || last_btn.exchange(pad.buttons) != pad.buttons)
       std::fprintf(stderr,
           "checkpoint input_dinput GetDeviceState kind=%u cb=%u buttons=0x%x n=%llu\n",
           kind, cb, pad.buttons, (unsigned long long)k);
