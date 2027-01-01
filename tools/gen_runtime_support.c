@@ -1369,7 +1369,14 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                     (unsigned long long)q[4], (unsigned long long)q[10]);
         int menu_caller = ret_addr >= 0x1404f5000ULL &&
                           ret_addr < 0x1404f5100ULL;
-        if (known_desc && q[0] == 0x144520c18ULL &&
+        /* Skipping c79c0 is a bypass, not a fix: OFF unless
+         * DMC5RT_SKIP_C79C0=1, so the first real fault is visible. */
+        static int skip_on = -1;
+        if (skip_on < 0) {
+            const char *e = getenv("DMC5RT_SKIP_C79C0");
+            skip_on = e && e[0] == '1';
+        }
+        if (skip_on && known_desc && q[0] == 0x144520c18ULL &&
             (fresh || (menu_caller && (mutated || tracked)))) {
             if (tracked) {
                 g_c79c0_repeats++;
