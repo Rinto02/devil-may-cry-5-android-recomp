@@ -628,17 +628,35 @@ static int guard_target(void *cpu, uint64_t target, const char *kind) {
         if (ret && ret != EXIT_SENTINEL && target_plausible(ret)) {
             unsigned long n = __atomic_add_fetch(
                 &g_dispatch_recoveries, 1, __ATOMIC_RELAXED);
+            /* Device 2027-01-01 (lib 5fb8b39, presents6630,
+             * prologue cutscene): bad target 0xffff273e, ret
+             * 0x1427b6b7d, skip_return_0 crashed instantly at
+             * [rax+8] in L_0001427B6950 (addr=0x8) -- this caller
+             * dereferences the return value. Return a zeroed dummy
+             * for this caller only; other callers keep return 0
+             * (proven past the Nero point 2026-12-31). Recovery,
+             * not root: bad-target source needs objdump
+             * 0x1427b6900-0x1427b6c00. */
+            static uint64_t g_dispatch_dummy[64];
+            int dummy = ret >= 0x1427b6900ULL && ret < 0x1427b6c00ULL;
             if (n <= 32 || (n & 0xffffUL) == 0)
                 fprintf(stderr,
                         "checkpoint dispatch_recover count=%lu kind=%s "
-                        "target=0x%llx rax=0x%llx rcx=0x%llx ret=0x%llx "
-                        "action=skip_return_0\n",
+                        "target=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx "
+                        "r8=0x%llx r9=0x%llx rbx=0x%llx rdi=0x%llx "
+                        "ret=0x%llx action=%s\n",
                         n, kind, (unsigned long long)target,
                         (unsigned long long)g[0],
                         (unsigned long long)g[1],
-                        (unsigned long long)ret);
+                        (unsigned long long)g[2],
+                        (unsigned long long)g[8],
+                        (unsigned long long)g[9],
+                        (unsigned long long)g[3],
+                        (unsigned long long)g[7],
+                        (unsigned long long)ret,
+                        dummy ? "skip_return_dummy" : "skip_return_0");
             if (n > (1UL << 20)) recomp_fatal("dispatch_recover_cap");
-            g[0] = 0;      /* rax = 0 return value */
+            g[0] = dummy ? (uint64_t)(uintptr_t)g_dispatch_dummy : 0;
             g[16] = ret;   /* rip = caller continuation */
             g[4] += 8;     /* pop return address */
             return 1;
