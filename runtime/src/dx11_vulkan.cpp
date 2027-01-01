@@ -925,8 +925,11 @@ void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
   // marks kDead), so a cached obj page stays mapped: check
   // cache first, direct field reads, no span probe on hit.
   struct VCache { uint64_t obj = 0; void* host = nullptr; };
-  static thread_local VCache vcache[256];
-  VCache& vc = vcache[(obj >> 4) & 255];
+  // 1024 entries + address hash mix (gameplay 2027-01-01:
+  // com19573/frame, thousands of live wrappers thrashing a
+  // 256-entry direct map into full validation + shared_lock).
+  static thread_local VCache vcache[1024];
+  VCache& vc = vcache[((obj >> 4) ^ (obj >> 14)) & 1023];
   if (vc.obj == obj && vc.host) {
     const uint8_t* cop = guest_ptr(c, obj);
     uint32_t ckind, crefs; void* chost = nullptr;
@@ -1731,7 +1734,10 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
              (slot == 10 || slot == 15 || slot == 16 || slot == 24)) {
     milestone_note("swapchain_create");
   } else if (kind == kContext) {
-    if (slot>=0 && slot<160) { g_ctx_slot[slot]++; g_last_ctx_slot.store(slot); }
+    if (slot>=0 && slot<160) {
+      g_ctx_slot[slot].fetch_add(1, std::memory_order_relaxed);
+      g_last_ctx_slot.store(slot, std::memory_order_relaxed);
+    }
     if (c) {  // non-null prerequisite sets only; null unbind != ready
       if (slot==11 && c->gpr[RDX]) g_vs_set++;
       else if (slot==9 && c->gpr[RDX]) g_ps_set++;
@@ -1746,11 +1752,19 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
       // Backbuffer bind identity only: no host COM calls here
       // (render-thread churn regressed stable run, see above).
       uint64_t num = c->gpr[RDX]; if (num > 8) num = 8;
+      // Array + wrappers already validated in bridge_dispatch
+      // before call_host: direct reads, no page probe per RTV.
       for (uint64_t i = 0; i < num; i++) {
         uint64_t rtv = 0;
-        if (c->gpr[8]) guest_read(*c, c->gpr[8] + i * 8, rtv);
+        if (c->gpr[8] && c->identity_mem)
+          std::memcpy(&rtv, guest_ptr(*c, c->gpr[8] + i * 8), 8);
+        else if (c->gpr[8]) guest_read(*c, c->gpr[8] + i * 8, rtv);
         if (!rtv || !guest_range(*c, rtv, 240)) continue;
-        if (field32(*c, rtv, 224) == 2) {
+        uint32_t mark = 0;
+        if (c->identity_mem)
+          std::memcpy(&mark, guest_ptr(*c, rtv) + 224, 4);
+        else mark = field32(*c, rtv, 224);
+        if (mark == 2) {
           if (g_bb_bind.fetch_add(1) == 0)
             std::fprintf(stderr,
               "checkpoint d3d11 first_bb_bind slot=%d rtv=0x%llx presents=%llu\n",
@@ -2688,7 +2702,8 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     if (kind == kFactory && slot == 15) clamp_desc(c.gpr[9]);
   }
   MethodSig sig;
-  uint32_t cslot = field32(c, self, 212);
+  uint32_t cslot = 0;  // self validated mapped: direct, no page probe
+  std::memcpy(&cslot, guest_ptr(c, self) + 212, 4);
   if (!sig_for(kind, slot, cslot, sig)) {
     static std::map<uint32_t, int> seen;
     uint32_t key = ((uint32_t)kind << 16) | (uint32_t)slot;
@@ -2916,8 +2931,15 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
      // pSysMem is garbage is still guest/lifter-side unknown.
     auto src_mapped = [&](uint64_t a) {
       if (!a) return false;
-      return c.identity_mem ? guest_page_mapped(a)
-                            : guest_range(c, a, 1);
+      if (!c.identity_mem) return guest_range(c, a, 1);
+      // UpdateSubresource ~1412/frame gameplay: source pages
+      // rotate among a few buffers; cache last mapped page.
+      static thread_local uint64_t last_page = 0;
+      uint64_t page = a & ~0xfffull;
+      if (page == last_page) return true;
+      if (!guest_page_mapped(a)) return false;
+      last_page = page;
+      return true;
     };
     static std::atomic<uint64_t> dxvk_guard{0};
     if (kind == kDevice && slot >= 3 && slot <= 6 && ga[1]) {
@@ -3217,9 +3239,9 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     static std::atomic<int> seen[16][160]{}, seen_fail[16][160]{};
     bool fail_hr = !sig.ret64 && (int32_t)hr < 0;
     int n_seen = (kind < 16 && slot >= 0 && slot < 160)
-        ? ++seen[kind][slot] : 1;
+        ? seen[kind][slot].fetch_add(1, std::memory_order_relaxed) + 1 : 1;
     int n_fail = (fail_hr && kind < 16 && slot >= 0 && slot < 160)
-        ? ++seen_fail[kind][slot] : 0;
+        ? seen_fail[kind][slot].fetch_add(1, std::memory_order_relaxed) + 1 : 0;
     // First call + first failures + every 10000th repeat: a repeated
     // COM poll (GetData/Map/Present) was invisible after call 1.
     if (n_seen <= 1 || n_seen % 100000 == 0 ||
@@ -3676,14 +3698,15 @@ const Backend* load_backend() {
 void reset_failed_backend() {
   if (!g_backend.ok) g_backend = Backend{};
 }
-void com_dispatch_inner(GuestCtx& c, int slot) {
+void com_dispatch_inner(GuestCtx& c, int slot, uint32_t kind_in = 0xffffffffu) {
   uint64_t self = c.gpr[RCX];
   if (!guest_range(c, self, 160)) {
     std::fprintf(stderr, "checkpoint d3d11 com_dispatch bad self=0x%llx slot=%d\n",
                  (unsigned long long)self, slot);
     c.gpr[RAX] = kEInvalidArg; return;
   }
-  Kind kind = (Kind)field32(c, self, 12);
+  Kind kind = kind_in != 0xffffffffu ? (Kind)kind_in
+                                     : (Kind)field32(c, self, 12);
   if (void* host = validated_host_ptr(c, self)) {
     bridge_dispatch(c, kind, slot, self, host);
     return;
@@ -4927,9 +4950,10 @@ void com_dispatch(GuestCtx& c, int slot) {
                          : std::chrono::steady_clock::time_point{};
   uint64_t self=c.gpr[RCX], rdx=c.gpr[RDX], r8=c.gpr[8], r9=c.gpr[9];
   uint32_t kind = guest_range(c,self,160) ? field32(c,self,12) : 0;
-  com_dispatch_inner(c, slot);
-  { g_fc_com_calls++;
-    if (kind == kContext) g_fc_ctx_calls++;
+  com_dispatch_inner(c, slot, kind);
+  { g_fc_com_calls.fetch_add(1, std::memory_order_relaxed);
+    if (kind == kContext)
+      g_fc_ctx_calls.fetch_add(1, std::memory_order_relaxed);
     if (fc_sample) {
       uint64_t ns = (uint64_t)std::chrono::duration_cast<
           std::chrono::nanoseconds>(

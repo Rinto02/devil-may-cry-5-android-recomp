@@ -609,10 +609,22 @@ static unsigned long g_dispatch_recoveries;
  * so [rax+8], [[rax+8]+8], ... stay mapped for callers that
  * dereference a recovered/null return (see guard_target). */
 static uint64_t dispatch_dummy_addr(void) {
-    static uint64_t g_dispatch_dummy[64];
-    if (!g_dispatch_dummy[0])
-        for (int i = 0; i < 64; i++)
+    /* 64KB: a caller reading [rax+0x400] on the old 512B dummy
+     * would segfault past it -- same crash class, bigger offset.
+     * Atomic once-init: two threads racing the old lazy fill
+     * could hand out a half-zero dummy, nested deref addr=0x8. */
+    static uint64_t g_dispatch_dummy[8192];
+    static int g_dispatch_dummy_state; /* 0=empty 1=filling 2=ready */
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&g_dispatch_dummy_state, &expected, 1,
+                                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        for (int i = 0; i < 8192; i++)
             g_dispatch_dummy[i] = (uint64_t)(uintptr_t)g_dispatch_dummy;
+        __atomic_store_n(&g_dispatch_dummy_state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&g_dispatch_dummy_state, __ATOMIC_ACQUIRE) != 2)
+            ;
+    }
     return (uint64_t)(uintptr_t)g_dispatch_dummy;
 }
 /* Returns 1 when the implausible target was recovered (skip the
@@ -633,7 +645,10 @@ static int guard_target(void *cpu, uint64_t target, const char *kind) {
     {
         uint64_t *g = (uint64_t *)cpu;
         uint64_t ret = 0;
-        if (g[4] > 0x10000ULL)
+        /* Guard must not segfault itself on a pattern/garbage rsp:
+         * range check alone passes unmapped heap-pattern values. */
+        if (g[4] > 0x10000ULL && page_mapped(g[4]) &&
+            page_mapped(g[4] + 7))
             memcpy(&ret, (void *)(uintptr_t)g[4], 8);
         if (ret && ret != EXIT_SENTINEL && target_plausible(ret)) {
             unsigned long n = __atomic_add_fetch(
@@ -1039,6 +1054,20 @@ static void install_recover_handler(void) {
  * a hang at the logo. So the old, slower sync is the default and the
  * fast one is opt-in by flag file. */
 static unsigned long g_sync_seq;
+/* Batched sync (2027-01-01 gameplay presents9720 fps10.7,
+ * frame75-126ms bridge29-51ms, dispatch ~941k/present):
+ * __sync_fetch_and_add on one shared counter per dispatch
+ * bounces a cache line between all guest threads millions of
+ * times a second. Publish in blocks of 256 per thread with a
+ * seq-cst fence at each publish; shim locks keep their own
+ * real synchronization. Fast flag still skips it entirely. */
+static inline void sync_dispatch(void) {
+    static __thread unsigned n;
+    if ((++n & 255u) == 0) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        __sync_fetch_and_add(&g_sync_seq, 256);
+    }
+}
 static int fast_calls(void) {
     static int mode; /* 0 unknown, 1 safe, 2 fast */
     int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
@@ -1052,7 +1081,7 @@ static int fast_calls(void) {
 static void call_target(void *cpu, uint64_t target, const char *kind) {
     const int fast = fast_calls();
     if (fast) __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    else __sync_fetch_and_add(&g_sync_seq, 1);
+    else sync_dispatch();
     g_cur_cpu = cpu;
     uint64_t *g = (uint64_t *)cpu;
     static const int kSaved[] = {3, 5, 6, 7, 12, 13, 14, 15};
@@ -1368,8 +1397,29 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
         static unsigned long g_c79c0_logs, g_c79c0_guards, g_c79c0_repeats;
         static uint64_t g_c79c0_tracked[64][2];
         static unsigned g_c79c0_tracked_n;
+        /* Hot lookup (~1000/frame gameplay): with skip OFF and
+         * the sampled entry log not due, the qword scan +
+         * tracked scan + unconditional fflush(stderr) below
+         * were pure garbage. Count known-desc, execute. */
+        static int c79c0_skip_on = -1;
+        if (c79c0_skip_on < 0) {
+            const char *e = getenv("DMC5RT_SKIP_C79C0");
+            c79c0_skip_on = e && e[0] == '1';
+        }
+        int c79c0_early = 0;
+        if (!c79c0_skip_on) {
+            static unsigned long g_c79c0_known_fast;
+            int known = g[2] == 0x145828500ULL ||
+                        g[2] == 0x145464720ULL;
+            if (known) g_c79c0_known_fast++;
+            if (g_c79c0_logs >= 32 &&
+                !(known && (g_c79c0_known_fast % 65536) == 0))
+                c79c0_early = 1;
+        }
+        if (!c79c0_early) {
         uint64_t q[11] = {0};
-        if (ptr_plausible(g[1]))
+        if (ptr_plausible(g[1]) && page_mapped(g[1]) &&
+            page_mapped(g[1] + 80))
             for (int i = 0; i < 11; i++)
                 memcpy(&q[i], (void *)(uintptr_t)(g[1] + i * 8), 8);
         int fresh = q[0] == 0x144520c18ULL;
@@ -1403,12 +1453,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                           ret_addr < 0x1404f5100ULL;
         /* Skipping c79c0 is a bypass, not a fix: OFF unless
          * DMC5RT_SKIP_C79C0=1, so the first real fault is visible. */
-        static int skip_on = -1;
-        if (skip_on < 0) {
-            const char *e = getenv("DMC5RT_SKIP_C79C0");
-            skip_on = e && e[0] == '1';
-        }
-        if (skip_on && known_desc && q[0] == 0x144520c18ULL &&
+        if (c79c0_skip_on && known_desc && q[0] == 0x144520c18ULL &&
             (fresh || (menu_caller && (mutated || tracked)))) {
             if (tracked) {
                 g_c79c0_repeats++;
@@ -1447,13 +1492,13 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
              * caller reads empty fields, not descriptor data.
              * Fresh-shape callers keep obj (proven tolerated).
              * Bypass, not root: lookup source/objdump still owed. */
-            static uint64_t g_c79c0_dummy[64];
+            static uint64_t g_c79c0_dummy[8192]; /* zeroed; 64KB so field reads past 512B stay mapped */
             g[0] = menu_caller ? (uint64_t)(uintptr_t)g_c79c0_dummy
                                : g[1];
             g[4] = entry_rsp + 8; g[16] = ret_addr;
             return;
         }
-        fflush(stderr);
+        }
     }
     uint64_t last_target = target;
     /* Arm sig11 recovery for guest targets only (imports/shims
@@ -1541,7 +1586,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                     "checkpoint sig11_guard_b69e0_nullret count=%lu "
                     "ret=0x%llx action=return_dummy\n",
                     n, (unsigned long long)ret_addr);
-        fflush(stderr);
+        if (n <= 32 || (n & 0xffffUL) == 0) fflush(stderr);
         g[0] = dispatch_dummy_addr();
     }
     /* Lifted ret is `rsp += 8; return;` -- it does NOT set rip to
@@ -1667,7 +1712,8 @@ void dispatch(void *cpu, uint64_t target) {
     if (top && top->cpu == cpu && top->depth >= 8192) { /* 64MB host stack: collapse rarely, not per loop iteration (stall harness_rc=124) */
         uint64_t rsp = g[4];
         uint64_t ret = 0;
-        if (rsp > 0x10000) memcpy(&ret, (void *)(uintptr_t)rsp, 8);
+        if (rsp > 0x10000 && page_mapped(rsp) && page_mapped(rsp + 7))
+            memcpy(&ret, (void *)(uintptr_t)rsp, 8);
         if (ret && ret != EXIT_SENTINEL && target_plausible(ret)) {
             while (g_cont_n && g_cont[g_cont_n - 1].cpu == cpu &&
                    rsp > g_cont[g_cont_n - 1].call_rsp + 0x88)
