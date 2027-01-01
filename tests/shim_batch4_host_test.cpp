@@ -592,12 +592,19 @@ int main() {
         guest_read(ctx,dvt+9*8,fn9);
         GuestFn gs=find_guest_fn(fn9); CHECK(gs!=nullptr);
         PadState touch; touch.buttons = PAD_A | PAD_DPAD_UP;
+        touch.lx = 1.0f; touch.ly = 1.0f;  // left stick full
         input_set_touch_pad_state(touch);
         std::memset(ctx.mem+E,0,256);
         ctx.gpr[RCX]=dev; ctx.gpr[RDX]=256; ctx.gpr[8]=E; gs(ctx);
         CHECK(ctx.gpr[RAX]==0);
         CHECK(ctx.mem[E+0x1C]==0x80);  // DIK_RETURN
-        CHECK(ctx.mem[E+0xC8]==0x80);  // DIK_UP
+        // No arrow synthesis: DMC5 reads keyboard arrows as
+        // camera rotate, so left stick / d-pad here rotated the
+        // camera in gameplay (device 2027-01-01, lib a87514b).
+        CHECK(ctx.mem[E+0xC8]==0);  // DIK_UP
+        CHECK(ctx.mem[E+0xD0]==0);  // DIK_DOWN
+        CHECK(ctx.mem[E+0xCB]==0);  // DIK_LEFT
+        CHECK(ctx.mem[E+0xCD]==0);  // DIK_RIGHT
         input_clear(); }
       // Pad instance GUID device serves DIJOYSTATE2 button 1 = A (RE Engine confirm).
       { const uint8_t guid[16] = {0x5E,0x04,0x8E,0x02,0x01,0x00,0x00,0x00,

@@ -605,6 +605,16 @@ void recomp_dump_fault_forensics(long fault_tid, uint64_t fault_addr) {
 }
 
 static unsigned long g_dispatch_recoveries;
+/* Self-referential dummy: every qword points back to the dummy,
+ * so [rax+8], [[rax+8]+8], ... stay mapped for callers that
+ * dereference a recovered/null return (see guard_target). */
+static uint64_t dispatch_dummy_addr(void) {
+    static uint64_t g_dispatch_dummy[64];
+    if (!g_dispatch_dummy[0])
+        for (int i = 0; i < 64; i++)
+            g_dispatch_dummy[i] = (uint64_t)(uintptr_t)g_dispatch_dummy;
+    return (uint64_t)(uintptr_t)g_dispatch_dummy;
+}
 /* Returns 1 when the implausible target was recovered (skip the
  * call, return 0 to the stacked caller) instead of aborting the
  * whole app. Device 2026-12-31 (lib 0823a14, Turnip, presents
@@ -642,11 +652,6 @@ static int guard_target(void *cpu, uint64_t target, const char *kind) {
              * (+0x20 later) -- nested deref of a zero field.
              * Self-referential dummy: every qword points back to
              * the dummy, so [rax+8], [[rax+8]+8], ... stay mapped. */
-            static uint64_t g_dispatch_dummy[64];
-            if (!g_dispatch_dummy[0])
-                for (int i = 0; i < 64; i++)
-                    g_dispatch_dummy[i] =
-                        (uint64_t)(uintptr_t)g_dispatch_dummy;
             int dummy = ret >= 0x1427b6900ULL && ret < 0x1427b6c00ULL;
             if (n <= 32 || (n & 0xffffUL) == 0)
                 fprintf(stderr,
@@ -665,7 +670,7 @@ static int guard_target(void *cpu, uint64_t target, const char *kind) {
                         (unsigned long long)ret,
                         dummy ? "skip_return_dummy" : "skip_return_0");
             if (n > (1UL << 20)) recomp_fatal("dispatch_recover_cap");
-            g[0] = dummy ? (uint64_t)(uintptr_t)g_dispatch_dummy : 0;
+            g[0] = dummy ? dispatch_dummy_addr() : 0;
             g[16] = ret;   /* rip = caller continuation */
             g[4] += 8;     /* pop return address */
             return 1;
@@ -1514,6 +1519,30 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
         memcpy((char *)cpu + 184 + 6 * 16, saved_xmm, sizeof saved_xmm);
         g[0] = 0; g[4] = entry_rsp + 8; g[16] = ret_addr;
         return;
+    }
+    /* Null-return deref (device 2027-01-01, lib a87514b,
+     * gameplay presents7740 fps7.9): dispatch_recover already
+     * returned the dummy at ret 0x1427b6b7d, then the same
+     * caller called 0x1427b69e0(rcx=obj, rdx=r8=0x70182c4048,
+     * r9=0x70182c6fa0) which returned rax=0 and the continuation
+     * at 0x1427b69aa faulted [rax+8] addr=0x8 in L_0001427B6950.
+     * Narrow site only: this exact target+ret returning null
+     * gets the self-referential dummy; the other 69e0 caller
+     * (ret 0x1427b7528, count args) is untouched. Recovery, not
+     * root: why 69e0 returns null needs objdump
+     * 0x1427b6900-0x1427b6c00. */
+    if (target == 0x1427b69e0ULL && ret_addr == 0x1427b69aaULL &&
+        g[0] == 0) {
+        static unsigned long g_b69e0_nullret;
+        unsigned long n = __atomic_add_fetch(&g_b69e0_nullret, 1,
+                                             __ATOMIC_RELAXED);
+        if (n <= 32 || (n & 0xffffUL) == 0)
+            fprintf(stderr,
+                    "checkpoint sig11_guard_b69e0_nullret count=%lu "
+                    "ret=0x%llx action=return_dummy\n",
+                    n, (unsigned long long)ret_addr);
+        fflush(stderr);
+        g[0] = dispatch_dummy_addr();
     }
     /* Lifted ret is `rsp += 8; return;` -- it does NOT set rip to
      * the popped return address (the caller sets rip=next after

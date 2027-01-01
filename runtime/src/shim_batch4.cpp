@@ -3525,17 +3525,18 @@ void di_fill_state(GuestCtx& c, uint64_t self, uint64_t at, uint32_t cb) {
   uint8_t buf[272] = {};
   uint32_t n = cb < sizeof buf ? cb : (uint32_t)sizeof buf;
   if (kind == kDiKeyboard) {
-    // DIK scan codes: A=Enter, B=Esc, d-pad=arrows, X=Space.
+    // DIK scan codes: A=Enter, B=Esc, X=Space. NO arrow keys from
+    // pad state (device 2027-01-01, gameplay, lib a87514b): left
+    // stick past 0.5 synthesized DIK_LEFT/RIGHT/UP/DOWN here while
+    // also feeding DIJOYSTATE2 lX/lY, and DMC5 reads keyboard
+    // arrows as camera rotate -- so the left (movement) stick
+    // rotated the camera too; right stick worked good. D-pad is
+    // already served as POV on the pad device, so arrows from
+    // either source only double-input into the camera.
     auto key = [&](uint32_t bit, int dik) {
       if (pad.buttons & bit) buf[dik] = 0x80;
     };
     key(PAD_A, 0x1C); key(PAD_B, 0x01); key(PAD_X, 0x39);
-    key(PAD_DPAD_UP, 0xC8); key(PAD_DPAD_DOWN, 0xD0);
-    key(PAD_DPAD_LEFT, 0xCB); key(PAD_DPAD_RIGHT, 0xCD);
-    if (pad.ly > 0.5f) buf[0xC8] = 0x80;
-    if (pad.ly < -0.5f) buf[0xD0] = 0x80;
-    if (pad.lx < -0.5f) buf[0xCB] = 0x80;
-    if (pad.lx > 0.5f) buf[0xCD] = 0x80;
   } else if (kind == kDiMouse) {
     // DIMOUSESTATE2: lX lY lZ rgbButtons[8]
     int32_t x = (int32_t)(pad.rx * 16), y = (int32_t)(-pad.ry * 16);
@@ -3579,7 +3580,18 @@ void di_fill_state(GuestCtx& c, uint64_t self, uint64_t at, uint32_t cb) {
   static std::atomic<uint64_t> polls{0};
   const uint64_t k = ++polls;
   static std::atomic<uint32_t> last_btn{0xffffffffu};
-  if (k <= 8 || last_btn.exchange(pad.buttons) != pad.buttons)
+  // Axis-bucket change also logs (device 2027-01-01 left-stick
+  // camera run: button-only logging showed lx/rx=0.00 on every
+  // line, hiding the stick deflection that rotated the camera).
+  auto bucket = [](float v) {
+    return (uint32_t)(v < -0.5f ? 0 : v > 0.5f ? 2 : 1);
+  };
+  const uint32_t axes_key = bucket(pad.lx) | bucket(pad.ly) << 2 |
+                            bucket(pad.rx) << 4 | bucket(pad.ry) << 6;
+  static std::atomic<uint32_t> last_axes{0xffffffffu};
+  const bool changed = last_btn.exchange(pad.buttons) != pad.buttons ||
+                       last_axes.exchange(axes_key) != axes_key;
+  if (k <= 8 || changed)
       std::fprintf(stderr,
           "checkpoint input_dinput GetDeviceState kind=%u cb=%u buttons=0x%x lx=%.2f ly=%.2f rx=%.2f ry=%.2f n=%llu\n",
           kind, cb, pad.buttons, pad.lx, pad.ly, pad.rx, pad.ry,
