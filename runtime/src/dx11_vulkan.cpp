@@ -4949,8 +4949,8 @@ void com_dispatch(GuestCtx& c, int slot) {
   // Sampled profiler (2026-12-30 FPS): steady_clock x2 on EVERY
   // COM call (hundreds/frame) was itself frame cost. Time 1/64,
   // scale x64; counts stay exact.
-  static std::atomic<uint64_t> fc_seq{0};
-  bool fc_sample = (fc_seq.fetch_add(1) & 63) == 0;
+  static thread_local uint64_t fc_seq = 0;
+  bool fc_sample = (fc_seq++ & 63) == 0;
   auto fc_t0 = fc_sample ? std::chrono::steady_clock::now()
                          : std::chrono::steady_clock::time_point{};
   uint64_t self=c.gpr[RCX], rdx=c.gpr[RDX], r8=c.gpr[8], r9=c.gpr[9];

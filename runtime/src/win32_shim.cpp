@@ -474,12 +474,20 @@ static std::unordered_set<uint64_t>& live_handles() {
   static std::unordered_set<uint64_t> s; return s;
 }
 static std::shared_ptr<SyncObj> sync_at(uint64_t key, bool create = true) {
+  // TLS direct-mapped cache (gameplay audit 2027-01-01: Enter+Leave
+  // CS 2.08M each/30s, every call took global syncs_m + unordered_map
+  // + shared_ptr refcount). Objects never erased from syncs(), so a
+  // cached key->obj stays valid.
+  struct Slot { uint64_t key = 0; std::shared_ptr<SyncObj> obj; };
+  static thread_local Slot cache[256];
+  Slot& sl = cache[(key >> 4) & 255];
+  if (sl.key == key && sl.obj) return sl.obj;
   std::lock_guard<std::mutex> g(syncs_m());
   auto& m = syncs(); auto it = m.find(key);
-  if (it != m.end()) return it->second;
+  if (it != m.end()) { sl.key = key; sl.obj = it->second; return it->second; }
   if (!create) return nullptr;
   auto o = std::make_shared<SyncObj>(); o->self_key = key;
-  m[key] = o; return o;
+  m[key] = o; sl.key = key; sl.obj = o; return o;
 }
 static uint64_t next_handle() {
   static uint64_t h = 0x10000;
@@ -977,7 +985,7 @@ static void srw_release(const std::shared_ptr<SyncObj>& o, bool shared,
            o->srw_writer = false; o->srw_writer_owner = {}; }
     waiting = o->srw_waiters > 0; }
   if (owned) lock_event(addr, shared ? kLockSrwSh : kLockSrwEx, -1);
-  if (!waiting && fast_sync()) return;  // no futex syscall, no trace lock
+  if (!waiting) return;  // no futex syscall, no trace lock
   o->cv.notify_all();
   diag_wait_event(shared ? "ReleaseSRWLockShared" : "ReleaseSRWLockExclusive",
                   addr, "released");
@@ -1087,7 +1095,7 @@ static void s_cs_enter(GuestCtx& c) {
     }
     // Free lock: take it here. Wait tracking (global mutex, slot
     // scans, formatting) is only for threads that really block.
-    if (!o->cs_owned && !o->cs_waiters && fast_sync()) {  // no barging
+    if (!o->cs_owned && !o->cs_waiters) {  // no barging; diag only when blocking (FPS garbage: 5 global-mutex diag ops per uncontended Enter)
       o->cs_owned = true; o->cs_owner = me; o->cs_recursion = 1;
       o->cs_owner_tid = guest_current_tid();
       o->cs_owner_ret = guest_ret(c);
@@ -1146,7 +1154,7 @@ static void s_cs_leave(GuestCtx& c) {
       if (mine) lock_event(c.gpr[RCX], kLockCs, -1);
       if (--o->cs_recursion <= 0) {
         o->cs_owned = false; o->cs_recursion = 0; o->cs_owner_tid = 0;
-        if (o->cs_waiters || !fast_sync()) o->cs_cv.notify_all();
+        if (o->cs_waiters) o->cs_cv.notify_all();
       }
     }
   }
