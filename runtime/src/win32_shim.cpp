@@ -445,6 +445,9 @@ struct SyncObj {
   int cs_waiters = 0; int srw_waiters = 0;
   bool cs_owned = false; std::thread::id cs_owner{}; int cs_recursion = 0;
   uint32_t cs_owner_tid = 0; uint64_t cs_owner_ret = 0;  // freeze forensics
+  // Deadlock-steal guard: the stolen owner's later Leave must not
+  // foreign-release the waiter's fresh ownership (see s_cs_leave).
+  std::thread::id cs_stolen_owner{}; int cs_stolen_leaves = 0;
   // ConditionVariable wake tokens: a wake with no waiter is lost, as Win32.
   int cv_waiters = 0; int cv_tokens = 0;
   // Producer identity (waiter26 stall): who created this handle and
@@ -1063,6 +1066,8 @@ static void cs_acquire(const std::shared_ptr<SyncObj>& o, int recursion,
         (unsigned long long)owner_ret, owner_recursion,
         guest_current_tid(), (long long)blocked);
     std::fflush(stderr);
+    o->cs_stolen_owner = o->cs_owner;
+    o->cs_stolen_leaves = owner_recursion > 0 ? owner_recursion : 1;
     o->cs_owned = false; o->cs_recursion = 0; o->cs_owner_tid = 0;
     o->cs_cv.notify_all();
   }
@@ -1082,7 +1087,7 @@ static void s_cs_enter(GuestCtx& c) {
     }
     // Free lock: take it here. Wait tracking (global mutex, slot
     // scans, formatting) is only for threads that really block.
-    if (!o->cs_owned && fast_sync()) {
+    if (!o->cs_owned && !o->cs_waiters && fast_sync()) {  // no barging
       o->cs_owned = true; o->cs_owner = me; o->cs_recursion = 1;
       o->cs_owner_tid = guest_current_tid();
       o->cs_owner_ret = guest_ret(c);
@@ -1109,27 +1114,49 @@ static void s_cs_leave(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX], false);
   bool non_owner = false; uint32_t owner_tid = 0; int recursion = 0;
   uint64_t owner_ret = 0;
+  bool stolen_leave = false;
   if (o) {
     std::lock_guard<std::mutex> g(o->cs_m);
-    if (o->cs_owned && o->cs_owner != std::this_thread::get_id()) {
-      non_owner = true;  // silent no-op hid a stuck CS owner
-      owner_tid = o->cs_owner_tid; recursion = o->cs_recursion;
-      owner_ret = o->cs_owner_ret;
-    }
-    else if (o->cs_owned) {
-      lock_event(c.gpr[RCX], kLockCs, -1);
+    auto me = std::this_thread::get_id();
+    if (o->cs_stolen_leaves > 0 && o->cs_stolen_owner == me &&
+        !(o->cs_owned && o->cs_owner == me)) {
+      // Deadlock recovery stole this CS from us; our Leave must
+      // not foreign-release the waiter's fresh ownership.
+      stolen_leave = true;
+      if (--o->cs_stolen_leaves <= 0) o->cs_stolen_owner = {};
+    } else if (o->cs_owned) {
+      bool mine = o->cs_owner == me;
+      if (!mine) {
+        // Foreign Leave (presents=5685 freeze, lib 6324940):
+        // 4 CS in the job array (stride 0x38) were Leave-d by a
+        // thread that did not Enter them (ret 0x1424c7e2b vs
+        // Enter ret 0x142500494), owners parked on condvars,
+        // producer blocked Enter -- presents frozen 30s+ even
+        // after deadlock recovery. Real Windows LeaveCritical-
+        // Section does not check the owner thread: it decrements
+        // recursion and releases/wakes regardless (same foreign-
+        // release SRW already allowed here). Our non-owner no-op
+        // kept those CS owned forever. Release like Windows;
+        // journal only when this thread owned it, so sig11
+        // rollback owner-check cannot double-release.
+        non_owner = true;
+        owner_tid = o->cs_owner_tid; recursion = o->cs_recursion;
+        owner_ret = o->cs_owner_ret;
+      }
+      if (mine) lock_event(c.gpr[RCX], kLockCs, -1);
       if (--o->cs_recursion <= 0) {
-        o->cs_owned = false; o->cs_recursion = 0;
+        o->cs_owned = false; o->cs_recursion = 0; o->cs_owner_tid = 0;
         if (o->cs_waiters || !fast_sync()) o->cs_cv.notify_all();
       }
     }
   }
+  (void)stolen_leave;
   if (non_owner) {
     static std::atomic<int> logs{0};
     if (logs.fetch_add(1) < 64)
       std::fprintf(stderr,
           "checkpoint cs_leave_non_owner cs=0x%llx tid=%u ret=0x%llx "
-          "owner_tid=%u owner_ret=0x%llx recursion=%d\n",
+          "owner_tid=%u owner_ret=0x%llx recursion=%d action=foreign_release\n",
           (unsigned long long)c.gpr[RCX], guest_current_tid(),
           (unsigned long long)guest_ret(c), owner_tid,
           (unsigned long long)owner_ret, recursion);

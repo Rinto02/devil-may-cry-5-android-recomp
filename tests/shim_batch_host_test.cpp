@@ -414,6 +414,16 @@ int main() {
   CHECK(std::async(std::launch::async, try_from_other).get());
   call(K32, "DeleteCriticalSection", CS);
   call(K32, "DeleteCriticalSection", CS2);
+  // Foreign Leave releases like Windows (presents=5685 freeze):
+  // job-array CS Entered by one worker, Leave-d by another; the
+  // non-owner no-op kept it owned forever and froze presents.
+  call(K32, "InitializeCriticalSection", CS);
+  call(K32, "EnterCriticalSection", CS);  // main owns
+  std::async(std::launch::async, [&] {
+    GuestCtx other = ctx; other.gpr[RCX] = CS;
+    find_shim(K32, "LeaveCriticalSection")(other);  // foreign release
+  }).get();
+  CHECK(std::async(std::launch::async, try_from_other).get());
 
   // CS deadlock recovery (presents=7986 freeze): owner holds CS
   // then parks INFINITE on an event; waiter must force-release
