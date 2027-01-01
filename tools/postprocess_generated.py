@@ -53,7 +53,7 @@ import sys
 # rounds skip the 179 huge chunk files entirely instead of running
 # every regex over all of them each round (device 2026-12-27:
 # Ctrl+C inside fix_tail TAIL_RE on a round that changed nothing).
-PP_VERSION = 'pp3-atomics'
+PP_VERSION = 'pp4-bittest'
 
 CONDS = {
     'je': 'c->zf', 'jz': 'c->zf', 'jne': '!c->zf', 'jnz': '!c->zf',
@@ -537,13 +537,84 @@ def fix_atomics(text, counts):
     return LOCK_RE.sub(lock, XCHG_RE.sub(xchg, text))
 
 
+# x86 BT/BTS/BTR/BTC with a MEMORY operand and a REGISTER bit index
+# addresses a bit string: the signed index selects the word
+# (base + (index >> log2(width)) * width/8), not only the bit inside
+# it. pcrecomp 8988811 masks the index and always touches [base], so
+# any bitset wider than one operand reads and corrupts the wrong word.
+# It also masks 16-bit forms with 31 instead of 15. Found by
+# differential test against real x86 (2027-01-01).
+_BT_IDX = r'(?:R(?:16|32)\(c->\w+\)|c->\w+)'
+_BT_OPS = r'op_bt[src]?'
+_BT_LOG = {'16': 4, '32': 5, '64': 6}
+# Already rewritten to atomics by an earlier run (pp3 trees).
+BT_ATOMIC_RE = re.compile(
+    r'\{ uint64_t _a = \(uint64_t\)\((?P<a>[^\n]+)\);'
+    r'(?P<cm>[ \t]*/\* [0-9A-Fa-f]+: lock bt[src] [^\n]*\*/)\n'
+    r'(?P<mid>[^\n]*\n[^\n]*\n[^\n]*?_n = \(uint(?P<w>16|32|64)_t\)\(' +
+    r'(?P<op>op_bt[src])\(c, _o, )(?P<idx>' + _BT_IDX + r'), (?P<sz>[248])\)'
+    r'(?P<mid2>\); \}\n[^\n]*\n)'
+    r'(?P<ind>[ \t]*)else wr(?P=w)\((?P=a), \(uint(?P=w)_t\)\((?P=op)\(c, '
+    r'rd(?P=w)\((?P=a)\), (?P=idx), (?P=sz)\)\)\); \}')
+# Raw lifter shapes, one statement per line.
+BT_MEM_RE = re.compile(
+    r'^(?P<ind>[ \t]*)(?P<stmt>(?:op_bt\(c, |wr(?:16|32|64)\()[^\n]*?)'
+    r'(?P<cm>[ \t]*/\* [0-9A-Fa-f]+: (?:lock )?bt[src]? '
+    r'(?:word|dword|qword) ptr [^\n]*\*/)$', re.M)
+BT_REG16_RE = re.compile(
+    r'(op_bt[src]?\(c, R16\(c->\w+\), )(R16\(c->\w+\))(, 2\))')
+
+
+def _bt_mask(idx, w):
+    return '((%s) & %du)' % (idx, int(w) - 1)
+
+
+def _bt_addr(addr, idx, w):
+    return ('(uint64_t)(%s) + (uint64_t)(((int64_t)(int%s_t)(%s) >> %d) * %d)'
+            % (addr, w, idx, _BT_LOG[w], int(w) // 8))
+
+
+def fix_bittest(text, counts):
+    def atomic(m):
+        counts['bittest'] += 1
+        a, idx, w = m.group('a'), m.group('idx'), m.group('w')
+        na, ni = _bt_addr(a, idx, w), _bt_mask(idx, w)
+        return ('{ uint64_t _a = %s;%s\n%s%s, %s)%s'
+                '%selse wr%s(%s, (uint%s_t)(%s(c, rd%s(%s), %s, %s))); }'
+                % (na, m.group('cm'), m.group('mid'), ni, m.group('sz'),
+                   m.group('mid2'), m.group('ind'), w, na, w, m.group('op'),
+                   w, na, ni, m.group('sz')))
+
+    def mem(m):
+        stmt = m.group('stmt')
+        f = re.search(r'rd(16|32|64)\((.*)\), (' + _BT_IDX + r'), ([248])\)',
+                      stmt)
+        if not f:
+            return m.group(0)  # immediate index, or already fixed
+        w, addr, idx = f.group(1), f.group(2), f.group(3)
+        counts['bittest'] += 1
+        stmt = stmt.replace(addr, _bt_addr(addr, idx, w))
+        stmt = stmt.replace(', %s, %s)' % (idx, f.group(4)),
+                            ', %s, %s)' % (_bt_mask(idx, w), f.group(4)))
+        return m.group('ind') + stmt + m.group('cm')
+
+    def reg16(m):
+        counts['bittest'] += 1
+        return m.group(1) + _bt_mask(m.group(2), '16') + m.group(3)
+
+    text = BT_ATOMIC_RE.sub(atomic, text)
+    text = BT_MEM_RE.sub(mem, text)
+    return BT_REG16_RE.sub(reg16, text)
+
+
 def _process_file(args):
     cf, obj = args
     counts = {'bnd_jcc': 0, 'bnd_ret': 0, 'bnd_jmp': 0,
               'bnd_call': 0, 'div128': 0, 'idiv128': 0,
               'div_narrow': 0, 'idiv_narrow': 0,
               'pmulld': 0, 'pmulld_mem': 0, 'tail_jmp': 0,
-              'atomic_xchg': 0, 'atomic_lock': 0, 'atomic_left': 0}
+              'atomic_xchg': 0, 'atomic_lock': 0, 'atomic_left': 0,
+              'bittest': 0}
     base = os.path.basename(cf)
     stamp_path = os.path.join(obj, base[:-2] + '.ppstamp')
     st = os.stat(cf)
@@ -571,6 +642,9 @@ def _process_file(args):
     if '/_d' in new:
         new = fix_narrow(new, counts)
     new = fix_tail(new, counts)
+    # Before atomics, so LOCK forms carry the fixed address.
+    if 'op_bt' in new:
+        new = fix_bittest(new, counts)
     # Rewritten lines no longer match, so reruns are no-ops.
     if 'xchg ' in new or ': lock ' in new:
         new = fix_atomics(new, counts)
@@ -604,7 +678,8 @@ def main():
               'bnd_call': 0, 'div128': 0, 'idiv128': 0,
               'div_narrow': 0, 'idiv_narrow': 0,
               'pmulld': 0, 'pmulld_mem': 0, 'tail_jmp': 0,
-              'atomic_xchg': 0, 'atomic_lock': 0, 'atomic_left': 0}
+              'atomic_xchg': 0, 'atomic_lock': 0, 'atomic_left': 0,
+              'bittest': 0}
     files = sorted(glob.glob(os.path.join(gen, pattern)))
     jobs = [(cf, obj) for cf in files]
     results = None
@@ -630,14 +705,14 @@ def main():
     print('postprocess: bnd_jcc=%d bnd_ret=%d bnd_jmp=%d bnd_call=%d '
           'div128=%d idiv128=%d div_narrow=%d idiv_narrow=%d '
           'pmulld=%d pmulld_mem=%d tail_jmp=%d atomic_xchg=%d '
-          'atomic_lock=%d atomic_left=%d changed_files=%d '
+          'atomic_lock=%d atomic_left=%d bittest=%d changed_files=%d '
           'skipped_files=%d%s' % (
               counts['bnd_jcc'], counts['bnd_ret'], counts['bnd_jmp'],
               counts['bnd_call'], counts['div128'], counts['idiv128'],
               counts['div_narrow'], counts['idiv_narrow'],
               counts['pmulld'], counts['pmulld_mem'], counts['tail_jmp'],
               counts['atomic_xchg'], counts['atomic_lock'],
-              counts['atomic_left'],
+              counts['atomic_left'], counts['bittest'],
               len(changed), skipped,
               (' (' + ' '.join(changed[:20]) + ')') if changed else ''))
     return 0

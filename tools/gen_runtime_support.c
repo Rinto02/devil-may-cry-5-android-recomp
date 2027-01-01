@@ -1424,7 +1424,15 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * are host shim code; recovering their faults hid the null-pp
      * DXVK deref above as an infinite retry freeze (count 9-20,
      * same target/ret) instead of an honest crash with forensics. */
-    int recoverable = target >= 0x140001000ULL &&
+    /* Recovery is OFF unless DMC5RT_RECOVER=1: returning 0 from a
+     * faulted guest function leaves half-updated objects and held
+     * locks behind, so later crashes hide the first real fault. */
+    static int recover_on = -1;
+    if (recover_on < 0) {
+        const char *e = getenv("DMC5RT_RECOVER");
+        recover_on = e && e[0] == '1';
+    }
+    int recoverable = recover_on && target >= 0x140001000ULL &&
                       target < 0x144600000ULL;
     uint64_t lock_mark = (recoverable && recomp_lock_journal_mark)
                              ? recomp_lock_journal_mark() : 0;

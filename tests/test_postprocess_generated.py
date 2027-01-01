@@ -279,7 +279,25 @@ def check_atomics():
         assert open(path).read() == text, 'atomics rewrite not idempotent'
 
 
+def check_bittest():
+    # Memory bit tests with a register index must move the address.
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    '..', 'tools'))
+    import postprocess_generated as pp
+    src = ('    op_bt(c, rd32((c->rsi + 0x8ull)), R32(c->rbx), 4);'
+           '           /* 000140007B80: bt dword ptr [rsi + 8], ebx */\n'
+           '    SET16(c->rax, op_bts(c, R16(c->rax), R16(c->rbx), 2));'
+           '       /* 000140005000: bts ax, bx */\n')
+    counts = {'bittest': 0}
+    out = pp.fix_bittest(src, counts)
+    assert counts['bittest'] == 2, counts
+    assert '(int32_t)(R32(c->rbx)) >> 5) * 4' in out, out
+    assert '((R16(c->rbx)) & 15u), 2)' in out, out
+    assert pp.fix_bittest(out, counts) == out, 'not idempotent'
+
+
 def main():
+    check_bittest()
     check_atomics()
     with tempfile.TemporaryDirectory() as t:
         gen, obj = os.path.join(t, 'generated'), os.path.join(t, 'obj')
