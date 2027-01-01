@@ -424,6 +424,7 @@ struct SyncObj {
   // how often it was signaled, so a heartbeat waiter line can be
   // matched to its creation site + last producer in the same log.
   uint64_t created_ret = 0; uint32_t created_tid = 0;
+  uint64_t self_key = 0;  // syncs() key, for lock-journal rollback
   uint64_t signal_count = 0; uint64_t consume_count = 0;
 };
 // Uncontended-lock shortcuts are opt-in with the fast call path; see
@@ -447,13 +448,36 @@ static std::shared_ptr<SyncObj> sync_at(uint64_t key, bool create = true) {
   auto& m = syncs(); auto it = m.find(key);
   if (it != m.end()) return it->second;
   if (!create) return nullptr;
-  auto o = std::make_shared<SyncObj>(); m[key] = o; return o;
+  auto o = std::make_shared<SyncObj>(); o->self_key = key;
+  m[key] = o; return o;
 }
 static uint64_t next_handle() {
   static uint64_t h = 0x10000;
   std::lock_guard<std::mutex> g(syncs_m());
   uint64_t v = h += 0x10; live_handles().insert(v); return v;
 }
+
+// Lock journal (device 2027-01-01, lib 969a294, presents=5280
+// Nero picture, then freeze): three sig11_recover return_0
+// abandonments (1424af360/1424cebe0/1424cc6c0) were followed by
+// every worker parked (render SleepConditionVariableCS, another
+// thread EnterCriticalSection 0x700562f650, heartbeat waiters=32,
+// presents stuck, audio pump alive). siglongjmp recovery abandons
+// the faulting frame, so any CS/SRW/mutex it acquired is never
+// released -- thread-exit cleanup exists, recovery had none.
+// Journal every ownership change on this thread; gen support
+// marks the journal at each guest dispatch, commits (compresses
+// to net deltas) on normal return, and rolls back net acquires
+// of the abandoned frame on recovery. Outer-frame locks (net
+// acquires before the mark, or released inside the frame) are
+// never touched/re-acquired: rollback only releases.
+enum LockKind : uint8_t { kLockCs, kLockSrwEx, kLockSrwSh, kLockMutex };
+struct LockEvent { uint64_t addr; int32_t delta; uint8_t kind; };
+static thread_local std::vector<LockEvent> t_lock_journal;
+static void lock_event(uint64_t addr, LockKind kind, int32_t delta) {
+  if (addr && delta) t_lock_journal.push_back({addr, delta, (uint8_t)kind});
+}
+
 // Named kernel objects: same name+kind returns the existing object
 // with ERROR_ALREADY_EXISTS, Open* finds it. Names were ignored, so a
 // second Create/Open pair silently got a different event/semaphore.
@@ -648,6 +672,7 @@ static uint32_t sync_consume(SyncObj& o) {  // o.m held, ready
       uint32_t r = o.mutex_abandoned ? 0x80 : 0;  // WAIT_ABANDONED
       o.mutex_abandoned = false;
       o.mutex_owner = std::this_thread::get_id(); o.mutex_recursion++;
+      lock_event(o.self_key, kLockMutex, 1);
       return r; }
     case kThread: return 0;  // never consumed
     default:
@@ -768,6 +793,7 @@ static void create_mutex_impl(GuestCtx& c, bool initial_owner,
     o->created_ret = guest_ret(c); o->created_tid = guest_current_tid();
     if (initial_owner) {
       o->mutex_owner = std::this_thread::get_id(); o->mutex_recursion = 1;
+      lock_event(h, kLockMutex, 1);
     } }
   named_store(key, h);
   diag_wait_event("CreateMutex", h, initial_owner ? "owned" : "free");
@@ -790,6 +816,7 @@ static void s_release_mutex(GuestCtx& c) {
     if (o->kind == kMutex && o->mutex_recursion > 0 &&
         o->mutex_owner == std::this_thread::get_id()) {
       if (--o->mutex_recursion == 0) o->cv.notify_all();
+      lock_event(o->self_key, kLockMutex, -1);
       ok = true; } }
   if (!ok) set_last_error(kErrInvalidHandle);
   diag_wait_event("ReleaseMutex", c.gpr[RCX], ok ? "released" : "invalid");
@@ -882,20 +909,29 @@ static bool srw_acquire(const std::shared_ptr<SyncObj>& o, bool shared,
                 o->srw_reader_owners[std::this_thread::get_id()]++; }
   else { o->srw_writer = true;
          o->srw_writer_owner = std::this_thread::get_id(); }
+  lock_event(addr, shared ? kLockSrwSh : kLockSrwEx, 1);
   lk.unlock();
   if (tok) diag_wait_end(tok, "acquired");
   return true;
 }
 static void srw_release(const std::shared_ptr<SyncObj>& o, bool shared,
                         uint64_t addr) {
-  bool waiting = false;
+  bool waiting = false, owned = false;
   { std::lock_guard<std::mutex> g(o->m);
+    // Win32 allows SRW release from another thread: always release,
+    // journal only when this thread owned it (rollback owner-check
+    // then prevents a double release after a foreign release).
     if (shared) { if (o->srw_readers > 0) o->srw_readers--;
       auto it = o->srw_reader_owners.find(std::this_thread::get_id());
-      if (it != o->srw_reader_owners.end() && --it->second <= 0)
-        o->srw_reader_owners.erase(it); }
-    else { o->srw_writer = false; o->srw_writer_owner = {}; }
+      if (it != o->srw_reader_owners.end() && it->second > 0) {
+        owned = true;
+        if (--it->second <= 0) o->srw_reader_owners.erase(it);
+      } }
+    else { owned = o->srw_writer &&
+             o->srw_writer_owner == std::this_thread::get_id();
+           o->srw_writer = false; o->srw_writer_owner = {}; }
     waiting = o->srw_waiters > 0; }
+  if (owned) lock_event(addr, shared ? kLockSrwSh : kLockSrwEx, -1);
   if (!waiting && fast_sync()) return;  // no futex syscall, no trace lock
   o->cv.notify_all();
   diag_wait_event(shared ? "ReleaseSRWLockShared" : "ReleaseSRWLockExclusive",
@@ -937,12 +973,14 @@ static void s_cs_enter(GuestCtx& c) {
     std::lock_guard<std::mutex> g(o->cs_m);
     auto me = std::this_thread::get_id();
     if (o->cs_owned && o->cs_owner == me) {
-      o->cs_recursion++; c.gpr[RAX] = 0; return;
+      o->cs_recursion++; lock_event(c.gpr[RCX], kLockCs, 1);
+      c.gpr[RAX] = 0; return;
     }
     // Free lock: take it here. Wait tracking (global mutex, slot
     // scans, formatting) is only for threads that really block.
     if (!o->cs_owned && fast_sync()) {
       o->cs_owned = true; o->cs_owner = me; o->cs_recursion = 1;
+      lock_event(c.gpr[RCX], kLockCs, 1);
       c.gpr[RAX] = 0; return;
     }
   }
@@ -952,6 +990,7 @@ static void s_cs_enter(GuestCtx& c) {
   uint64_t tok = diag_wait_begin("EnterCriticalSection",
                                  c.gpr[RCX], 0xffffffffu, guest_ret(c));
   cs_acquire(o, 1);
+  lock_event(c.gpr[RCX], kLockCs, 1);
   diag_wait_end(tok, "acquired");
   c.gpr[RAX] = 0;
 }
@@ -962,9 +1001,12 @@ static void s_cs_leave(GuestCtx& c) {
     std::lock_guard<std::mutex> g(o->cs_m);
     if (o->cs_owned && o->cs_owner != std::this_thread::get_id())
       non_owner = true;  // silent no-op hid a stuck CS owner
-    else if (o->cs_owned && --o->cs_recursion <= 0) {
-      o->cs_owned = false; o->cs_recursion = 0;
-      if (o->cs_waiters || !fast_sync()) o->cs_cv.notify_all();
+    else if (o->cs_owned) {
+      lock_event(c.gpr[RCX], kLockCs, -1);
+      if (--o->cs_recursion <= 0) {
+        o->cs_owned = false; o->cs_recursion = 0;
+        if (o->cs_waiters || !fast_sync()) o->cs_cv.notify_all();
+      }
     }
   }
   if (non_owner) {
@@ -981,8 +1023,10 @@ static void s_cs_try(GuestCtx& c) {  // TryEnterCriticalSection
   auto o = sync_at(c.gpr[RCX]);
   std::lock_guard<std::mutex> g(o->cs_m);
   auto me = std::this_thread::get_id();
-  if (!o->cs_owned) { o->cs_owned = true; o->cs_owner = me; o->cs_recursion = 1; c.gpr[RAX] = 1; }
-  else if (o->cs_owner == me) { o->cs_recursion++; c.gpr[RAX] = 1; }
+  if (!o->cs_owned) { o->cs_owned = true; o->cs_owner = me; o->cs_recursion = 1;
+    lock_event(c.gpr[RCX], kLockCs, 1); c.gpr[RAX] = 1; }
+  else if (o->cs_owner == me) { o->cs_recursion++;
+    lock_event(c.gpr[RCX], kLockCs, 1); c.gpr[RAX] = 1; }
   else c.gpr[RAX] = 0;
 }
 static void s_cs_delete(GuestCtx& c) {
@@ -997,6 +1041,103 @@ static void s_cs_delete(GuestCtx& c) {
     o->cs_cv.notify_all();
   }
   c.gpr[RAX] = 0;
+}
+
+// Net deltas of journal[mark:], first-seen order, zeros dropped.
+static std::vector<LockEvent> lock_net_since(uint64_t mark) {
+  std::vector<LockEvent> net;
+  if (mark >= t_lock_journal.size()) return net;
+  for (size_t i = (size_t)mark; i < t_lock_journal.size(); i++) {
+    const LockEvent& e = t_lock_journal[i];
+    bool merged = false;
+    for (auto& n : net)
+      if (n.addr == e.addr && n.kind == e.kind) {
+        n.delta += e.delta; merged = true; break;
+      }
+    if (!merged) net.push_back(e);
+  }
+  net.erase(std::remove_if(net.begin(), net.end(),
+                           [](const LockEvent& e) { return !e.delta; }),
+            net.end());
+  return net;
+}
+extern "C" uint64_t recomp_lock_journal_mark() {
+  return t_lock_journal.size();
+}
+// Normal dispatch return: compress this frame's segment to net
+// deltas so an outer frame's rollback still sees locks this frame
+// left held, without the journal growing per lock operation.
+extern "C" void recomp_lock_journal_commit(uint64_t mark) {
+  if (mark >= t_lock_journal.size()) return;
+  if (t_lock_journal.size() - (size_t)mark == 1) return;  // already net
+  std::vector<LockEvent> net = lock_net_since(mark);
+  t_lock_journal.resize((size_t)mark);
+  t_lock_journal.insert(t_lock_journal.end(), net.begin(), net.end());
+}
+// Recovery return: release net acquires of the abandoned frame
+// (owner-checked; a lock re-acquired by another thread after an
+// in-frame release is left alone). Net releases of outer locks
+// are logged, never re-acquired -- blocking in recovery is worse.
+extern "C" int recomp_lock_journal_rollback(uint64_t mark) {
+  std::vector<LockEvent> net = lock_net_since(mark);
+  t_lock_journal.resize((size_t)std::min<uint64_t>(
+      mark, t_lock_journal.size()));
+  if (net.empty()) return 0;
+  auto me = std::this_thread::get_id();
+  int released = 0, outer_released = 0;
+  char addrs[192] = {0}; size_t at = 0;
+  for (const LockEvent& e : net) {
+    if (e.delta < 0) { outer_released += -e.delta; continue; }
+    auto o = sync_at(e.addr, false);
+    bool wake = false, wake_cs = false;
+    if (o && e.kind == kLockCs) {
+      std::lock_guard<std::mutex> g(o->cs_m);
+      if (o->cs_owned && o->cs_owner == me) {
+        o->cs_recursion -= e.delta;
+        if (o->cs_recursion <= 0) {
+          o->cs_owned = false; o->cs_recursion = 0; wake_cs = true;
+        }
+        released += e.delta;
+      }
+    } else if (o) {
+      std::lock_guard<std::mutex> g(o->m);
+      if (e.kind == kLockSrwEx && o->srw_writer &&
+          o->srw_writer_owner == me) {
+        o->srw_writer = false; o->srw_writer_owner = {};
+        released += 1; wake = true;
+      } else if (e.kind == kLockSrwSh) {
+        auto it = o->srw_reader_owners.find(me);
+        if (it != o->srw_reader_owners.end()) {
+          int n = std::min({it->second, (int)e.delta, o->srw_readers});
+          it->second -= n; o->srw_readers -= n;
+          if (o->srw_readers < 0) o->srw_readers = 0;
+          if (it->second <= 0) o->srw_reader_owners.erase(it);
+          released += n; wake = n > 0;
+        }
+      } else if (e.kind == kLockMutex && o->kind == kMutex &&
+                 o->mutex_recursion > 0 && o->mutex_owner == me) {
+        o->mutex_recursion -= e.delta;
+        released += e.delta;
+        if (o->mutex_recursion <= 0) {
+          o->mutex_recursion = 0; o->mutex_abandoned = true; wake = true;
+        }
+      }
+    }
+    if (wake) o->cv.notify_all();
+    if (wake_cs) o->cs_cv.notify_all();
+    if (at < sizeof(addrs) - 24)
+      at += (size_t)std::snprintf(addrs + at, sizeof(addrs) - at,
+          "%s%s:0x%llx%+d", at ? "," : "",
+          e.kind == kLockCs ? "cs" : e.kind == kLockSrwEx ? "srw_ex"
+          : e.kind == kLockSrwSh ? "srw_sh" : "mutex",
+          (unsigned long long)e.addr, e.delta);
+  }
+  std::fprintf(stderr,
+      "checkpoint recover_lock_rollback released=%d outer_released=%d "
+      "tid=%u locks=%s\n", released, outer_released,
+      guest_current_tid(), addrs);
+  std::fflush(stderr);
+  return released;
 }
 static void s_filetime(GuestCtx& c) {  // 100ns ticks since 1601, wall clock
   uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1769,6 +1910,7 @@ static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)
         diag_wait_end(tok, "invalid"); return;
       }
       saved_recursion = cs->cs_recursion;
+      lock_event(c.gpr[RDX], kLockCs, -saved_recursion);
       cs->cs_owned = false; cs->cs_recursion = 0;  // atomically release CS
       cs->cs_cv.notify_all();
     }
@@ -1781,6 +1923,7 @@ static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)
   }
   diag_wait_end(tok, signaled ? "signaled" : "timeout");
   cs_acquire(cs, saved_recursion);  // reacquired on both paths, as Win32
+  lock_event(c.gpr[RDX], kLockCs, saved_recursion);
   if (!signaled) set_last_error(kErrTimeout);
   c.gpr[RAX] = signaled ? 1 : 0;
 }

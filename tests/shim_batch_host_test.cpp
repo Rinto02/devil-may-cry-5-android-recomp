@@ -19,6 +19,9 @@
 #include <thread>
 
 using namespace dmc5rt;
+extern "C" uint64_t recomp_lock_journal_mark();
+extern "C" void recomp_lock_journal_commit(uint64_t);
+extern "C" int recomp_lock_journal_rollback(uint64_t);
 static GuestCtx ctx;
 static int checks = 0, fails = 0;
 #define CHECK(cond) do { checks++; if (!(cond)) { fails++; \
@@ -402,6 +405,52 @@ int main() {
   call(K32, "WakeAllConditionVariable", CV);  // no waiters: wake is lost, no crash
   call(K32, "DeleteCriticalSection", CS);
   call(K32, "DeleteCriticalSection", CS2);
+
+  // Lock journal rollback (presents=5280 freeze): a frame abandoned
+  // by sig11 recovery must release locks it acquired, keep locks
+  // the outer frame held, and commit must compress net-zero pairs.
+  {
+    const uint64_t JCS = 0x7400, JCS2 = 0x7500, JSRW = 0x7600;
+    call(K32, "InitializeCriticalSection", JCS);
+    call(K32, "InitializeCriticalSection", JCS2);
+    call(K32, "InitializeSRWLock", JSRW);
+    call(K32, "EnterCriticalSection", JCS2);  // outer frame lock
+    uint64_t mark = recomp_lock_journal_mark();
+    call(K32, "EnterCriticalSection", JCS);
+    call(K32, "EnterCriticalSection", JCS);   // recursion x2
+    call(K32, "EnterCriticalSection", JCS2);  // inner recursion on outer
+    call(K32, "AcquireSRWLockExclusive", JSRW);
+    uint64_t mtx = call(K32, "CreateMutexW", 0, 1, 0);  // owned at create
+    CHECK(mtx != 0);
+    CHECK(recomp_lock_journal_rollback(mark) == 5);
+    // Inner locks free for another thread; outer JCS2 still held once.
+    auto try_other = [&](const char* n, uint64_t a) {
+      GuestCtx other = ctx; other.gpr[RCX] = a;
+      find_shim(K32, n)(other); return other.gpr[RAX];
+    };
+    CHECK(std::async(std::launch::async, [&] {
+      uint64_t r = try_other("TryEnterCriticalSection", JCS);
+      if (r == 1) try_other("LeaveCriticalSection", JCS);
+      return r; }).get() == 1);
+    CHECK(std::async(std::launch::async, [&] {
+      return try_other("TryEnterCriticalSection", JCS2); }).get() == 0);
+    CHECK(std::async(std::launch::async, [&] {
+      uint64_t r = try_other("TryAcquireSRWLockExclusive", JSRW);
+      if (r == 1) try_other("ReleaseSRWLockExclusive", JSRW);
+      return r; }).get() == 1);
+    CHECK(call(K32, "WaitForSingleObject", mtx, 0) == 0x80);  // abandoned
+    CHECK(call(K32, "ReleaseMutex", mtx) == 1);
+    call(K32, "LeaveCriticalSection", JCS2);  // outer release still works
+    // Commit: net-zero pair compresses away, rollback then no-op.
+    uint64_t mark2 = recomp_lock_journal_mark();
+    call(K32, "EnterCriticalSection", JCS);
+    call(K32, "LeaveCriticalSection", JCS);
+    recomp_lock_journal_commit(mark2);
+    CHECK(recomp_lock_journal_mark() == mark2);
+    CHECK(recomp_lock_journal_rollback(mark2) == 0);
+    call(K32, "DeleteCriticalSection", JCS);
+    call(K32, "DeleteCriticalSection", JCS2);
+  }
 
 
   // ---- Sync category: SRW shared, mutex, named, pulse, APC ----

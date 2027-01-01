@@ -42,6 +42,12 @@ typedef void (*gen_fn)(void *cpu);
 extern void recomp_call_import(void *cpu, int index);
 extern int recomp_call_registered_guest_fn(void *cpu, uint64_t target);
 extern __attribute__((weak)) const char *recomp_import_label(int index);
+/* Lock journal (win32_shim.cpp): recovery abandons the faulting
+ * frame, so locks it acquired must be rolled back or every
+ * waiter parks forever (presents=5280 freeze, lib 969a294). */
+extern __attribute__((weak)) uint64_t recomp_lock_journal_mark(void);
+extern __attribute__((weak)) void recomp_lock_journal_commit(uint64_t);
+extern __attribute__((weak)) int recomp_lock_journal_rollback(uint64_t);
 /* Per-thread: guest threads return via the same sentinel while the
  * main thread is still inside recomp_run_entry; a shared jmp_buf
  * would longjmp into another thread's stack. */
@@ -1416,6 +1422,8 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
     struct recover_frame rf;
     int recoverable = target_plausible(target) &&
                       !(target >= IMPORT_BASE && target < IMPORT_END);
+    uint64_t lock_mark = (recoverable && recomp_lock_journal_mark)
+                             ? recomp_lock_journal_mark() : 0;
     volatile int recovered = 0;
     if (recoverable) {
         install_recover_handler();
@@ -1442,12 +1450,19 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
         if (n <= 32 || (n % 65536) == 0)
             fprintf(stderr,
                     "checkpoint sig11_recover count=%lu target=0x%llx "
-                    "ret=0x%llx fault=0x%llx rip=0x%llx action=return_0\n",
+                    "ret=0x%llx fault=0x%llx rip=0x%llx host_tid=%ld "
+                    "rcx=0x%llx rdx=0x%llx r8=0x%llx "
+                    "action=return_0\n",
                     n, (unsigned long long)target,
                     (unsigned long long)ret_addr,
                     (unsigned long long)rf.fault,
-                    (unsigned long long)g[16]);
+                    (unsigned long long)g[16], host_tid(),
+                    (unsigned long long)entry_rcx,
+                    (unsigned long long)entry_rdx,
+                    (unsigned long long)entry_r8);
         fflush(stderr);
+        if (recomp_lock_journal_rollback)
+            recomp_lock_journal_rollback(lock_mark);
         if (n > (1UL << 20)) recomp_fatal("sig11_recover_cap");
         for (int i = 0; i < 8; i++) g[kSaved[i]] = saved[i];
         memcpy((char *)cpu + 184 + 6 * 16, saved_xmm, sizeof saved_xmm);
@@ -1469,6 +1484,8 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * machine drained in a collapsed frame): pop it here. rip
      * need not equal last_target after captured continuations. */
     int fallthrough = ret_addr && g[4] == entry_rsp;
+    if (recoverable && recomp_lock_journal_commit)
+        recomp_lock_journal_commit(lock_mark);
     if (!normal && !fallthrough) return; /* SEH: regs are theirs */
     if (fallthrough) {
         g[4] = entry_rsp + 8;
