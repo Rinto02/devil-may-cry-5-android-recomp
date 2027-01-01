@@ -481,13 +481,21 @@ static std::shared_ptr<SyncObj> sync_at(uint64_t key, bool create = true) {
   struct Slot { uint64_t key = 0; std::shared_ptr<SyncObj> obj; };
   static thread_local Slot cache[256];
   Slot& sl = cache[(key >> 4) & 255];
-  if (sl.key == key && sl.obj) return sl.obj;
+  // Handles (<0x10000000) can be closed/erased: never cache them,
+  // a stale TLS hit resurrects a closed event (host test).
+  bool cacheable = key >= 0x10000000ull;
+  if (cacheable && sl.key == key && sl.obj) return sl.obj;
   std::lock_guard<std::mutex> g(syncs_m());
   auto& m = syncs(); auto it = m.find(key);
-  if (it != m.end()) { sl.key = key; sl.obj = it->second; return it->second; }
+  if (it != m.end()) {
+    if (cacheable) { sl.key = key; sl.obj = it->second; }
+    return it->second;
+  }
   if (!create) return nullptr;
   auto o = std::make_shared<SyncObj>(); o->self_key = key;
-  m[key] = o; sl.key = key; sl.obj = o; return o;
+  m[key] = o;
+  if (cacheable) { sl.key = key; sl.obj = o; }
+  return o;
 }
 static uint64_t next_handle() {
   static uint64_t h = 0x10000;
