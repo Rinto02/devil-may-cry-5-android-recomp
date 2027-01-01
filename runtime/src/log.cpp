@@ -542,7 +542,7 @@ void diag_start_heartbeat() {
         std::fprintf(stderr,
             "checkpoint heartbeat up=%llds dispatch=%lu last=0x%llx "
             "last_import=%s rss_kb=%ld mem_avail_kb=%ld "
-            "reads=%llu/%lluB writes=%llu/%lluB threads=%d msgq=%llu waiters=%zu\n",
+            "reads=%llu/%lluB writes=%llu/%lluB threads=%d msgq=%llu waiters=%ld presents=%llu\n",
             (long long)up,
             recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0ul,
             (unsigned long long)(recomp_last_dispatch ? recomp_last_dispatch() : 0),
@@ -554,9 +554,10 @@ void diag_start_heartbeat() {
             (unsigned long long)g_write_bytes.load(),
             g_threads.load(), (unsigned long long)g_msgq.load(),
             [] { std::unique_lock<std::mutex> g(g_wait_m, std::try_to_lock);
-                 if (!g.owns_lock()) return (size_t)0;
-                 size_t n=0; for (auto& w : g_waiters) if (w.used) n++;
-                 return n; }());
+                 if (!g.owns_lock()) return -1L;  // unknown, not 0
+                 long n=0; for (auto& w : g_waiters) if (w.used) n++;
+                 return n; }(),
+            (unsigned long long)dx11_present_count());
         // Every 30s: what the guest has been calling.
         { static unsigned beats = 0;
           if (++beats % 3 == 0 && recomp_dump_import_hist)
@@ -624,6 +625,17 @@ void diag_start_heartbeat() {
         if (prog != last_prog) { last_prog = prog; last_prog_at = now; }
         long frozen = (long)std::chrono::duration_cast<std::chrono::seconds>(
             now - last_prog_at).count();
+        // Freeze 2027-01-01 (lib 86b6f01 presents=4740, prev
+        // 320bcf3 presents=4800): presents stop, dispatch climbs
+        // ~2.6M/s, reads frozen, no crash -- guest spin, root
+        // thread/function unknown. Log it at 10s, not 180s kill.
+        if (dx11_present_count() > 0 && frozen >= 10)
+          std::fprintf(stderr,
+              "checkpoint present_stall frozen_secs=%ld presents=%llu "
+              "dispatch=%lu last=0x%llx last_import=%s rss_kb=%ld\n",
+              frozen, (unsigned long long)dx11_present_count(), disp,
+              (unsigned long long)(recomp_last_dispatch ? recomp_last_dispatch() : 0),
+              recomp_last_import ? recomp_last_import() : "-", rss_kb);
         bool pre_present_stall = stall_sec > 0 && disp > 0 &&
             dx11_present_count() == 0 &&
             std::chrono::duration_cast<std::chrono::seconds>(
