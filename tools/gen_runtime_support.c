@@ -932,7 +932,16 @@ static __thread struct recover_frame *g_recover_top;
 static unsigned long g_sig11_recoveries;
 static struct sigaction g_recover_old[2];
 static int fault_addr_recoverable(uint64_t a) {
-    if (a < 0x10000ULL) return 1;              /* null + offset */
+    /* Low corrupted pointer (device 2027-01-01, lib 7b196c3,
+     * Turnip, presents 8460, Nero picture max_rgb=255): sig11
+     * addr=0x2dd5c5a5, faulting rip=0x1428b4cb7 ret same,
+     * rdx=0x2dd5c535, rcx obj qwords[0]=0x2dd5c535 -- a small
+     * hash/int field dereferenced as pointer+0x70. Guest image
+     * starts 0x140000000, host heap/stack/libs are 0x6f..0x80..,
+     * so no valid mapping lives below the guest image; same
+     * bad-object class as null/pattern. Recovery, not layout
+     * root: objdump 0x1428b4a80-0x1428b4d00 still owed. */
+    if (a < 0x140000000ULL) return 1;          /* null/low corrupted */
     if (a >= 0x800000000000ULL) return 1;      /* non-canonical */
     /* Corrupted mid-range pointer (device 2026-12-31, lib
      * c74b903, Turnip, presents 11040 past the 10920 dispatch
