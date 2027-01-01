@@ -2701,6 +2701,84 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   uint64_t ga[11] = {}, ha[11] = {};
   int argc = args_len;
   for (int i = 0; i < argc && i < 11; i++) ga[i] = guest_arg(c, i);
+  // OMSetRenderTargets[AndUAV] guard (2027-01-01 run_1_jm3s,
+  // lib b711f18, Turnip, presents5400 bb max_rgb=249, START tap):
+  // first-ever slot34 call, array guard nulled 16 garbage entries
+  // (idx0..17, struct-pattern qwords), then SIGTRAP inside
+  // libdxvk_d3d11.so offset 0x1ca804 -- DXVK assert, not sig11.
+  // D3D11 legal: NumRTVs<=8, UAVStartSlot+NumUAVs<=64, plus the
+  // KEEP sentinels 0xffffffff (keep RTV/DSV resp. UAVs, arrays
+  // ignored). Illegal counts must never reach DXVK. KEEP is
+  // translated as count 0 here and restored before call_host
+  // below, so DXVK sees the real sentinel, not an unbind.
+  // Honest label: guard/recovery -- why the guest array held
+  // struct-pattern qwords (sig11_recover return_0 x32 earlier
+  // that run may have corrupted guest state) is unproven; the
+  // om_guard log names the exact raw args next run.
+  bool om_keep_rtv = false, om_keep_uav = false;
+  if (kind == kContext && (slot == 33 || slot == 34)) {
+    uint32_t nrtv = (uint32_t)ga[0];
+    uint32_t ustart = slot == 34 ? (uint32_t)ga[3] : 0;
+    uint32_t unum = slot == 34 ? (uint32_t)ga[4] : 0;
+    om_keep_rtv = nrtv == 0xffffffffu;
+    om_keep_uav = slot == 34 && unum == 0xffffffffu;
+    static std::atomic<uint64_t> om_guard_n{0};
+    bool illegal = (!om_keep_rtv && nrtv > 8) ||
+        (slot == 34 && !om_keep_uav &&
+         (ustart > 64 || unum > 64 || ustart + unum > 64));
+    uint64_t gn = om_guard_n.fetch_add(1) + 1;
+    if (illegal || gn <= 4 || om_keep_rtv || om_keep_uav)
+      std::fprintf(stderr,
+          "checkpoint om_guard count=%llu slot=%d nrtv=%u "
+          "pp_rtv=0x%llx dsv=0x%llx ustart=%u unum=%u "
+          "pp_uav=0x%llx counts=0x%llx keep_rtv=%d keep_uav=%d "
+          "illegal=%d action=%s\n",
+          (unsigned long long)gn, slot, nrtv,
+          (unsigned long long)ga[1], (unsigned long long)ga[2],
+          ustart, unum, (unsigned long long)ga[5],
+          (unsigned long long)ga[6], om_keep_rtv ? 1 : 0,
+          om_keep_uav ? 1 : 0, illegal ? 1 : 0,
+          illegal ? "skip" : "forward");
+    if (illegal) { c.gpr[RAX] = 0; return true; }  // void method
+    if (om_keep_rtv) ga[0] = 0;
+    if (om_keep_uav) ga[4] = 0;
+  }
+  // Same DXVK-assert trap class for the other start/num setters:
+  // start+num beyond the D3D11 slot limit is illegal and must
+  // not reach DXVK (void methods: skip + log, never silent).
+  if (kind == kContext) {
+    uint32_t lim = 0;
+    if (slot==8||slot==25||slot==31||slot==59||slot==63||slot==67)
+      lim = 128;                                   // SRV
+    else if (slot==7||slot==16||slot==22||slot==62||slot==66||
+             slot==71)
+      lim = 14;                                    // CB
+    else if (slot==10||slot==26||slot==32||slot==61||slot==65||
+             slot==70)
+      lim = 16;                                    // sampler
+    else if (slot == 18) lim = 32;                 // IA VB
+    else if (slot == 68) lim = 64;                 // CS UAV
+    if (lim) {
+      uint32_t start = (uint32_t)ga[0], num = (uint32_t)ga[1];
+      if (start > lim || num > lim || start + num > lim) {
+        static std::atomic<uint64_t> set_guard_n{0};
+        uint64_t gn = set_guard_n.fetch_add(1) + 1;
+        if (gn <= 16 || gn % 1000 == 0)
+          std::fprintf(stderr,
+              "checkpoint setter_guard count=%llu slot=%d name=%s "
+              "start=%u num=%u limit=%u action=skip\n",
+              (unsigned long long)gn, slot,
+              com_slot_name(kind, slot), start, num, lim);
+        c.gpr[RAX] = 0; return true;
+      }
+    }
+    if (slot == 37 && (uint32_t)ga[0] > 4) {       // SOSetTargets
+      std::fprintf(stderr,
+          "checkpoint setter_guard slot=37 name=SOSetTargets "
+          "num=%u limit=4 action=skip\n", (uint32_t)ga[0]);
+      c.gpr[RAX] = 0; return true;
+    }
+  }
   // Early setter dedupe (freeze batch 2027-01-01, Nero
   // presents5760 fps16.7 frame59.9 bridge10.0 com13417/frame
   // draw2302/frame, setter_dedupe skipped ~1666/frame):
@@ -3094,6 +3172,8 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   // only Present (GPU wait) needs stuck-call naming.
   uint64_t inflight = is_present
       ? diag_inflight_begin(com_slot_name(kind, slot)) : 0;
+  if (om_keep_rtv) { ha[0] = 0xffffffffull; ha[1] = 0; ha[2] = 0; }
+  if (om_keep_uav) { ha[4] = 0xffffffffull; ha[5] = 0; ha[6] = 0; }
   uint64_t ret = call_host(host, slot, ha);
   if (kind == kSwapChain && (slot == 8 || slot == 22) &&
       (uint32_t)ret == kEFail) {
