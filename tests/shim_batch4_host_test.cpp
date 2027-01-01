@@ -617,21 +617,28 @@ int main() {
         CHECK(ctx.mem[E+48]==0);       // rgbButtons[0] = X, not A
         CHECK(ctx.mem[E+49]==0x80);    // rgbButtons[1] = A confirm
         int32_t lx=0; guest_read(ctx,E,lx); CHECK(lx==65535);
-        // Lock the device-proven slot order (2027-01-01 audit): a
-        // DS4-style remap (LT/RT at 6/7, Select/Start at 8/9) was
-        // proposed blind; only confirm-at-[1] is device-proven, and
-        // Start/Select/L3/R3 at 7/6/8/9 reached New Game/story, so
-        // moving them without a log is a regression risk. LT/RT are
-        // axes (Z/Rz), not buttons, in this layout.
+        // DS4 order (device 2027-01-01): START/SELECT at 7/6
+        // never fired; L2/R2=6/7, SELECT/START=8/9, L3/R3=10/11.
+        // Confirm stays at [1].
+        touch = PadState{}; touch.buttons = PAD_START;
+        input_set_touch_pad_state(touch);
+        std::memset(ctx.mem+E,0,272);
+        ctx.gpr[RCX]=dev; ctx.gpr[RDX]=272; ctx.gpr[8]=E; gs(ctx);
+        CHECK(ctx.mem[E+57]==0x80); CHECK(ctx.mem[E+55]==0);
+        touch.buttons = PAD_SELECT;
+        input_set_touch_pad_state(touch);
+        std::memset(ctx.mem+E,0,272);
+        ctx.gpr[RCX]=dev; ctx.gpr[RDX]=272; ctx.gpr[8]=E; gs(ctx);
+        CHECK(ctx.mem[E+56]==0x80); CHECK(ctx.mem[E+54]==0);
         touch = PadState{};
         touch.buttons = PAD_X | PAD_B | PAD_Y | PAD_LB | PAD_RB |
-                        PAD_SELECT | PAD_START | PAD_L3 | PAD_R3 |
-                        PAD_DPAD_UP | PAD_LT | PAD_RT;
+                        PAD_LT | PAD_RT | PAD_SELECT | PAD_START |
+                        PAD_L3 | PAD_R3 | PAD_DPAD_UP;
         input_set_touch_pad_state(touch);
         std::memset(ctx.mem+E,0,272);
         ctx.gpr[RCX]=dev; ctx.gpr[RDX]=272; ctx.gpr[8]=E; gs(ctx);
         CHECK(ctx.gpr[RAX]==0);
-        for (int i = 0; i < 10; i++)
+        for (int i = 0; i < 12; i++)
           CHECK(ctx.mem[E+48+i]==(i==1 ? 0 : 0x80));
         uint32_t pov=0; guest_read(ctx,E+32,pov); CHECK(pov==0);
         int32_t z=0, rz=0; guest_read(ctx,E+8,z); guest_read(ctx,E+20,rz);

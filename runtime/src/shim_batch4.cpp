@@ -3559,14 +3559,15 @@ void di_fill_state(GuestCtx& c, uint64_t self, uint64_t at, uint32_t cb) {
     else if (u) pov = 0; else if (r) pov = 9000;
     else if (d) pov = 18000; else if (l) pov = 27000;
     std::memcpy(buf + 32, &pov, 4);  // rgdwPOV[0] after slider[2]
-    // RE Engine DInput button order (device 2026-12-30): guest
-    // confirm fired on rgbButtons[1] (overlay B in A B X Y order),
-    // Enter/A never confirmed the save dialog. PlayStation-style
-    // order X A B Y puts confirm (A/Cross) at button 1, cancel
-    // (B/Circle) at button 2.
+    // RE Engine DInput button order: confirm at rgbButtons[1]
+    // (device 2026-12-30), so X A B Y LB RB first. Device
+    // 2027-01-01: START/SELECT at 7/6 never fired in game while
+    // touch bits 0x1000/0x2000 reached GetDeviceState -- DS4
+    // order puts L2/R2 at 6/7, Share/Options (SELECT/START)
+    // at 8/9, L3/R3 at 10/11.
     static const uint32_t order[] = {PAD_X, PAD_A, PAD_B, PAD_Y, PAD_LB,
-        PAD_RB, PAD_SELECT, PAD_START, PAD_L3, PAD_R3};
-    for (int i = 0; i < 10; i++)
+        PAD_RB, PAD_LT, PAD_RT, PAD_SELECT, PAD_START, PAD_L3, PAD_R3};
+    for (int i = 0; i < 12; i++)
       if (pad.buttons & order[i]) buf[48 + i] = 0x80;
   }
   if (guest_range(c, at, n)) std::memcpy(guest_ptr(c, at), buf, n);
@@ -4436,7 +4437,7 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
         if (!guest_range(c, c.gpr[RDX], 44)) { ret(c, 0x80070057ull); return; }
         uint32_t caps[11] = {44, 0x00000005 /*ATTACHED|EMULATED? no: attached*/,
             di_dev_type(kind), kind == kDiPad ? 6u : kind == kDiMouse ? 3u : 0u,
-            kind == kDiPad ? 10u : kind == kDiMouse ? 8u : 128u,
+            kind == kDiPad ? 12u : kind == kDiMouse ? 8u : 128u,
             kind == kDiPad ? 1u : 0u, 0, 0, 0, 0, 0};
         caps[1] = 0x00000001;  // DIDC_ATTACHED
         std::memcpy(guest_ptr(c, c.gpr[RDX]), caps, sizeof caps);
@@ -4459,8 +4460,9 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
             {"Button 2", 50, 12 | (2 << 8)}, {"Button 3", 51, 12 | (3 << 8)},
             {"Button 4", 52, 12 | (4 << 8)}, {"Button 5", 53, 12 | (5 << 8)},
             {"Button 6", 54, 12 | (6 << 8)}, {"Button 7", 55, 12 | (7 << 8)},
-            {"Button 8", 56, 12 | (8 << 8)}, {"Button 9", 57, 12 | (9 << 8)}};
-        const int count = kind == kDiPad ? 17 : 0;
+            {"Button 8", 56, 12 | (8 << 8)}, {"Button 9", 57, 12 | (9 << 8)},
+            {"Button 10", 58, 12 | (10 << 8)}, {"Button 11", 59, 12 | (11 << 8)}};
+        const int count = kind == kDiPad ? 19 : 0;
         for (int i = 0; i < count; i++) {
           if (flags && !((pad_objs[i].type & 0xFF) & flags)) continue;
           uint64_t inst = alloc_g(c, 552);  // DIDEVICEOBJECTINSTANCEW
@@ -4524,8 +4526,8 @@ void audio_com_dispatch_inner(GuestCtx& c, int slot) {
         {
           std::lock_guard<std::mutex> lock(dm);
           static const uint32_t order[] = {PAD_X, PAD_A, PAD_B, PAD_Y, PAD_LB,
-              PAD_RB, PAD_SELECT, PAD_START, PAD_L3, PAD_R3};
-          for (int i = 0; i < 10; i++) {
+              PAD_RB, PAD_LT, PAD_RT, PAD_SELECT, PAD_START, PAD_L3, PAD_R3};
+          for (int i = 0; i < 12; i++) {
             const bool now = pad.buttons & order[i];
             const bool was = last_buttons & order[i];
             if (now != was && nev < 16)

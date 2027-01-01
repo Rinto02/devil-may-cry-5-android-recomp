@@ -84,27 +84,30 @@ final class GamepadView extends View {
 
     @Override
     protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+        // Compact + translucent (owner 2027-01-01: old layout
+        // covered the screen). Center stays clear; controls hug
+        // the edges, hit slack below keeps small buttons tappable.
         float u = h / 100f;
-        place(lt, 11 * u, 22 * u, 7 * u);
-        place(lb, 28 * u, 22 * u, 7 * u);
-        place(left, 22 * u, 52 * u, 15 * u);
-        place(dpad, 45 * u, 80 * u, 14 * u);
-        place(l3, 9 * u, 82 * u, 6 * u);
-        place(rt, w - 11 * u, 22 * u, 7 * u);
-        place(rb, w - 28 * u, 22 * u, 7 * u);
-        place(y, w - 22 * u, 39 * u, 7 * u);
-        place(x, w - 35 * u, 52 * u, 7 * u);
-        place(b, w - 9 * u, 52 * u, 7 * u);
-        place(a, w - 22 * u, 65 * u, 7 * u);
-        place(right, w - 45 * u, 80 * u, 14 * u);
-        place(r3, w - 9 * u, 82 * u, 6 * u);
-        place(select, w / 2f - 9 * u, 93 * u, 5.5f * u);
-        place(start, w / 2f + 9 * u, 93 * u, 5.5f * u);
+        place(lt, 8 * u, 12 * u, 4.5f * u);
+        place(lb, 19 * u, 12 * u, 4.5f * u);
+        place(left, 17 * u, 68 * u, 10 * u);
+        place(dpad, 36 * u, 86 * u, 8 * u);
+        place(l3, 8 * u, 90 * u, 4 * u);
+        place(rt, w - 8 * u, 12 * u, 4.5f * u);
+        place(rb, w - 19 * u, 12 * u, 4.5f * u);
+        place(y, w - 16 * u, 52 * u, 4.8f * u);
+        place(x, w - 26 * u, 63 * u, 4.8f * u);
+        place(b, w - 6 * u, 63 * u, 4.8f * u);
+        place(a, w - 16 * u, 74 * u, 4.8f * u);
+        place(right, w - 38 * u, 86 * u, 9 * u);
+        place(r3, w - 8 * u, 90 * u, 4 * u);
+        place(select, w / 2f - 8 * u, 95 * u, 3.5f * u);
+        place(start, w / 2f + 8 * u, 95 * u, 3.5f * u);
     }
 
     private Control hit(float px, float py) {
         Control best = null;
-        float bestScore = 1.25f; // a little slack around each control
+        float bestScore = 1.45f; // a little slack around each control
         for (Control c : controls) {
             float score = (float) Math.hypot(px - c.x, py - c.y) / c.r;
             if (score < bestScore) {
@@ -196,25 +199,25 @@ final class GamepadView extends View {
     protected void onDraw(Canvas canvas) {
         for (Control c : controls) {
             if (c.kind == BUTTON) {
-                circle(canvas, c.x, c.y, c.r, c.color, (buttons & c.bit) != 0 ? 150 : 55);
+                circle(canvas, c.x, c.y, c.r, c.color, (buttons & c.bit) != 0 ? 90 : 18);
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(0xD0000000 | c.color);
+                paint.setColor(0xB0000000 | c.color);
                 paint.setTextSize(c.label.length() > 2 ? c.r * 0.5f : c.r * 0.9f);
                 canvas.drawText(c.label, c.x, c.y + paint.getTextSize() * 0.35f, paint);
             } else if (c.kind == DPAD) {
-                circle(canvas, c.x, c.y, c.r, c.color, 30);
+                circle(canvas, c.x, c.y, c.r, c.color, 14);
                 float arm = c.r * 0.32f, reach = c.r * 0.9f;
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(0x90FFFFFF);
+                paint.setColor(0x60FFFFFF);
                 canvas.drawRect(c.x - arm, c.y - reach, c.x + arm, c.y + reach, paint);
                 canvas.drawRect(c.x - reach, c.y - arm, c.x - arm, c.y + arm, paint);
                 canvas.drawRect(c.x + arm, c.y - arm, c.x + reach, c.y + arm, paint);
             } else {
-                circle(canvas, c.x, c.y, c.r, c.color, 45);
+                circle(canvas, c.x, c.y, c.r, c.color, 16);
                 float sx = c.kind == LSTICK ? lx : rx;
                 float sy = c.kind == LSTICK ? ly : ry;
                 circle(canvas, c.x + sx * c.r * 0.6f, c.y - sy * c.r * 0.6f,
-                        c.r * 0.48f, c.color, 140);
+                        c.r * 0.48f, c.color, 55);
             }
         }
     }
@@ -224,8 +227,8 @@ final class GamepadView extends View {
         paint.setColor((alpha << 24) | rgb);
         canvas.drawCircle(cx, cy, r, paint);
         paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(r * 0.07f);
-        paint.setColor(0xA0000000 | rgb);
+        paint.setStrokeWidth(r * 0.05f);
+        paint.setColor(0x60000000 | rgb);
         canvas.drawCircle(cx, cy, r, paint);
     }
 }

@@ -637,7 +637,16 @@ static int guard_target(void *cpu, uint64_t target, const char *kind) {
              * (proven past the Nero point 2026-12-31). Recovery,
              * not root: bad-target source needs objdump
              * 0x1427b6900-0x1427b6c00. */
+            /* Device 2027-01-01 (lib 49ed166, presents7080):
+             * zeroed dummy still crashed addr=0x8 in same caller
+             * (+0x20 later) -- nested deref of a zero field.
+             * Self-referential dummy: every qword points back to
+             * the dummy, so [rax+8], [[rax+8]+8], ... stay mapped. */
             static uint64_t g_dispatch_dummy[64];
+            if (!g_dispatch_dummy[0])
+                for (int i = 0; i < 64; i++)
+                    g_dispatch_dummy[i] =
+                        (uint64_t)(uintptr_t)g_dispatch_dummy;
             int dummy = ret >= 0x1427b6900ULL && ret < 0x1427b6c00ULL;
             if (n <= 32 || (n & 0xffffUL) == 0)
                 fprintf(stderr,
