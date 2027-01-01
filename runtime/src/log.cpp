@@ -548,8 +548,14 @@ void diag_start_heartbeat() {
         { static unsigned beats = 0;
           if (++beats % 3 == 0 && recomp_dump_import_hist)
             recomp_dump_import_hist(); }
+        // Log garbage (2027-01-01): waiter+thread dump every 10s
+        // was ~1200 of 8388 log lines; summary stays 10s, full
+        // dump 60s (stall watchdog below unchanged).
+        static unsigned dump_beats = 0;
+        bool full_dump = (++dump_beats % 6 == 1);
         std::unique_lock<std::mutex> g(g_wait_m, std::try_to_lock);
         if (!g.owns_lock()) { std::fflush(stderr); continue; }
+        if (!full_dump) { std::fflush(stderr); } else {
         int shown = 0;
         for (auto& w : g_waiters) {
           if (!w.used) continue;
@@ -595,6 +601,7 @@ void diag_start_heartbeat() {
               state, (unsigned long long)delta, (long long)age);
         }
         std::fflush(stderr);
+        }  // full_dump
         unsigned long disp = recomp_last_dispatch_no
             ? recomp_last_dispatch_no() : 0;
         auto now = std::chrono::steady_clock::now();

@@ -38,6 +38,13 @@ static std::atomic<uint64_t> g_presents{0};
 // deltas every 60 presents so next log names bridge vs guest/GPU.
 static std::atomic<uint64_t> g_fc_bridge_ns{0},g_fc_present_ns{0},
     g_fc_com_calls{0},g_fc_ctx_calls{0};
+// Freeze/FPS slot timing (2027-01-01 Nero closeup freeze, FPS14.5
+// GPU76 draw319, log 56ac069 frame69.6ms bridge8.2 present0.1
+// com10045/frame draw1205/frame): bridge total cannot name which
+// slot eats the frame. Sampled per-context-slot ns (1/64, x64)
+// printed top5 in frame_cost; hitch logger names >120ms present
+// intervals. Logger first, no behaviour change.
+static std::atomic<uint64_t> g_slot_ns[160];
 static bool g_init = false;
 bool dx11_init(void*) {
   g_init = true;
@@ -348,6 +355,21 @@ void draw_probe_print() {
       (double)(dr-last_draw)/frames,(double)(di-last_disp)/frames);
     last_bridge=b;last_present=pr;last_com=cm;last_ctx=cx;
     last_draw=dr;last_disp=di;
+    static uint64_t last_slot_ns[160] = {};
+    std::vector<std::pair<uint64_t,int>> st;
+    for(int i=3;i<160;i++){uint64_t cur=g_slot_ns[i].load();
+      uint64_t d=cur-last_slot_ns[i]; last_slot_ns[i]=cur;
+      if(d) st.emplace_back(d,i);}
+    std::sort(st.begin(),st.end(),std::greater<>());
+    std::string tops;
+    for(size_t i=0;i<st.size()&&i<5;i++){ if(i)tops+=",";
+      tops+=com_slot_name(5,st[i].second); tops+=":";
+      char buf[32]; std::snprintf(buf,sizeof buf,"%.2fms",
+        (double)st[i].first/1e6/frames); tops+=buf; }
+    std::fprintf(stderr,
+      "checkpoint frame_slots presents=%llu top=%s\n",
+      (unsigned long long)dx11_present_count(),
+      tops.empty()?"none":tops.c_str());
   }
 }
 constexpr uint64_t kComBase = 0x7FF100000000ull;
@@ -2909,8 +2931,29 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
           (unsigned long long)ga[0]);
   }
   sig.is_void = void_method(kind, slot);
-  if (kind == kSwapChain && (slot == 8 || slot == 22))
+  if (kind == kSwapChain && (slot == 8 || slot == 22)) {
+    static auto last_present_t = std::chrono::steady_clock::now();
+    static uint64_t last_hitch_draw = 0, hitch_n = 0;
+    auto now_p = std::chrono::steady_clock::now();
+    uint64_t gap_ms = (uint64_t)std::chrono::duration_cast<
+        std::chrono::milliseconds>(now_p - last_present_t).count();
+    last_present_t = now_p;
+    if (gap_ms > 120 && g_draw.load()) {
+      hitch_n++;
+      if (hitch_n <= 20 || hitch_n % 20 == 0)
+        std::fprintf(stderr,
+          "checkpoint freeze_hitch count=%llu presents=%llu "
+          "gap_ms=%llu draw_delta=%llu last_ctx=%s\n",
+          (unsigned long long)hitch_n,
+          (unsigned long long)dx11_present_count(),
+          (unsigned long long)gap_ms,
+          (unsigned long long)(g_draw.load() - last_hitch_draw),
+          g_last_ctx_slot.load() >= 0
+              ? com_slot_name(5, g_last_ctx_slot.load()) : "none");
+    }
+    last_hitch_draw = g_draw.load();
     bb_pixel_sample(c);
+  }
   bool is_present = kind == kSwapChain && (slot == 8 || slot == 22);
   if (is_present && g_host_window.load()) g_had_window.store(true);
   if (is_present && g_had_window.load() && !g_host_window.load()) {
@@ -3073,7 +3116,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         ? ++seen_fail[kind][slot] : 0;
     // First call + first failures + every 10000th repeat: a repeated
     // COM poll (GetData/Map/Present) was invisible after call 1.
-    if (n_seen <= 1 || n_seen % 10000 == 0 ||
+    if (n_seen <= 1 || n_seen % 100000 == 0 ||
         (fail_hr && n_fail <= 2))
       std::fprintf(stderr,
           "checkpoint bridge_com kind=%u slot=%d name=%s hr=0x%x "
@@ -4786,6 +4829,7 @@ void com_dispatch(GuestCtx& c, int slot) {
           std::chrono::nanoseconds>(
           std::chrono::steady_clock::now() - fc_t0).count() * 64;
       g_fc_bridge_ns += ns;
+      if (kind == 5 && slot >= 0 && slot < 160) g_slot_ns[slot] += ns;
       if (kind == kSwapChain && (slot == 8 || slot == 22))
         g_fc_present_ns += ns;
     } }
