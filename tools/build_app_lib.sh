@@ -124,8 +124,8 @@ rt_objs=()
 for f in $srcs; do
   o="$WORK/$(basename "$f").o"; rt_objs+=("$o")
   case "$f" in *.c) comp=$CC; std=-std=c11;; *) comp=$CXX; std=-std=c++17;; esac
-  echo "app_lib: compile $(basename "$f")"
-  "$comp" -c -fPIC -O2 -g0 -w $std -I"$ROOT/runtime/include" $defs "$f" -o "$o"
+  echo "app_lib: compile $(basename "$f") opt=-O3"
+  "$comp" -c -fPIC -O3 -g0 -w $std -I"$ROOT/runtime/include" $defs "$f" -o "$o"
 done
 [ "$TEST" = 1 ] && objs=()
 

@@ -202,23 +202,25 @@ LINK_RC=1; USED_EXTRA=""
 # Speed batch 2026-12-27: runtime/support compiled -O2 ONCE to
 # stamped objects in parallel (was serial -O0 recompile of 16 files
 # every round, up to 7x on EXTRA fallthrough). Winning EXTRA cached.
+# 2027-01-01: runtime -O3 (owner order); .o3 stamp forces rebuild
+# of cached -O2 objects. Generated-code OPT is separate, untouched.
 RT_OBJ="$OUT/rt-obj"; mkdir -p "$RT_OBJ"
 _rt_srcs="$SCRIPT_DIR/gen_runtime_support.c $SCRIPT_DIR/gen_image_map.c $SCRIPT_DIR/gen_import_adapter.cpp $RT_SRC"
 _rt_objs=""; _rt_pending=""
 for _f in $_rt_srcs; do
   _o="$RT_OBJ/$(basename "$_f").o"; _rt_objs="$_rt_objs $_o"
   # A changed runtime header must rebuild too, not only the source file.
-  if [ ! -f "$_o" ] || [ "$_f" -nt "$_o" ] || [ ! -f "$_o.o2" ] \
+  if [ ! -f "$_o" ] || [ "$_f" -nt "$_o" ] || [ ! -f "$_o.o3" ] \
      || [ -n "$(find "$ROOT/runtime/include" -name '*.h' -newer "$_o")" ]; then
     _rt_pending="$_rt_pending $_f"
   fi
 done
 if [ -n "$_rt_pending" ]; then
-  echo "checkpoint rt_compile pending=$(echo $_rt_pending | wc -w) opt=-O2"
+  echo "checkpoint rt_compile pending=$(echo $_rt_pending | wc -w) opt=-O3"
   printf '%s\n' $_rt_pending | xargs -P "${WORKERS:-8}" -I{} sh -c '
     o="$1/$(basename "$2").o"
     case "$2" in *.c) cc="${CC:-clang}"; std="-std=c11";; *) cc="${CXX:-c++}"; std="-std=c++17";; esac
-    "$cc" -c -fPIC -O2 -g0 -w $std -I"$3/runtime/include" "$2" -o "$o" && touch "$o.o2"
+    "$cc" -c -fPIC -O3 -g0 -w $std -I"$3/runtime/include" "$2" -o "$o" && touch "$o.o3"
   ' _ "$RT_OBJ" {} "$ROOT" || { echo "FAIL: rt_compile (see compiler errors above); not linking stale/missing runtime objects"; exit 1; }
 fi
 # Device 2026-12-27 regression: an absent/empty extra.stamp made the
@@ -238,7 +240,7 @@ else
 fi
 for _try in "$@"; do
   # shellcheck disable=SC2086
-  if "$CXX" -shared -fPIC -O2 -g0 -w -std=c++17 \
+  if "$CXX" -shared -fPIC -O3 -g0 -w -std=c++17 \
        $OBJS $_rt_objs \
        -o "$OUT/libdmc5gen.so" -lm -ldl $_try > "$LOG/link.log" 2>&1; then
     # Link success is not enough: reject a lib that still needs
