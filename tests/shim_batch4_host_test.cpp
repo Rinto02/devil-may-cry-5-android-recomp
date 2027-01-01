@@ -641,8 +641,21 @@ int main() {
         for (int i = 0; i < 12; i++)
           CHECK(ctx.mem[E+48+i]==(i==1 ? 0 : 0x80));
         uint32_t pov=0; guest_read(ctx,E+32,pov); CHECK(pov==0);
-        int32_t z=0, rz=0; guest_read(ctx,E+8,z); guest_read(ctx,E+20,rz);
-        CHECK(z==65535); CHECK(rz==65535);
+        // Idle right stick must center every camera axis pair
+        // (lZ/lRx, lRy/lRz); trigger-idle -1 auto-rotated camera.
+        int32_t z=0, rz=0, rx=0, ry=0;
+        guest_read(ctx,E+8,z); guest_read(ctx,E+12,rx);
+        guest_read(ctx,E+16,ry); guest_read(ctx,E+20,rz);
+        CHECK(z==32768); CHECK(rx==32768);
+        CHECK(ry==32768); CHECK(rz==32768);
+        touch = PadState{}; touch.rx = 1.0f; touch.ry = 1.0f;
+        input_set_touch_pad_state(touch);
+        std::memset(ctx.mem+E,0,272);
+        ctx.gpr[RCX]=dev; ctx.gpr[RDX]=272; ctx.gpr[8]=E; gs(ctx);
+        guest_read(ctx,E+8,z); guest_read(ctx,E+12,rx);
+        guest_read(ctx,E+16,ry); guest_read(ctx,E+20,rz);
+        CHECK(z==65535); CHECK(rx==65535);
+        CHECK(ry==0); CHECK(rz==0);
         input_clear(); }
     } }
   stack(0,B); stack(1,B);

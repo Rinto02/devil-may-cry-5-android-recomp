@@ -3544,12 +3544,17 @@ void di_fill_state(GuestCtx& c, uint64_t self, uint64_t at, uint32_t cb) {
     if (pad.buttons & PAD_B) buf[13] = 0x80;
   } else {
     // DIJOYSTATE2 axes; Y is down-positive in DirectInput.
+    // Camera auto-rotate (device 2027-01-01, gameplay): trigger
+    // axes idled at -1 => -32767 full deflection, and generic
+    // joystick mapping reads lZ/lRz as right stick. Mirror the
+    // right stick into lZ/lRz AND lRx/lRy so idle is centered
+    // under either mapping; LT/RT stay digital buttons 6/7.
     int32_t axes[6] = {di_axis(c, self, pad.lx, false),
                        di_axis(c, self, pad.ly, true),
-                       di_axis(c, self, (pad.buttons & PAD_RT) ? 1.0f : -1.0f, false),
+                       di_axis(c, self, pad.rx, false),
                        di_axis(c, self, pad.rx, false),
                        di_axis(c, self, pad.ry, true),
-                       di_axis(c, self, (pad.buttons & PAD_LT) ? 1.0f : -1.0f, false)};
+                       di_axis(c, self, pad.ry, true)};
     std::memcpy(buf, axes, sizeof axes);
     uint32_t pov = 0xFFFFFFFFu;  // centered
     const bool u = pad.buttons & PAD_DPAD_UP, d = pad.buttons & PAD_DPAD_DOWN;
@@ -3576,8 +3581,9 @@ void di_fill_state(GuestCtx& c, uint64_t self, uint64_t at, uint32_t cb) {
   static std::atomic<uint32_t> last_btn{0xffffffffu};
   if (k <= 8 || last_btn.exchange(pad.buttons) != pad.buttons)
       std::fprintf(stderr,
-          "checkpoint input_dinput GetDeviceState kind=%u cb=%u buttons=0x%x n=%llu\n",
-          kind, cb, pad.buttons, (unsigned long long)k);
+          "checkpoint input_dinput GetDeviceState kind=%u cb=%u buttons=0x%x lx=%.2f ly=%.2f rx=%.2f ry=%.2f n=%llu\n",
+          kind, cb, pad.buttons, pad.lx, pad.ly, pad.rx, pad.ry,
+          (unsigned long long)k);
 }
 void audio_com_dispatch_inner(GuestCtx& c, int slot) {
   uint64_t self = c.gpr[RCX];
