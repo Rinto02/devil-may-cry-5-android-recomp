@@ -35,7 +35,13 @@ int main() {
     id.bump = 0x150000000ull;
     id.gpr[RCX] = 0; id.gpr[RDX] = 0x23f0; id.gpr[8] = 0x3000; id.gpr[9] = 4; va(id);
     uint64_t base = id.gpr[RAX];
-    assert(base && base != 0x150000000ull && (base & 0xfff) == 0);
+    assert(base && base != 0x150000000ull && (base & 0xffff) == 0);
+    for (uint64_t n : {0x40ull, 0x1000ull, 0x80030ull, 0x11000ull}) {
+      // 64 KiB allocation granularity, as Windows guarantees
+      id.gpr[RCX] = 0; id.gpr[RDX] = n; id.gpr[8] = 0x3000; id.gpr[9] = 4; va(id);
+      assert(id.gpr[RAX] && (id.gpr[RAX] & 0xffff) == 0);
+      std::memset((void*)(uintptr_t)id.gpr[RAX], 0x5a, (size_t)n);  // all mapped
+    }
     guest_write(id, base + 0x28, (uint64_t)0x1122334455667788ull);
     uint64_t back = 0; assert(guest_read(id, base + 0x28, back) && back == 0x1122334455667788ull);
     auto vq = find_shim("kernel32.dll", "VirtualQuery"); assert(vq);

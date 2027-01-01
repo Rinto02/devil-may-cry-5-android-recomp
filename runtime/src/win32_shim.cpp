@@ -214,6 +214,32 @@ static int host_prot(uint32_t p) {
   (void)p; return 0;
 #endif
 }
+#if defined(__unix__) || defined(__ANDROID__)
+// Windows VirtualAlloc returns 64 KiB-aligned bases (allocation
+// granularity); mmap only guarantees the page. The guest allocator
+// finds its 64 KiB page header with `ptr & ~0xFFFF` (free path
+// 0x142587264), so a 4 KiB-aligned base sends header updates into
+// unrelated memory. Over-map by 64 KiB and trim the slack.
+static void* map_granular(void* hint, size_t size, int prot) {
+  const uintptr_t kGran = 0x10000;
+  // The rest of the last granule stays mapped: guest over-reads just
+  // past a region were harmless before (neighbouring mappings).
+  size = (size + kGran - 1) & ~(size_t)(kGran - 1);
+  void* p = hint ? mmap(hint, size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+                 : MAP_FAILED;
+  if (p != MAP_FAILED) {
+    if (!((uintptr_t)p & (kGran - 1))) return p;
+    munmap(p, size);
+  }
+  p = mmap(nullptr, size + kGran, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return p;
+  uintptr_t base = (uintptr_t)p, al = (base + kGran - 1) & ~(kGran - 1);
+  size_t head = al - base;  // 0..kGran-page, so the tail is never empty
+  if (head) munmap(p, head);
+  munmap((void*)(al + size), kGran - head);
+  return (void*)al;
+}
+#endif
 static void s_valloc(GuestCtx& c) {  // (addr,size,type,protect)
   uint64_t addr = c.gpr[RCX], raw = c.gpr[RDX];
   uint32_t type = (uint32_t)c.gpr[8], protect = (uint32_t)c.gpr[9];
@@ -241,9 +267,8 @@ static void s_valloc(GuestCtx& c) {  // (addr,size,type,protect)
   }
   int prot = host_prot(protect);  // reserve stays RW-mapped (above)
   void* hint = addr ? (void*)(uintptr_t)(addr & ~0xffffull) : nullptr;
-  void* p = mmap(hint, (size_t)size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (p == MAP_FAILED && hint)  // requested base taken: any usable base wins
-    p = mmap(nullptr, (size_t)size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  // requested base taken or unaligned: any aligned base wins
+  void* p = map_granular(hint, (size_t)size, prot);
   if (p == MAP_FAILED) { set_last_error(8); c.gpr[RAX] = 0; return; }  // ERROR_NOT_ENOUGH_MEMORY
   {
     std::lock_guard<std::mutex> g(vregions_m());
