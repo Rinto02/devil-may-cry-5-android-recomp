@@ -403,6 +403,15 @@ int main() {
   CHECK(call(K32, "SleepConditionVariableCS", CV, CS2, 0) == 0 &&
         call(K32, "GetLastError") == 87);  // CS not owned by caller
   call(K32, "WakeAllConditionVariable", CV);  // no waiters: wake is lost, no crash
+  // Live init/delete must not steal ownership (presents=4860
+  // freeze: reset freed a held CS, owner Leave became non-owner).
+  call(K32, "EnterCriticalSection", CS);
+  call(K32, "InitializeCriticalSection", CS);  // live: keep owner
+  CHECK(!std::async(std::launch::async, try_from_other).get());
+  call(K32, "DeleteCriticalSection", CS);      // live: keep owner
+  CHECK(!std::async(std::launch::async, try_from_other).get());
+  call(K32, "LeaveCriticalSection", CS);
+  CHECK(std::async(std::launch::async, try_from_other).get());
   call(K32, "DeleteCriticalSection", CS);
   call(K32, "DeleteCriticalSection", CS2);
 

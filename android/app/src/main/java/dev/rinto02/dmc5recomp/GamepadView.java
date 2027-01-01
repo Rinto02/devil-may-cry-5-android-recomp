@@ -21,7 +21,7 @@ final class GamepadView extends View {
         void onSticks(float lx, float ly, float rx, float ry);
     }
 
-    private static final int BUTTON = 0, DPAD = 1, LSTICK = 2, RSTICK = 3;
+    private static final int BUTTON = 0, LSTICK = 1, RSTICK = 2;
 
     private static final class Control {
         final int kind, bit, color;
@@ -60,7 +60,10 @@ final class GamepadView extends View {
     private final Control start = add(BUTTON, 1 << 12, "START", 0xFFFFFF);
     private final Control l3 = add(BUTTON, 1 << 14, "L3", 0xFFFFFF);
     private final Control r3 = add(BUTTON, 1 << 15, "R3", 0xFFFFFF);
-    private final Control dpad = add(DPAD, 0, "", 0xFFFFFF);
+    private final Control dup = add(BUTTON, 1 << 8, "\u25B2", 0xFFFFFF);
+    private final Control ddown = add(BUTTON, 1 << 9, "\u25BC", 0xFFFFFF);
+    private final Control dleft = add(BUTTON, 1 << 10, "\u25C0", 0xFFFFFF);
+    private final Control dright = add(BUTTON, 1 << 11, "\u25B6", 0xFFFFFF);
     private final Control left = add(LSTICK, 0, "", 0xFFFFFF);
     private final Control right = add(RSTICK, 0, "", 0xFFFFFF);
 
@@ -84,25 +87,28 @@ final class GamepadView extends View {
 
     @Override
     protected void onSizeChanged(int w, int h, int oldW, int oldH) {
-        // Compact + translucent (owner 2027-01-01: old layout
-        // covered the screen). Center stays clear; controls hug
-        // the edges, hit slack below keeps small buttons tappable.
+        // Medium + clear (owner 2027-01-01: compact was too
+        // small, old layout covered the screen). D-pad is four
+        // separate buttons, no circle.
         float u = h / 100f;
-        place(lt, 8 * u, 12 * u, 4.5f * u);
-        place(lb, 19 * u, 12 * u, 4.5f * u);
-        place(left, 17 * u, 68 * u, 10 * u);
-        place(dpad, 36 * u, 86 * u, 8 * u);
-        place(l3, 8 * u, 90 * u, 4 * u);
-        place(rt, w - 8 * u, 12 * u, 4.5f * u);
-        place(rb, w - 19 * u, 12 * u, 4.5f * u);
-        place(y, w - 16 * u, 52 * u, 4.8f * u);
-        place(x, w - 26 * u, 63 * u, 4.8f * u);
-        place(b, w - 6 * u, 63 * u, 4.8f * u);
-        place(a, w - 16 * u, 74 * u, 4.8f * u);
-        place(right, w - 38 * u, 86 * u, 9 * u);
-        place(r3, w - 8 * u, 90 * u, 4 * u);
-        place(select, w / 2f - 8 * u, 95 * u, 3.5f * u);
-        place(start, w / 2f + 8 * u, 95 * u, 3.5f * u);
+        place(lt, 9 * u, 14 * u, 6 * u);
+        place(lb, 23 * u, 14 * u, 6 * u);
+        place(left, 18 * u, 64 * u, 12 * u);
+        place(dup, 42 * u, 74 * u, 5 * u);
+        place(ddown, 42 * u, 90 * u, 5 * u);
+        place(dleft, 34 * u, 82 * u, 5 * u);
+        place(dright, 50 * u, 82 * u, 5 * u);
+        place(l3, 9 * u, 90 * u, 5 * u);
+        place(rt, w - 9 * u, 14 * u, 6 * u);
+        place(rb, w - 23 * u, 14 * u, 6 * u);
+        place(y, w - 17 * u, 46 * u, 6.5f * u);
+        place(x, w - 30 * u, 59 * u, 6.5f * u);
+        place(b, w - 7 * u, 59 * u, 6.5f * u);
+        place(a, w - 17 * u, 72 * u, 6.5f * u);
+        place(right, w - 42 * u, 86 * u, 11 * u);
+        place(r3, w - 9 * u, 90 * u, 5 * u);
+        place(select, w / 2f - 9 * u, 94 * u, 4.5f * u);
+        place(start, w / 2f + 9 * u, 94 * u, 4.5f * u);
     }
 
     private Control hit(float px, float py) {
@@ -160,11 +166,6 @@ final class GamepadView extends View {
             float dy = (t.y - c.y) / c.r;
             if (c.kind == BUTTON) {
                 now |= c.bit;
-            } else if (c.kind == DPAD) {
-                if (dy < -0.3f) now |= 1 << 8;
-                if (dy > 0.3f) now |= 1 << 9;
-                if (dx < -0.3f) now |= 1 << 10;
-                if (dx > 0.3f) now |= 1 << 11;
             } else {
                 float len = (float) Math.hypot(dx, dy);
                 if (len > 1) {
@@ -199,25 +200,17 @@ final class GamepadView extends View {
     protected void onDraw(Canvas canvas) {
         for (Control c : controls) {
             if (c.kind == BUTTON) {
-                circle(canvas, c.x, c.y, c.r, c.color, (buttons & c.bit) != 0 ? 90 : 18);
+                circle(canvas, c.x, c.y, c.r, c.color, (buttons & c.bit) != 0 ? 110 : 35);
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(0xB0000000 | c.color);
+                paint.setColor(0xD0000000 | c.color);
                 paint.setTextSize(c.label.length() > 2 ? c.r * 0.5f : c.r * 0.9f);
                 canvas.drawText(c.label, c.x, c.y + paint.getTextSize() * 0.35f, paint);
-            } else if (c.kind == DPAD) {
-                circle(canvas, c.x, c.y, c.r, c.color, 14);
-                float arm = c.r * 0.32f, reach = c.r * 0.9f;
-                paint.setStyle(Paint.Style.FILL);
-                paint.setColor(0x60FFFFFF);
-                canvas.drawRect(c.x - arm, c.y - reach, c.x + arm, c.y + reach, paint);
-                canvas.drawRect(c.x - reach, c.y - arm, c.x - arm, c.y + arm, paint);
-                canvas.drawRect(c.x + arm, c.y - arm, c.x + reach, c.y + arm, paint);
             } else {
-                circle(canvas, c.x, c.y, c.r, c.color, 16);
+                circle(canvas, c.x, c.y, c.r, c.color, 28);
                 float sx = c.kind == LSTICK ? lx : rx;
                 float sy = c.kind == LSTICK ? ly : ry;
                 circle(canvas, c.x + sx * c.r * 0.6f, c.y - sy * c.r * 0.6f,
-                        c.r * 0.48f, c.color, 55);
+                        c.r * 0.48f, c.color, 75);
             }
         }
     }

@@ -443,6 +443,7 @@ struct SyncObj {
   // with nobody waiting, so releases check these first.
   int cs_waiters = 0; int srw_waiters = 0;
   bool cs_owned = false; std::thread::id cs_owner{}; int cs_recursion = 0;
+  uint32_t cs_owner_tid = 0; uint64_t cs_owner_ret = 0;  // freeze forensics
   // ConditionVariable wake tokens: a wake with no waiter is lost, as Win32.
   int cv_waiters = 0; int cv_tokens = 0;
   // Producer identity (waiter26 stall): who created this handle and
@@ -978,9 +979,24 @@ static void s_srw_rel_sh(GuestCtx& c) {
   if (o) srw_release(o, true, c.gpr[RCX]); c.gpr[RAX] = 0; }
 static void s_cs_init(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX]);
+  bool live = false; uint32_t owner_tid = 0; int waiters = 0;
   { std::lock_guard<std::mutex> g(o->cs_m);
-    o->cs_owned = false; o->cs_recursion = 0; }  // reused address: no stale owner
-  o->cs_cv.notify_all();  // waiters on the old incarnation must recheck
+    // Address reuse: resetting a live CS stole ownership -- waiter
+    // acquired, real owner Leave became non-owner no-op, and the
+    // queue deadlocked (presents=4860 freeze, cs_leave_non_owner
+    // right at the stall). Only reset an idle CS.
+    if (o->cs_owned || o->cs_waiters) {
+      live = true; owner_tid = o->cs_owner_tid; waiters = o->cs_waiters;
+    } else { o->cs_owned = false; o->cs_recursion = 0; } }
+  if (live) {
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1) < 64)
+      std::fprintf(stderr,
+          "checkpoint cs_init_live cs=0x%llx owner_tid=%u waiters=%d "
+          "tid=%u ret=0x%llx action=keep_owner\n",
+          (unsigned long long)c.gpr[RCX], owner_tid, waiters,
+          guest_current_tid(), (unsigned long long)guest_ret(c));
+  } else o->cs_cv.notify_all();
   c.gpr[RAX] = 1;
 }
 // CriticalSection is recursive for the owning thread (SRW is not).
@@ -991,6 +1007,7 @@ static void cs_acquire(const std::shared_ptr<SyncObj>& o, int recursion) {
   o->cs_cv.wait(lk, [&] { return !o->cs_owned || o->cs_owner == me; });
   o->cs_waiters--;
   o->cs_owned = true; o->cs_owner = me; o->cs_recursion = recursion;
+  o->cs_owner_tid = guest_current_tid();
 }
 static void s_cs_enter(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX]);
@@ -1005,6 +1022,8 @@ static void s_cs_enter(GuestCtx& c) {
     // scans, formatting) is only for threads that really block.
     if (!o->cs_owned && fast_sync()) {
       o->cs_owned = true; o->cs_owner = me; o->cs_recursion = 1;
+      o->cs_owner_tid = guest_current_tid();
+      o->cs_owner_ret = guest_ret(c);
       lock_event(c.gpr[RCX], kLockCs, 1);
       c.gpr[RAX] = 0; return;
     }
@@ -1021,11 +1040,15 @@ static void s_cs_enter(GuestCtx& c) {
 }
 static void s_cs_leave(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX], false);
-  bool non_owner = false;
+  bool non_owner = false; uint32_t owner_tid = 0; int recursion = 0;
+  uint64_t owner_ret = 0;
   if (o) {
     std::lock_guard<std::mutex> g(o->cs_m);
-    if (o->cs_owned && o->cs_owner != std::this_thread::get_id())
+    if (o->cs_owned && o->cs_owner != std::this_thread::get_id()) {
       non_owner = true;  // silent no-op hid a stuck CS owner
+      owner_tid = o->cs_owner_tid; recursion = o->cs_recursion;
+      owner_ret = o->cs_owner_ret;
+    }
     else if (o->cs_owned) {
       lock_event(c.gpr[RCX], kLockCs, -1);
       if (--o->cs_recursion <= 0) {
@@ -1038,9 +1061,11 @@ static void s_cs_leave(GuestCtx& c) {
     static std::atomic<int> logs{0};
     if (logs.fetch_add(1) < 64)
       std::fprintf(stderr,
-          "checkpoint cs_leave_non_owner cs=0x%llx tid=%u ret=0x%llx\n",
+          "checkpoint cs_leave_non_owner cs=0x%llx tid=%u ret=0x%llx "
+          "owner_tid=%u owner_ret=0x%llx recursion=%d\n",
           (unsigned long long)c.gpr[RCX], guest_current_tid(),
-          (unsigned long long)guest_ret(c));
+          (unsigned long long)guest_ret(c), owner_tid,
+          (unsigned long long)owner_ret, recursion);
   }
   c.gpr[RAX] = 0;
 }
@@ -1049,6 +1074,7 @@ static void s_cs_try(GuestCtx& c) {  // TryEnterCriticalSection
   std::lock_guard<std::mutex> g(o->cs_m);
   auto me = std::this_thread::get_id();
   if (!o->cs_owned) { o->cs_owned = true; o->cs_owner = me; o->cs_recursion = 1;
+    o->cs_owner_tid = guest_current_tid(); o->cs_owner_ret = guest_ret(c);
     lock_event(c.gpr[RCX], kLockCs, 1); c.gpr[RAX] = 1; }
   else if (o->cs_owner == me) { o->cs_recursion++;
     lock_event(c.gpr[RCX], kLockCs, 1); c.gpr[RAX] = 1; }
@@ -1061,9 +1087,22 @@ static void s_cs_delete(GuestCtx& c) {
   // release + notify; a later init reuses the same identity.
   auto o = sync_at(c.gpr[RCX], false);
   if (o) {
+    bool live = false; uint32_t owner_tid = 0;
     { std::lock_guard<std::mutex> g(o->cs_m);
-      o->cs_owned = false; o->cs_recursion = 0; }
-    o->cs_cv.notify_all();
+      // Same ownership-steal as cs_init_live: deleting a held CS
+      // freed it under its owner (presents=4860 freeze class).
+      if (o->cs_owned || o->cs_waiters) {
+        live = true; owner_tid = o->cs_owner_tid;
+      } else { o->cs_owned = false; o->cs_recursion = 0; } }
+    if (live) {
+      static std::atomic<int> logs{0};
+      if (logs.fetch_add(1) < 64)
+        std::fprintf(stderr,
+            "checkpoint cs_delete_live cs=0x%llx owner_tid=%u tid=%u "
+            "ret=0x%llx action=keep_owner\n",
+            (unsigned long long)c.gpr[RCX], owner_tid,
+            guest_current_tid(), (unsigned long long)guest_ret(c));
+    } else o->cs_cv.notify_all();
   }
   c.gpr[RAX] = 0;
 }
