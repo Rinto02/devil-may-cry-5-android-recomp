@@ -9,6 +9,14 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${LIFT_OUT:-$HOME/dmc5-lift-local}"
 DEST="${APP_OUT:-/sdcard/Download/dmc5-app}"
 CC="${CC:-clang}"; CXX="${CXX:-clang++}"
+# Runtime (shim) opt: -Os by default (owner 2027-01-01: generated
+# code is -Os, runtime must not silently stay -O3). Override only
+# explicitly, e.g. RUNTIME_OPT=-O3 for an FPS A/B rollback.
+RUNTIME_OPT="${RUNTIME_OPT:--Os}"
+case "$RUNTIME_OPT" in
+  -O0|-O1|-O2|-O3|-Os) ;;
+  *) echo "FAIL: RUNTIME_OPT must be -O0/-O1/-O2/-O3/-Os, got $RUNTIME_OPT"; exit 1;;
+esac
 ENTRY_RVA="${ENTRY_RVA:-4492134}"
 TEST=0; [ "${1:-}" = "--test" ] && TEST=1
 WORK="$OUT/app-obj"; mkdir -p "$WORK" "$DEST"
@@ -120,12 +128,13 @@ if [ "$TEST" != 1 ] && [ -s "$OUT/unresolved-targets.txt" ]; then
 fi
 defs="$defs -DDMC5_LIB_STAMP=\"$STAMP\""
 echo "app_lib: stamp=$STAMP"
+echo "app_lib: runtime_opt=$RUNTIME_OPT generated_opt=$(cat "$OUT/opt-level" 2>/dev/null || echo unknown)"
 rt_objs=()
 for f in $srcs; do
   o="$WORK/$(basename "$f").o"; rt_objs+=("$o")
   case "$f" in *.c) comp=$CC; std=-std=c11;; *) comp=$CXX; std=-std=c++17;; esac
-  echo "app_lib: compile $(basename "$f") opt=-O3"
-  "$comp" -c -fPIC -O3 -g0 -w -ffunction-sections -fdata-sections -fno-ident $std -I"$ROOT/runtime/include" $defs "$f" -o "$o"
+  echo "app_lib: compile $(basename "$f") opt=$RUNTIME_OPT"
+  "$comp" -c -fPIC "$RUNTIME_OPT" -g0 -w -ffunction-sections -fdata-sections -fno-ident $std -I"$ROOT/runtime/include" $defs "$f" -o "$o"
 done
 [ "$TEST" = 1 ] && objs=()
 

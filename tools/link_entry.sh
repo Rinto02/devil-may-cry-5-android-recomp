@@ -5,6 +5,13 @@
 # generated code/objects/lib stay on device.
 # Usage: bash tools/link_entry.sh   (ENTRY_CALL=1 to attempt call)
 set -uo pipefail
+# Runtime (shim) opt: -Os default, same as build_app_lib.sh
+# (owner 2027-01-01). RUNTIME_OPT=-O3 only for explicit FPS A/B.
+RUNTIME_OPT="${RUNTIME_OPT:--Os}"; export RUNTIME_OPT
+case "$RUNTIME_OPT" in
+  -O0|-O1|-O2|-O3|-Os) ;;
+  *) echo "FAIL: RUNTIME_OPT must be -O0/-O1/-O2/-O3/-Os, got $RUNTIME_OPT"; exit 1;;
+esac
 # Player's own game folder (pak files): GAME_DIR env wins; default
 # is his on-device layout (exe + pak together there). Without it
 # pak lookup fell to guest_fs and timed out (harness_rc=124) after
@@ -202,25 +209,25 @@ LINK_RC=1; USED_EXTRA=""
 # Speed batch 2026-12-27: runtime/support compiled -O2 ONCE to
 # stamped objects in parallel (was serial -O0 recompile of 16 files
 # every round, up to 7x on EXTRA fallthrough). Winning EXTRA cached.
-# 2027-01-01: runtime -O3 (owner order); .o3 stamp forces rebuild
-# of cached -O2 objects. Generated-code OPT is separate, untouched.
+# 2027-01-01: runtime -Os (owner order, was -O3); per-opt stamp
+# forces rebuild of cached objects. Generated OPT is separate.
 RT_OBJ="$OUT/rt-obj"; mkdir -p "$RT_OBJ"
 _rt_srcs="$SCRIPT_DIR/gen_runtime_support.c $SCRIPT_DIR/gen_image_map.c $SCRIPT_DIR/gen_import_adapter.cpp $RT_SRC"
 _rt_objs=""; _rt_pending=""
 for _f in $_rt_srcs; do
   _o="$RT_OBJ/$(basename "$_f").o"; _rt_objs="$_rt_objs $_o"
   # A changed runtime header must rebuild too, not only the source file.
-  if [ ! -f "$_o" ] || [ "$_f" -nt "$_o" ] || [ ! -f "$_o.o3" ] || [ ! -f "$_o.size1" ] \
+  if [ ! -f "$_o" ] || [ "$_f" -nt "$_o" ] || [ ! -f "$_o.opt$RUNTIME_OPT" ] || [ ! -f "$_o.size1" ] \
      || [ -n "$(find "$ROOT/runtime/include" -name '*.h' -newer "$_o")" ]; then
     _rt_pending="$_rt_pending $_f"
   fi
 done
 if [ -n "$_rt_pending" ]; then
-  echo "checkpoint rt_compile pending=$(echo $_rt_pending | wc -w) opt=-O3"
+  echo "checkpoint rt_compile pending=$(echo $_rt_pending | wc -w) opt=$RUNTIME_OPT"
   printf '%s\n' $_rt_pending | xargs -P "${WORKERS:-8}" -I{} sh -c '
     o="$1/$(basename "$2").o"
     case "$2" in *.c) cc="${CC:-clang}"; std="-std=c11";; *) cc="${CXX:-c++}"; std="-std=c++17";; esac
-    "$cc" -c -fPIC -O3 -g0 -w -ffunction-sections -fdata-sections -fno-ident $std -I"$3/runtime/include" "$2" -o "$o" && touch "$o.o3" "$o.size1"
+    "$cc" -c -fPIC "$RUNTIME_OPT" -g0 -w -ffunction-sections -fdata-sections -fno-ident $std -I"$3/runtime/include" "$2" -o "$o" && touch "$o.opt$RUNTIME_OPT" "$o.size1"
   ' _ "$RT_OBJ" {} "$ROOT" || { echo "FAIL: rt_compile (see compiler errors above); not linking stale/missing runtime objects"; exit 1; }
 fi
 # Device 2026-12-27 regression: an absent/empty extra.stamp made the
@@ -244,7 +251,7 @@ for _try in "$@"; do
   # build_app_lib.sh); plain link is the fallback candidate.
   for _size in "-Wl,--pack-dyn-relocs=android -Wl,--icf=all -Wl,--hash-style=gnu -Wl,-z,noseparate-code -Wl,--gc-sections" ""; do
   # shellcheck disable=SC2086
-  if "$CXX" -shared -fPIC -O3 -g0 -w -std=c++17 $_size \
+  if "$CXX" -shared -fPIC "$RUNTIME_OPT" -g0 -w -std=c++17 $_size \
        $OBJS $_rt_objs \
        -o "$OUT/libdmc5gen.so" -lm -ldl $_try > "$LOG/link.log" 2>&1; then
     # Link success is not enough: reject a lib that still needs
