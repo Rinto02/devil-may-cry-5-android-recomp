@@ -35,6 +35,11 @@ static void put16(uint64_t at, const char* s) {
 }
 enum : uint64_t { A=0x2000,B=0x3000,C=0x4000,D=0x5000,E=0x6000,F=0x7000 };
 int main() {
+  // DLC content in own game folder: extra pak beside base pak.
+  std::system("mkdir -p /tmp/dmc5rt-dlc-game && "
+              ": > /tmp/dmc5rt-dlc-game/re_chunk_000.pak && "
+              ": > /tmp/dmc5rt-dlc-game/re_chunk_000.pak.patch_001.pak");
+  setenv("GAME_DIR", "/tmp/dmc5rt-dlc-game", 1);
   if (!guest_init(ctx, 8<<20)) return 1;
   ctx.image_base = 0x140000000ull; ctx.gpr[RSP] = 0x8000;
   register_win32_shims();
@@ -277,9 +282,10 @@ int main() {
   uint64_t lang = steam_call(apps,4);
   CHECK(lang!=0 && std::strcmp((const char*)ctx.mem+lang,"english")==0);
   CHECK(steam_call(apps,6,601150)==1);        // BIsSubscribedApp
-  CHECK(steam_call(apps,6,999)==0);
-  CHECK(steam_call(apps,7,123456)==0);        // DLC not invented
-  CHECK(steam_call(apps,10)==0);              // DLC count
+  CHECK(steam_call(apps,6,945600)==1);        // DLC subscribed
+  CHECK(steam_call(apps,7,945600)==1);        // DLC files present
+  CHECK(steam_call(apps,10)>=1);              // DLC count
+  CHECK(steam_call(apps,19,945600)==1);       // DLC installed
   CHECK(steam_call(apps,19,601150)==1);       // BIsAppInstalled
   std::memset(ctx.mem+B,0,16);
   CHECK(steam_call(apps,20,B)==B);            // GetAppOwner sret

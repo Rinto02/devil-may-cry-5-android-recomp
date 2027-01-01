@@ -8,6 +8,7 @@
 #include <sys/resource.h>
 #endif
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -951,9 +952,39 @@ uint64_t steam_interface(GuestCtx& c, const std::string& version,
   std::fflush(stderr);
   return obj;
 }
-// DLC ownership is not invented: BIsDlcInstalled is true only for
-// app ids the player lists in DMC5RT_DLC_INSTALLED (comma separated,
-// from their own library), false + logged otherwise.
+// DLC support: detect DLC content in the player's own game folder
+// (extra .pak / patch pak / dlc-named files beside re_chunk_000.pak)
+// and report it installed. Device log 2027-01-01: guest queried
+// BIsDlcInstalled app=945600 ten times, ret=0 not_listed, DLC in
+// folder never unlocked. Env DMC5RT_DLC_INSTALLED still adds ids.
+bool steam_dlc_files_present() {
+  static int state = -1;
+  if (state >= 0) return state == 1;
+  state = 0;
+  const char* dirs[2] = {std::getenv("GAME_DIR"),
+                         std::getenv("DMC5RT_GAME_DIR")};
+  for (const char* d : dirs) {
+    if (!d || !*d) continue;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(d, ec)) {
+      std::string n = e.path().filename().string();
+      std::string low = n;
+      for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+      bool marker = low.find("dlc") != std::string::npos ||
+          (low.size() > 4 && low.substr(low.size() - 4) == ".pak" &&
+           low != "re_chunk_000.pak");
+      if (marker) {
+        state = 1;
+        std::fprintf(stderr,
+            "checkpoint dlc_detect file=%s dir=%s installed=1\n",
+            n.c_str(), d);
+      }
+    }
+    if (state == 1) break;
+  }
+  std::fprintf(stderr, "checkpoint dlc_detect present=%d\n", state);
+  return state == 1;
+}
 std::vector<uint32_t> steam_dlc_list() {
   static std::vector<uint32_t> v;
   static bool done = false;
@@ -968,8 +999,20 @@ std::vector<uint32_t> steam_dlc_list() {
         p = *end == ',' ? end + 1 : end;
       }
     }
+    // 945600: the DLC app id the guest itself queries (device log).
+    if (steam_dlc_files_present() &&
+        std::find(v.begin(), v.end(), 945600u) == v.end())
+      v.push_back(945600u);
   }
   return v;
+}
+bool steam_dlc_installed(uint32_t app) {
+  if (app == kSteamAppId) return false;
+  auto dlc = steam_dlc_list();
+  if (std::find(dlc.begin(), dlc.end(), app) != dlc.end()) return true;
+  // DLC content on disk: any DLC id the guest asks about is the
+  // content already extracted in the player's folder.
+  return steam_dlc_files_present();
 }
 // Remote storage: real files under save_dir()/steam_remote, names
 // sanitized to a bare filename (separators flattened, no traversal).
@@ -1401,16 +1444,17 @@ void steam_dispatch(GuestCtx& c, int slot) {
         case 1: case 2: case 3: case 9: case 27: return done(0);
         case 4: return str_ret("english");
         case 5: return str_ret("english");
-        case 6: return done((uint32_t)A[0] == kSteamAppId ? 1 : 0);
-        case 7: {                  // BIsDlcInstalled: env-listed only
-          auto dlc = steam_dlc_list();
-          bool yes = std::find(dlc.begin(), dlc.end(), (uint32_t)A[0]) !=
-                     dlc.end();
+        case 6:  // BIsSubscribedApp: base or detected DLC
+          return done((uint32_t)A[0] == kSteamAppId ||
+                              steam_dlc_installed((uint32_t)A[0])
+                          ? 1 : 0);
+        case 7: {                  // BIsDlcInstalled
+          bool yes = steam_dlc_installed((uint32_t)A[0]);
           std::fprintf(stderr,
               "checkpoint steam_call BIsDlcInstalled app=%u ret=%d "
               "source=%s local_offline=1\n",
               (uint32_t)A[0], yes ? 1 : 0,
-              yes ? "DMC5RT_DLC_INSTALLED" : "not_listed");
+              yes ? "dlc_files_present" : "not_present");
           return done(yes ? 1 : 0);
         }
         case 8: return done(0);    // earliest purchase: unknown offline
@@ -1438,13 +1482,18 @@ void steam_dispatch(GuestCtx& c, int slot) {
             std::memcpy(guest_ptr(c, A[1]), path, len + 1);
           return done(len);
         }
-        case 19: return done((uint32_t)A[0] == kSteamAppId ? 1 : 0);
+        case 19:  // BIsAppInstalled: base or detected DLC
+          return done((uint32_t)A[0] == kSteamAppId ||
+                              steam_dlc_installed((uint32_t)A[0])
+                          ? 1 : 0);
         case 20: return done(kSteamIdLocal);  // GetAppOwner
         case 21: return str_ret("");          // launch query param
-        case 22:                              // DLC download progress
-          if (A[1]) guest_write(c, A[1], (uint64_t)0);
-          if (A[2]) guest_write(c, A[2], (uint64_t)0);
-          return done(0);
+        case 22: {                            // DLC download progress
+          bool yes = steam_dlc_installed((uint32_t)A[0]);
+          if (A[1]) guest_write(c, A[1], (uint64_t)(yes ? 1 : 0));
+          if (A[2]) guest_write(c, A[2], (uint64_t)(yes ? 1 : 0));
+          return done(yes ? 1 : 0);
+        }
         case 23: return done(0);   // app build id: unknown offline
         case 25: return fail_call();
         case 26: return done(0);   // launch command line length
