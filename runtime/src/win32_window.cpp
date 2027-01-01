@@ -96,7 +96,7 @@ std::atomic<uint16_t> g_next_atom{kFirstClassAtom};
 // Phase F batch 2 USER32 state: cursor, keys, focus/capture, hooks.
 int32_t g_cursor_x = 0, g_cursor_y = 0;
 int32_t g_cursor_show = 0;
-uint64_t g_capture = 0, g_active = 0, g_foreground = 0;
+uint64_t g_capture = 0, g_active = 0, g_foreground = 0, g_last_active = 0;
 bool g_clip = false; int32_t g_clip_rect[4] = {0,0,0,0};
 uint8_t g_key_down[256] = {}; uint8_t g_key_toggled[256] = {};
 struct Hook { uint64_t proc = 0; int32_t id = 0; uint32_t thread = 0; };
@@ -386,7 +386,7 @@ bool sent_pending_locked(uint32_t tid) {
 void activate_window(uint64_t hwnd) {
   { std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_windows.count(hwnd)) return;
-    g_active = g_foreground = hwnd; }
+    g_active = g_foreground = g_last_active = hwnd; }
   enqueue(VirtualMessage{hwnd, 0x0018 /*WM_SHOWWINDOW*/, 1, 0});
   enqueue(VirtualMessage{hwnd, 0x001c /*WM_ACTIVATEAPP*/, 1, 0});
   enqueue(VirtualMessage{hwnd, 0x0006 /*WM_ACTIVATE*/, 1 /*WA_ACTIVE*/, 0});
@@ -1735,6 +1735,28 @@ void s_send_input(GuestCtx& c) {  // (count, INPUT*, size) x64 INPUT=40 bytes
 }
 }  // namespace
 
+bool window_host_visibility(bool visible) {
+  uint64_t hwnd = 0;
+  { std::lock_guard<std::mutex> lock(g_mutex);
+    hwnd = g_last_active ? g_last_active : g_active;
+    if (!hwnd || !g_windows.count(hwnd)) return false;
+    if (visible) g_active = g_foreground = hwnd;
+    else if (g_foreground == hwnd) g_foreground = 0; }
+  if (visible) {
+    enqueue(VirtualMessage{hwnd, 0x0018, 1, 0});        // SHOWWINDOW
+    enqueue(VirtualMessage{hwnd, 0x001c, 1, 0});        // ACTIVATEAPP
+    enqueue(VirtualMessage{hwnd, 0x0006, 1, 0});        // ACTIVATE
+    enqueue(VirtualMessage{hwnd, 0x0007, 0, 0});        // SETFOCUS
+    enqueue(VirtualMessage{hwnd, 0x000f, 0, 0});        // PAINT
+  } else {
+    enqueue(VirtualMessage{hwnd, 0x0008, 0, 0});        // KILLFOCUS
+    enqueue(VirtualMessage{hwnd, 0x0006, 0, 0});        // ACTIVATE WA_INACTIVE
+    enqueue(VirtualMessage{hwnd, 0x001c, 0, 0});        // ACTIVATEAPP off
+  }
+  std::fprintf(stderr, "checkpoint bg_visibility visible=%d hwnd=0x%llx\n",
+               visible ? 1 : 0, (unsigned long long)hwnd);
+  return true;
+}
 bool post_virtual_message(uint64_t hwnd, uint32_t message,
                           uint64_t wparam, uint64_t lparam) {
   if ((message == WM_KEYDOWN || message == WM_KEYUP) && wparam < 256) {

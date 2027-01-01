@@ -30,6 +30,9 @@ bool post_virtual_message(uint64_t hwnd, uint32_t message,
 // DXGI resize/fullscreen: post WM_SIZE+WM_DISPLAYCHANGE to the
 // swapchain's own window and invalidate it (WM_PAINT follows).
 bool post_resize_messages(uint64_t hwnd, uint32_t width, uint32_t height);
+// Host surface lost/restored (minimize/recents): tell the guest
+// WM_ACTIVATEAPP/ACTIVATE/SETFOCUS/PAINT or KILLFOCUS/deactivate.
+bool window_host_visibility(bool visible);
 
 void register_user32_window_shims();
 // Guest-thread teardown: Win32 destroys the exiting thread's windows

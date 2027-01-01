@@ -3,6 +3,8 @@
  * objects (tools/build_app_lib.sh). */
 #include "app_common.h"
 #include "dmc5rt/win32_shim.h"
+#include "dmc5rt/window.h"
+#include "dmc5rt/audio.h"
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
@@ -150,6 +152,11 @@ void *run_thread(void *arg) {
 extern "C" __attribute__((visibility("default")))
 void dmc5_app_set_window(void *window) {
     dmc5rt::dx11_set_host_window(window);
+    // Guest was never told focus lost/returned: engine parked on
+    // OCCLUDED/message-wait stayed black, and never stopped in
+    // background (heat/LMK). Activation + audio pause/resume here.
+    dmc5rt::window_host_visibility(window != nullptr);
+    if (window) dmc5rt::audio_resume(); else dmc5rt::audio_pause();
     fprintf(stderr, "checkpoint bg_set_window window=%p\n", window);
     fflush(stderr);
 }

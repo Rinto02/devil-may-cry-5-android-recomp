@@ -19,6 +19,17 @@ static bool bare(const std::string& n) {
          n.find('\\') == std::string::npos && n != "." && n != ".." &&
          n.find('\0') == std::string::npos;
 }
+// Bundle entries may be one level deep (steam_remote/data000.bin):
+// the actual game save lives there, top-level-only listing exported
+// stats only and silently lost the save (audit 2027-01-01).
+static bool bundle_name_ok(const std::string& n) {
+  if (bare(n)) return true;
+  size_t slash = n.find('/');
+  return slash != std::string::npos &&
+         n.find('/', slash + 1) == std::string::npos &&
+         bare(n.substr(0, slash)) && bare(n.substr(slash + 1)) &&
+         n.substr(0, slash) != "backup";
+}
 static bool write_atomic(const std::string& dir, const std::string& name,
                          const std::vector<uint8_t>& data) {
   std::error_code ec;
@@ -47,10 +58,15 @@ static bool write_atomic(const std::string& dir, const std::string& name,
   return true;
 }
 bool save_write(const std::string& name, const std::vector<uint8_t>& data) {
-  return bare(name) && write_atomic(save_dir(), name, data);
+  if (!bundle_name_ok(name)) return false;
+  size_t slash = name.find('/');
+  if (slash == std::string::npos)
+    return write_atomic(save_dir(), name, data);
+  return write_atomic(save_dir() + "/" + name.substr(0, slash),
+                      name.substr(slash + 1), data);
 }
 bool save_read(const std::string& name, std::vector<uint8_t>& out) {
-  if (!bare(name)) return false;
+  if (!bundle_name_ok(name)) return false;
   FILE* f = std::fopen((save_dir() + "/" + name).c_str(), "rb");
   if (!f) return false;
   out.clear();
@@ -65,8 +81,20 @@ std::vector<std::string> save_list() {
   std::vector<std::string> names;
   std::error_code ec;
   for (const auto& e : std::filesystem::directory_iterator(save_dir(), ec)) {
-    if (!e.is_regular_file(ec)) continue;
     std::string n = e.path().filename().string();
+    if (e.is_directory(ec)) {
+      if (n == "backup" || !bare(n)) continue;
+      std::error_code ec2;
+      for (const auto& f :
+           std::filesystem::directory_iterator(e.path(), ec2)) {
+        if (!f.is_regular_file(ec2)) continue;
+        std::string fn = f.path().filename().string();
+        if (fn.size() > 4 && fn.substr(fn.size() - 4) == ".tmp") continue;
+        if (bare(fn)) names.push_back(n + "/" + fn);
+      }
+      continue;
+    }
+    if (!e.is_regular_file(ec)) continue;
     if (n.size() > 4 && n.substr(n.size() - 4) == ".tmp") continue;
     if (bare(n)) names.push_back(n);
   }
@@ -142,7 +170,7 @@ bool save_import_bundle(const std::vector<uint8_t>& bundle,
     const uint8_t* nb; const uint8_t* db;
     if (!r.u16(nl) || !r.take(nl, nb)) return false;
     std::string name((const char*)nb, nl);
-    if (!bare(name)) return false;
+    if (!bundle_name_ok(name)) return false;
     for (const auto& e : entries) if (e.name == name) return false;
     if (!r.u64(size) || size > kMaxBundleBytes || !r.u32(crc) ||
         !r.take((size_t)size, db)) return false;
@@ -153,9 +181,14 @@ bool save_import_bundle(const std::vector<uint8_t>& bundle,
   // Validated: back up overwritten saves, then atomic-write each.
   for (const auto& e : entries) {
     std::vector<uint8_t> old;
-    if (save_read(e.name, old) &&
-        !write_atomic(save_dir() + "/backup", e.name, old))
-      return false;
+    if (save_read(e.name, old)) {
+      size_t slash = e.name.find('/');
+      bool bok = slash == std::string::npos
+          ? write_atomic(save_dir() + "/backup", e.name, old)
+          : write_atomic(save_dir() + "/backup/" + e.name.substr(0, slash),
+                         e.name.substr(slash + 1), old);
+      if (!bok) return false;
+    }
   }
   for (const auto& e : entries)
     if (!save_write(e.name, e.data)) return false;

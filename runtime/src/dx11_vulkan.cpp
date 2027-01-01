@@ -928,8 +928,8 @@ void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
   // 1024 entries + address hash mix (gameplay 2027-01-01:
   // com19573/frame, thousands of live wrappers thrashing a
   // 256-entry direct map into full validation + shared_lock).
-  static thread_local VCache vcache[1024];
-  VCache& vc = vcache[((obj >> 4) ^ (obj >> 14)) & 1023];
+  static thread_local VCache vcache[4096];
+  VCache& vc = vcache[((obj >> 4) ^ (obj >> 14)) & 4095];
   if (vc.obj == obj && vc.host) {
     const uint8_t* cop = guest_ptr(c, obj);
     uint32_t ckind, crefs; void* chost = nullptr;
@@ -2813,7 +2813,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   // (Draw/Dispatch/Map/End/Resolve/Execute) NEVER dedupe
   // (video black cf1ad79). ClearState/Execute bump generation.
   {
-    static std::atomic<uint64_t> dedupe_skipped{0}, dedupe_seen{0};
+    static uint64_t dedupe_skipped = 0, dedupe_seen = 0;
     static uint64_t dedupe_hash[160] = {};
     static uint64_t dedupe_self[160] = {};
     static uint64_t dedupe_gen[160] = {};
@@ -2857,16 +2857,16 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         }
       }
       if (ok && h) {
-        dedupe_seen.fetch_add(1, std::memory_order_relaxed);
+        dedupe_seen++;
         if (dedupe_gen[slot] == dedupe_cur_gen &&
             dedupe_hash[slot] == h && dedupe_self[slot] == self) {
-          uint64_t n = dedupe_skipped.fetch_add(1) + 1;
+          uint64_t n = ++dedupe_skipped;
           if (n == 1 || n % 100000 == 0)
             std::fprintf(stderr,
                 "checkpoint setter_dedupe skipped=%llu seen=%llu "
                 "slot=%d name=%s early=1\n",
                 (unsigned long long)n,
-                (unsigned long long)dedupe_seen.load(), slot,
+                (unsigned long long)dedupe_seen, slot,
                 com_slot_name(kind, slot));
           c.gpr[RAX] = 0; return true;  // state already set
         }
@@ -3174,7 +3174,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     if (n <= 4 || n % 600 == 0)
       std::fprintf(stderr, "checkpoint bg_present_occluded count=%llu\n",
                    (unsigned long long)n);
-    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     c.gpr[RAX] = 0x087a0001u;  // DXGI_STATUS_OCCLUDED
     return true;
   }
@@ -3201,6 +3201,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         "checkpoint bg_resume_invalidate_only window=%p\n",
         g_host_window.load());
     g_bb_pixel_samples.store(0);  // prove bb content post-resume
+    g_bg_seen.store(false);
   }
   // Setter dedupe moved before arg translation (early=1 log,
   // freeze batch 2027-01-01); whitelist/resource-bind rules there.
@@ -3227,6 +3228,10 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         "checkpoint dxvk_bridge present_occluded_swallow count=%llu hr=0x%x -> 0x087a0001\n",
         (unsigned long long)n, (uint32_t)ret);
     ret = 0x087a0001u;
+    // Foreground E_FAIL (resume race): one-shot invalidate was
+    // already consumed, every later Present failed forever = black.
+    // Re-arm invalidate so next Present recreates surface/swapchain.
+    if (g_host_window.load()) g_window_changed.store(true);
     std::this_thread::sleep_for(std::chrono::milliseconds(16));
   }
   if (inflight) diag_inflight_end(inflight);
@@ -5312,7 +5317,8 @@ void dx11_set_host_window(void* native_window) {
   // window changes must take the known-good path untouched
   // (3a2826a regression: shader1996 draw0 clear-only stall).
   if (g_had_window.load() && !native_window) g_bg_seen.store(true);
-  if (g_bg_seen.load() && native_window && old != native_window)
+  if (native_window && old != native_window &&
+      (g_bg_seen.load() || (g_had_window.load() && old)))
     g_window_changed.store(true);
   forward_window_to_sdl(native_window);
   std::fprintf(stderr, "checkpoint dxvk_bridge host_window=%p\n",

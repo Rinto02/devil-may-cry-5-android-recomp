@@ -29,18 +29,23 @@ int main() {
   std::vector<uint8_t> data = {9,8,7,6,5};
   ck(save_write("slot1.dat", data));
   ck(save_write("config.ini", {1,2,3}));
+  ck(save_write("steam_remote/data000.bin", {7,7,7,7}));
   std::vector<uint8_t> back;
   ck(save_read("slot1.dat", back) && back == data);
   ck(!save_write("../evil.dat", data));
   ck(!save_read("missing.dat", back));
-  ck(save_list() == std::vector<std::string>({"config.ini", "slot1.dat"}));
+  ck(save_list() == std::vector<std::string>(
+      {"config.ini", "slot1.dat", "steam_remote/data000.bin"}));
   // Export -> wipe -> import round-trip.
   std::vector<uint8_t> bundle;
   ck(save_export_bundle(bundle) && bundle.size() > 14);
   ck(save_write("slot1.dat", {0}));  // diverge, import must restore+backup
   std::vector<std::string> imported;
   ck(save_import_bundle(bundle, &imported));
-  ck(imported == std::vector<std::string>({"config.ini", "slot1.dat"}));
+  ck(imported == std::vector<std::string>(
+      {"config.ini", "slot1.dat", "steam_remote/data000.bin"}));
+  ck(save_read("steam_remote/data000.bin", back) &&
+     back == std::vector<uint8_t>({7,7,7,7}));
   ck(save_read("slot1.dat", back) && back == data);
   // Backup of the overwritten save exists under backup/.
   std::vector<uint8_t> bak;

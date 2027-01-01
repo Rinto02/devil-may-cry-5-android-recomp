@@ -618,8 +618,18 @@ static uint64_t dispatch_dummy_addr(void) {
     int expected = 0;
     if (__atomic_compare_exchange_n(&g_dispatch_dummy_state, &expected, 1,
                                     0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        /* Hybrid dummy (device 2027-01-01, lib 3c558c5, demon
+         * animation presents9960): all-self dummy survived the
+         * nested deref, then caller 0x1427b7650 faulted
+         * addr=0xac00ff0000aaac -- numeric/count fields read as
+         * host pointer poison downstream math. First 8 qwords
+         * self (vtable/ptr chain [rax+8], [[rax+8]+8]), rest
+         * zero (counts/indices/flags read empty). Recovery,
+         * not root: objdump 0x1427b6900-0x1427b6c00 +
+         * 0x1427b7600-0x1427b7800 still owed. */
         for (int i = 0; i < 8192; i++)
-            g_dispatch_dummy[i] = (uint64_t)(uintptr_t)g_dispatch_dummy;
+            g_dispatch_dummy[i] = i < 8
+                ? (uint64_t)(uintptr_t)g_dispatch_dummy : 0;
         __atomic_store_n(&g_dispatch_dummy_state, 2, __ATOMIC_RELEASE);
     } else {
         while (__atomic_load_n(&g_dispatch_dummy_state, __ATOMIC_ACQUIRE) != 2)

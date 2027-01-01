@@ -1017,9 +1017,11 @@ bool steam_write_atomic(const std::string& path, const uint8_t* data,
   return true;
 }
 std::string steam_mirror_path(const std::string& name) {
-  std::string flat = std::filesystem::path(
-      steam_remote_path(name)).filename().string();
-  if (flat.empty()) return "";
+  // Mirror is the guest local-file view: win64_save/<basename>, NOT
+  // the flattened steam name (win64_save_data000.bin) the guest
+  // never looks for -- views diverged (audit 2027-01-01).
+  std::string flat = std::filesystem::path(name).filename().string();
+  if (flat.empty() || flat == "." || flat == "..") return "";
   const char* root = std::getenv("DMC5RT_GUEST_ROOT");
   std::string base = root && *root ? root : "guest_fs";
   return base + "/win64_save/" + flat;
@@ -1057,6 +1059,14 @@ bool steam_remote_read(const std::string& name, std::vector<uint8_t>& out) {
   if (!f) {  // fall back to the guest_fs/win64_save mirror
     std::string mirror = steam_mirror_path(name);
     if (!mirror.empty()) f = std::fopen(mirror.c_str(), "rb");
+    if (!f) {  // legacy flattened mirror name from older builds
+      std::string legacy = std::filesystem::path(
+          steam_remote_path(name)).filename().string();
+      const char* root = std::getenv("DMC5RT_GUEST_ROOT");
+      std::string base = root && *root ? root : "guest_fs";
+      if (!legacy.empty())
+        f = std::fopen((base + "/win64_save/" + legacy).c_str(), "rb");
+    }
     if (!f) return false;
   }
   out.clear();
@@ -1587,10 +1597,15 @@ void steam_dispatch(GuestCtx& c, int slot) {
           return done(ok ? 1 : 0);
         }
         case 5: case 6: {          // FileForget / FileDelete
-          std::string path = steam_remote_path(A[0] ? rn(c, A[0], 512) : "");
+          std::string name = A[0] ? rn(c, A[0], 512) : "";
+          std::string path = steam_remote_path(name);
           std::error_code ec;
           bool ok = !path.empty() &&
                     (slot == 5 || std::filesystem::remove(path, ec));
+          if (slot == 6) {  // mirror too, else fallback resurrects it
+            std::string mirror = steam_mirror_path(name);
+            if (!mirror.empty()) std::filesystem::remove(mirror, ec);
+          }
           return done(ok ? 1 : 0);
         }
         case 7: return fail_call();          // FileShare: server feature

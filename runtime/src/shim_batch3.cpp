@@ -1574,7 +1574,7 @@ std::filesystem::path resolve_case_insensitive(
   }
   return cur;
 }
-std::filesystem::path translate_path(const std::string& raw) {
+std::filesystem::path guest_rel_path(const std::string& raw) {
   std::string p = raw;
   for (char& ch : p) if (ch == '\\') ch = '/';
   if (p.rfind("//?/", 0) == 0) p = p.substr(4);
@@ -1598,6 +1598,10 @@ std::filesystem::path translate_path(const std::string& raw) {
       rel = stripped;
     }
   }
+  return rel;
+}
+std::filesystem::path translate_path(const std::string& raw) {
+  std::filesystem::path rel = guest_rel_path(raw);
   std::error_code ec;
   for (const auto& dir : read_candidates()) {
     std::filesystem::path cand = rel.empty() ? dir : dir / rel;
@@ -1607,9 +1611,32 @@ std::filesystem::path translate_path(const std::string& raw) {
       if (!ci.empty() && std::filesystem::exists(ci, ec)) return ci;
     }
   }
-  // Not found anywhere: writes/new files go to the guest root,
-  // never into the player's game folder.
   return guest_root() / rel;
+}
+// Writes NEVER go into the player's game folder (device 2027-01-01:
+// dmc5config.ini exists there, translate_path returned it for
+// WritePrivateProfileStringW, write failed/read-only there, setup
+// repeated every launch and no guest-root copy was ever created).
+// Copy-on-write: seed guest root from the existing read candidate
+// (game-folder config/save) once, then all writes land in guest root
+// and reads prefer it (read_candidates order).
+std::filesystem::path translate_write_path(const std::string& raw,
+                                           bool seed = true) {
+  std::filesystem::path rel = guest_rel_path(raw);
+  std::filesystem::path dst = rel.empty() ? guest_root() : guest_root() / rel;
+  std::error_code ec;
+  if (seed && !rel.empty() && !std::filesystem::exists(dst, ec)) {
+    std::filesystem::path src = translate_path(raw);
+    if (src != dst && std::filesystem::is_regular_file(src, ec)) {
+      std::filesystem::create_directories(dst.parent_path(), ec);
+      ec.clear();
+      if (std::filesystem::copy_file(src, dst, ec))
+        std::fprintf(stderr,
+            "checkpoint save_persist copy_on_write guest=%s seed=%s\n",
+            dst.string().c_str(), src.string().c_str());
+    }
+  }
+  return dst;
 }
 // Bounded file forensics: device #994 scan ran over 103 wide-string
 // entries (first null) split from a buffer whose source was unknown.
@@ -1695,7 +1722,11 @@ void s_create_file_w(GuestCtx& c) {
   uint32_t access = (uint32_t)c.gpr[RDX];
   uint32_t disposition = (uint32_t)stack_arg(c, 0);
   uint32_t flags = (uint32_t)stack_arg(c, 1);  // dwFlagsAndAttributes
-  auto path = translate_path(name);
+  bool write_intent = (access & 0x40000000u) || disposition == 1 ||
+                      disposition == 2 || disposition == 4 ||
+                      disposition == 5;
+  auto path = write_intent ? translate_write_path(name, disposition != 2)
+                           : translate_path(name);
   std::error_code ec;
   bool exists = std::filesystem::exists(path, ec);
   bool is_dir = exists && std::filesystem::is_directory(path, ec);
@@ -1964,7 +1995,7 @@ void s_get_file_size_ex(GuestCtx& c) {  // (handle, outI64)
   c.gpr[RAX] = 1;
 }
 bool delete_path(const std::string& name, bool dir_only) {
-  auto path = translate_path(name);
+  auto path = translate_write_path(name, false);
   std::error_code ec;
   if (!std::filesystem::exists(path, ec)) {
     set_last_error(kErrFileNotFound); return false;
@@ -1983,7 +2014,7 @@ void s_remove_directory_w(GuestCtx& c) {
   c.gpr[RAX] = delete_path(wide_to_utf8(read_wide(c, c.gpr[RCX])), true) ? 1 : 0;
 }
 void s_create_directory_w(GuestCtx& c) {
-  auto path = translate_path(wide_to_utf8(read_wide(c, c.gpr[RCX])));
+  auto path = translate_write_path(wide_to_utf8(read_wide(c, c.gpr[RCX])));
   std::error_code ec;
   if (std::filesystem::exists(path, ec)) {
     set_last_error(kErrAlreadyExists); c.gpr[RAX] = 0; return;
@@ -1994,7 +2025,7 @@ void s_create_directory_w(GuestCtx& c) {
 }
 void s_copy_file_w(GuestCtx& c) {  // (src, dst, failIfExists)
   auto src = translate_path(wide_to_utf8(read_wide(c, c.gpr[RCX])));
-  auto dst = translate_path(wide_to_utf8(read_wide(c, c.gpr[RDX])));
+  auto dst = translate_write_path(wide_to_utf8(read_wide(c, c.gpr[RDX])), false);
   std::error_code ec;
   if (!std::filesystem::exists(src, ec)) {
     set_last_error(kErrFileNotFound); c.gpr[RAX] = 0; return;
@@ -2010,7 +2041,7 @@ void s_copy_file_w(GuestCtx& c) {  // (src, dst, failIfExists)
 }
 void s_move_file_w(GuestCtx& c) {
   auto src = translate_path(wide_to_utf8(read_wide(c, c.gpr[RCX])));
-  auto dst = translate_path(wide_to_utf8(read_wide(c, c.gpr[RDX])));
+  auto dst = translate_write_path(wide_to_utf8(read_wide(c, c.gpr[RDX])), false);
   std::error_code ec;
   if (!std::filesystem::exists(src, ec)) {
     set_last_error(kErrFileNotFound); c.gpr[RAX] = 0; return;
@@ -2026,7 +2057,7 @@ void s_move_file_w(GuestCtx& c) {
   c.gpr[RAX] = std::filesystem::exists(dst, ec) ? 1 : 0;
 }
 void s_replace_file_w(GuestCtx& c) {  // (replaced, replacement, backup, ...)
-  auto replaced = translate_path(wide_to_utf8(read_wide(c, c.gpr[RCX])));
+  auto replaced = translate_write_path(wide_to_utf8(read_wide(c, c.gpr[RCX])));
   auto replacement = translate_path(wide_to_utf8(read_wide(c, c.gpr[RDX])));
   std::error_code ec;
   if (!std::filesystem::exists(replaced, ec) ||
@@ -2034,7 +2065,7 @@ void s_replace_file_w(GuestCtx& c) {  // (replaced, replacement, backup, ...)
     set_last_error(kErrFileNotFound); c.gpr[RAX] = 0; return;
   }
   if (c.gpr[8]) {
-    auto backup = translate_path(wide_to_utf8(read_wide(c, c.gpr[8])));
+    auto backup = translate_write_path(wide_to_utf8(read_wide(c, c.gpr[8])), false);
     std::filesystem::copy_file(
         replaced, backup,
         std::filesystem::copy_options::overwrite_existing, ec);
@@ -2347,7 +2378,8 @@ void s_write_private_profile_string_w(GuestCtx& c) {
   // null string deletes the key. Written UTF-16LE with BOM.
   if (!c.gpr[RCX]) { set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return; }
   std::string section = wide_to_utf8(read_wide(c, c.gpr[RCX]));
-  auto path = translate_path(wide_to_utf8(read_wide(c, c.gpr[9])));
+  std::string file = wide_to_utf8(read_wide(c, c.gpr[9]));
+  auto path = translate_write_path(file);
   auto ini = read_ini(path);
   auto find_sec = [&]() -> size_t {
     for (size_t i = 0; i < ini.sections.size(); i++)
@@ -2371,7 +2403,10 @@ void s_write_private_profile_string_w(GuestCtx& c) {
   }
   std::error_code ec;
   std::filesystem::create_directories(path.parent_path(), ec);
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  // Atomic: truncating in place left a corrupt config on crash/kill,
+  // guest then repeated setup. tmp+fsync+rename like save.cpp.
+  std::filesystem::path tmp = path; tmp += ".tmp";
+  std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
   if (!out) { set_last_error(5); c.gpr[RAX] = 0; return; }
   std::string text;
   for (auto& sec : ini.sections) {
@@ -2385,7 +2420,25 @@ void s_write_private_profile_string_w(GuestCtx& c) {
     uint8_t b[2] = {(uint8_t)(ch & 0xFF), (uint8_t)(ch >> 8)};
     out.write((const char*)b, 2);
   }
-  c.gpr[RAX] = out ? 1 : 0;
+  out.flush();
+#if defined(__unix__) || defined(__ANDROID__)
+  // ofstream has no portable fd; reopen tmp for fsync before rename.
+  if (out) { out.close();
+    if (FILE* tf = std::fopen(tmp.string().c_str(), "rb+")) {
+      ::fsync(::fileno(tf)); std::fclose(tf); }
+  } else out.close();
+#else
+  out.close();
+#endif
+  ec.clear();
+  std::filesystem::rename(tmp, path, ec);
+  bool ok = !ec;
+  if (!ok) std::filesystem::remove(tmp, ec);
+  std::fprintf(stderr,
+      "checkpoint save_persist config_write file=%s guest=%s ok=%d\n",
+      file.c_str(), path.string().c_str(), ok ? 1 : 0);
+  if (!ok) set_last_error(5);
+  c.gpr[RAX] = ok ? 1 : 0;
 }
 
 // ---- CRT stdio ----
@@ -2412,7 +2465,10 @@ void s_fopen(GuestCtx& c) {  // (path, mode) narrow, guest-root relative
   std::string path = read_narrow(c, c.gpr[RCX]);
   std::string mode = read_narrow(c, c.gpr[RDX]);
   if (path.empty() || mode.empty()) { c.gpr[RAX] = 0; return; }
-  auto host = translate_path(path);
+  bool write_mode = mode[0] == 'w' || mode[0] == 'a' ||
+                    mode.find('+') != std::string::npos;
+  auto host = write_mode ? translate_write_path(path, mode[0] != 'w')
+                         : translate_path(path);
   std::error_code ec;
   if (mode[0] == 'w' || mode[0] == 'a')
     std::filesystem::create_directories(host.parent_path(), ec);

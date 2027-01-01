@@ -6,6 +6,7 @@
 #include "dmc5rt/log.h"
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -293,6 +294,23 @@ int main() {
   CHECK(call(K,"SetFilePointer",pfh,(uint32_t)2999999992ull,E,0)==
         (uint32_t)2999999992ull);
   CHECK(call(K,"CloseHandle",pfh)==1);
+  // Write capture: config exists in game folder, WritePrivateProfile
+  // must land in guest root (copy-on-write), game file unchanged.
+  std::system("printf '[Settings]\\r\\nQuality=Low\\r\\n' > "
+              "/tmp/dmc5rt-game-dir/dmc5config.ini");
+  setenv("GAME_DIR", "/tmp/dmc5rt-game-dir", 1);
+  put16(A,"Settings"); put16(B,"Quality"); put16(C,"High");
+  put16(D,"dmc5config.ini");
+  CHECK(call(K,"WritePrivateProfileStringW",A,B,C,D)==1);
+  put16(C,"Low"); stack(0,64); stack(1,D);
+  CHECK(call(K,"GetPrivateProfileStringW",A,B,C,E)==4 && get16(E)=="High");
+  {
+    std::FILE* gf = std::fopen("/tmp/dmc5rt-game-dir/dmc5config.ini","rb");
+    char buf[64] = {}; std::fread(buf,1,63,gf); std::fclose(gf);
+    CHECK(std::strstr(buf,"Quality=Low") != nullptr);
+    CHECK(std::filesystem::exists(
+        "/tmp/dmc5rt-batch3-test/dmc5config.ini"));
+  }
   unsetenv("GAME_DIR");
   // FindFirst/Next
   put16(A,"save\\*.dat");
