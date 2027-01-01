@@ -132,9 +132,11 @@ done
 LIBS="-lm -ldl"
 # Termux/Android: log.cpp needs liblog.
 [ -n "${PREFIX:-}" ] && LIBS="-llog $LIBS"
+# -Wl,-s drops .symtab/debug only (size); .dynsym stays, so dlsym of L_*
+# symbols and dmc5_app_run still works.
 linked=0
 for extra in "-latomic" ""; do
-  if "$CXX" -shared -fPIC -Wl,-Bsymbolic -Wl,-z,defs ${objs[@]+"${objs[@]}"} "${rt_objs[@]}" \
+  if "$CXX" -shared -fPIC -Wl,-Bsymbolic -Wl,-z,defs -Wl,-s ${objs[@]+"${objs[@]}"} "${rt_objs[@]}" \
        -o "$WORK/$NAME" $LIBS -lpthread $extra 2>"$WORK/link.log"; then linked=1; break; fi
 done
 [ "$linked" = 1 ] || { echo "FAIL: link"; tail -20 "$WORK/link.log"; exit 1; }
