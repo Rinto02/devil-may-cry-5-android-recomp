@@ -527,14 +527,27 @@ void diag_start_heartbeat() {
         }
         auto up = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - t0).count();
+        // Crash 2027-01-01 (lib 95de8be, presents=5220, then app
+        // gone with NO app_fault/app_crash line): a fault would
+        // have logged through the handler chain, so SIGKILL
+        // (lmkd/OOM) is the suspect -- but no memory line existed
+        // to prove it. Log RSS + MemAvailable every heartbeat.
+        long rss_kb = -1, avail_kb = -1;
+        { std::ifstream f("/proc/self/status"); std::string l;
+          while (std::getline(f, l))
+            if (l.rfind("VmRSS:", 0) == 0) { rss_kb = std::atol(l.c_str() + 6); break; } }
+        { std::ifstream f("/proc/meminfo"); std::string l;
+          while (std::getline(f, l))
+            if (l.rfind("MemAvailable:", 0) == 0) { avail_kb = std::atol(l.c_str() + 13); break; } }
         std::fprintf(stderr,
             "checkpoint heartbeat up=%llds dispatch=%lu last=0x%llx "
-            "last_import=%s "
+            "last_import=%s rss_kb=%ld mem_avail_kb=%ld "
             "reads=%llu/%lluB writes=%llu/%lluB threads=%d msgq=%llu waiters=%zu\n",
             (long long)up,
             recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0ul,
             (unsigned long long)(recomp_last_dispatch ? recomp_last_dispatch() : 0),
             recomp_last_import ? recomp_last_import() : "-",
+            rss_kb, avail_kb,
             (unsigned long long)g_read_ops.load(),
             (unsigned long long)g_read_bytes.load(),
             (unsigned long long)g_write_ops.load(),

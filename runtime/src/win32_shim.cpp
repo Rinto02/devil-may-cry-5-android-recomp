@@ -1082,7 +1082,16 @@ extern "C" int recomp_lock_journal_rollback(uint64_t mark) {
   std::vector<LockEvent> net = lock_net_since(mark);
   t_lock_journal.resize((size_t)std::min<uint64_t>(
       mark, t_lock_journal.size()));
-  if (net.empty()) return 0;
+  if (net.empty()) {
+    // Log released=0 too (2027-01-01 crash run: 3 sig11_recover
+    // lines, no rollback line at all -- net-empty vs rollback
+    // never ran was unprovable from the log).
+    std::fprintf(stderr,
+        "checkpoint recover_lock_rollback released=0 "
+        "outer_released=0 tid=%u locks=-\n", guest_current_tid());
+    std::fflush(stderr);
+    return 0;
+  }
   auto me = std::this_thread::get_id();
   int released = 0, outer_released = 0;
   char addrs[192] = {0}; size_t at = 0;

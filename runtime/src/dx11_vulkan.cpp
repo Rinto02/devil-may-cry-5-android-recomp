@@ -1696,9 +1696,15 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
       milestone_print("present_periodic");
       draw_probe_print();
     }
-    if (dx11_present_count() <= 3 || dx11_present_count() % 60 == 0)
+    if (dx11_present_count() <= 3 || dx11_present_count() % 60 == 0) {
       std::fprintf(stderr, "checkpoint dxvk_bridge Present count=%llu\n",
                    (unsigned long long)dx11_present_count());
+      // Crash 2027-01-01: log tail stopped exactly at Present
+      // 5220, buffered lines after it lost with the process.
+      // Flush every periodic summary so the exported tail is
+      // the real tail (60 presents ~3.4s at Nero-scene FPS).
+      std::fflush(stderr);
+    }
   } else if (kind == kSwapChain &&
              (slot == 10 || slot == 13 || slot == 14 || slot == 39)) {
     // SetFullscreenState / ResizeBuffers / ResizeTarget /
