@@ -106,6 +106,7 @@ static void s_tid(GuestCtx& c) {
   c.gpr[RAX] = tls_guest_tid;
 }
 uint32_t guest_current_tid() { if (!tls_guest_tid) tls_guest_tid = 0x1000; return tls_guest_tid; }
+void guest_set_current_tid(uint32_t tid) { tls_guest_tid = tid; }
 static void s_pid(GuestCtx& c) { c.gpr[RAX] = 601150; }
 static void s_sleep(GuestCtx& c) {
   uint32_t ms = (uint32_t)c.gpr[RCX];
@@ -901,10 +902,25 @@ static void s_release_sem(GuestCtx& c) {  // (handle, release_count, prev_out)
 // SRWLock / CriticalSection / ConditionVariable keyed by guest address.
 static void s_srw_init(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX]);
+  bool live = false;
   { std::lock_guard<std::mutex> g(o->m);
-    o->srw_readers = 0; o->srw_writer = false; o->srw_writer_waiters = 0;
-    o->srw_writer_owner = {}; o->srw_reader_owners.clear(); }
-  o->cv.notify_all();  // re-init of a live SRW must wake its waiters
+    // Same ownership-steal as cs_init_live (scan 2027-01-01):
+    // resetting a held SRW freed it under its owner, the owner's
+    // release then cleared the NEXT owner's lock. Idle only.
+    if (o->srw_readers || o->srw_writer || o->srw_waiters) live = true;
+    else {
+      o->srw_readers = 0; o->srw_writer = false; o->srw_writer_waiters = 0;
+      o->srw_writer_owner = {}; o->srw_reader_owners.clear();
+    } }
+  if (live) {
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1) < 64)
+      std::fprintf(stderr,
+          "checkpoint srw_init_live srw=0x%llx tid=%u ret=0x%llx "
+          "action=keep_owner\n",
+          (unsigned long long)c.gpr[RCX], guest_current_tid(),
+          (unsigned long long)guest_ret(c));
+  } else o->cv.notify_all();
   c.gpr[RAX] = 0;
 }
 static bool srw_acquire(const std::shared_ptr<SyncObj>& o, bool shared,
@@ -1000,14 +1016,60 @@ static void s_cs_init(GuestCtx& c) {
   c.gpr[RAX] = 1;
 }
 // CriticalSection is recursive for the owning thread (SRW is not).
-static void cs_acquire(const std::shared_ptr<SyncObj>& o, int recursion) {
+static uint64_t cs_deadlock_ms() {
+  const char* e = std::getenv("DMC5_CS_DEADLOCK_MS");
+  long v = e ? std::atol(e) : 0;
+  return v > 0 ? (uint64_t)v : 15000;
+}
+static void cs_acquire(const std::shared_ptr<SyncObj>& o, int recursion,
+                       uint64_t addr = 0, uint64_t ret = 0) {
   std::unique_lock<std::mutex> lk(o->cs_m);
   auto me = std::this_thread::get_id();
   o->cs_waiters++;
-  o->cs_cv.wait(lk, [&] { return !o->cs_owned || o->cs_owner == me; });
+  auto since = std::chrono::steady_clock::now();
+  while (o->cs_owned && o->cs_owner != me) {
+    if (o->cs_cv.wait_for(lk, std::chrono::seconds(1)) ==
+        std::cv_status::no_timeout)
+      continue;
+    // Deadlock recovery (presents=7986 freeze, lib daa658c):
+    // producer tid=8276 + worker 8232 parked EnterCriticalSection
+    // 0x700a7e3390, every other worker condvar/event parked,
+    // presents frozen 50s+, no cs_leave_non_owner -- the owner
+    // itself was parked in an INFINITE shim wait, so it could
+    // never Leave. Only steal when that cycle is proven: this
+    // waiter starved past the threshold AND the owner is still
+    // INFINITE-parked. Owner's later Leave is a logged non-owner
+    // no-op. Recovery, not guest-root fix.
+    auto blocked = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - since).count();
+    uint64_t thresh = cs_deadlock_ms();
+    if ((uint64_t)blocked < thresh || !o->cs_owner_tid ||
+        o->cs_owner_tid == guest_current_tid())
+      continue;
+    uint32_t owner_tid = o->cs_owner_tid;
+    uint64_t owner_ret = o->cs_owner_ret;
+    int owner_recursion = o->cs_recursion;
+    lk.unlock();
+    bool owner_parked = diag_guest_waiting_infinite(owner_tid, thresh);
+    lk.lock();
+    if (!owner_parked || !o->cs_owned || o->cs_owner == me ||
+        o->cs_owner_tid != owner_tid)
+      continue;
+    std::fprintf(stderr,
+        "checkpoint cs_deadlock_recover cs=0x%llx owner_tid=%u "
+        "owner_ret=0x%llx recursion=%d waiter_tid=%u blocked_ms=%lld "
+        "action=force_release\n",
+        (unsigned long long)addr, owner_tid,
+        (unsigned long long)owner_ret, owner_recursion,
+        guest_current_tid(), (long long)blocked);
+    std::fflush(stderr);
+    o->cs_owned = false; o->cs_recursion = 0; o->cs_owner_tid = 0;
+    o->cs_cv.notify_all();
+  }
   o->cs_waiters--;
   o->cs_owned = true; o->cs_owner = me; o->cs_recursion = recursion;
   o->cs_owner_tid = guest_current_tid();
+  o->cs_owner_ret = ret;  // was stale: only fast/try paths set it
 }
 static void s_cs_enter(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX]);
@@ -1031,9 +1093,14 @@ static void s_cs_enter(GuestCtx& c) {
   // Contended CS waits were invisible in heartbeat (only 3 waiters
   // shown while 28 threads existed, presents=3 stall): register so
   // heartbeat names the CS address + guest ret of blocked threads.
+  uint32_t owner_tid = 0; uint64_t owner_ret = 0;
+  { std::lock_guard<std::mutex> g(o->cs_m);
+    if (o->cs_owned) { owner_tid = o->cs_owner_tid;
+                       owner_ret = o->cs_owner_ret; } }
   uint64_t tok = diag_wait_begin("EnterCriticalSection",
                                  c.gpr[RCX], 0xffffffffu, guest_ret(c));
-  cs_acquire(o, 1);
+  diag_wait_set_owner(tok, owner_tid, owner_ret);
+  cs_acquire(o, 1, c.gpr[RCX], guest_ret(c));
   lock_event(c.gpr[RCX], kLockCs, 1);
   diag_wait_end(tok, "acquired");
   c.gpr[RAX] = 0;
@@ -1900,7 +1967,9 @@ static void s_condvar_init(GuestCtx& c) {
     // Never reset cv_waiters: sleepers parked on the old incarnation
     // decrement it later, it went negative, and the wake cap then
     // never granted a token again (condvar permanently dead).
-    o->cv_tokens = 0; }
+    // Live re-init also kept tokens (scan 2027-01-01): zeroing
+    // tokens under parked sleepers loses their pending wake.
+    if (!o->cv_waiters) o->cv_tokens = 0; }
   o->cv.notify_all();
   c.gpr[RAX] = 0;
 }
@@ -1995,7 +2064,7 @@ static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)
     cv->cv_waiters--;
   }
   diag_wait_end(tok, signaled ? "signaled" : "timeout");
-  cs_acquire(cs, saved_recursion);  // reacquired on both paths, as Win32
+  cs_acquire(cs, saved_recursion, c.gpr[RDX], guest_ret(c));  // reacquired both paths
   lock_event(c.gpr[RDX], kLockCs, saved_recursion);
   if (!signaled) set_last_error(kErrTimeout);
   c.gpr[RAX] = signaled ? 1 : 0;

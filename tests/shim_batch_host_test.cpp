@@ -415,6 +415,51 @@ int main() {
   call(K32, "DeleteCriticalSection", CS);
   call(K32, "DeleteCriticalSection", CS2);
 
+  // CS deadlock recovery (presents=7986 freeze): owner holds CS
+  // then parks INFINITE on an event; waiter must force-release
+  // after the threshold instead of parking forever. Owner's
+  // later Leave is a non-owner no-op; event then frees owner.
+  {
+    setenv("DMC5_CS_DEADLOCK_MS", "300", 1);
+    const uint64_t CS3 = 0x7200;
+    call(K32, "InitializeCriticalSection", CS3);
+    uint64_t dev = call(K32, "CreateEventW", 0, 1, 0, 0);
+    std::atomic<bool> owner_in{false}, owner_done{false};
+    auto owner = std::async(std::launch::async, [&] {
+      guest_set_current_tid(0x2000);
+      GuestCtx o = ctx;
+      auto run = [&](const char* n, uint64_t a, uint64_t b = 0) {
+        o.gpr[RCX] = a; o.gpr[RDX] = b;
+        find_shim(K32, n)(o); return o.gpr[RAX];
+      };
+      run("EnterCriticalSection", CS3);
+      owner_in = true;
+      run("WaitForSingleObject", dev, 0xffffffffu);
+      run("LeaveCriticalSection", CS3);  // stolen: must not crash
+      owner_done = true;
+    });
+    while (!owner_in.load())
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    auto waiter_fut = std::async(std::launch::async, [&] {
+      guest_set_current_tid(0x2004);
+      GuestCtx w = ctx;
+      w.gpr[RCX] = CS3;
+      find_shim(K32, "EnterCriticalSection")(w);  // recovers ~1.3s
+      w.gpr[RCX] = CS3;
+      find_shim(K32, "LeaveCriticalSection")(w);
+      return true;
+    });
+    CHECK(waiter_fut.wait_for(std::chrono::seconds(10)) ==
+              std::future_status::ready && waiter_fut.get());
+    call(K32, "SetEvent", dev);
+    CHECK(owner.wait_for(std::chrono::seconds(5)) ==
+              std::future_status::ready && owner_done.load());
+    unsetenv("DMC5_CS_DEADLOCK_MS");
+    call(K32, "CloseHandle", dev);
+    call(K32, "DeleteCriticalSection", CS3);
+  }
+
   // Lock journal rollback (presents=5280 freeze): a frame abandoned
   // by sig11 recovery must release locks it acquired, keep locks
   // the outer frame held, and commit must compress net-zero pairs.

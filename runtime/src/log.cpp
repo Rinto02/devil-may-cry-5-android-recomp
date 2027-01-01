@@ -42,7 +42,8 @@ struct Waiter { const char* what; uint64_t handle; uint32_t timeout_ms;
                 uint32_t guest_tid;
                 uint64_t ret;  // guest return address of the wait call
                 char handles[192];  // WaitMultiple full set, else empty
-                std::chrono::steady_clock::time_point since; };
+                std::chrono::steady_clock::time_point since;
+                uint32_t owner_tid = 0; uint64_t owner_ret = 0; };
 std::mutex g_wait_m;
 // Fixed slots, no per-wait unordered_map node/string alloc: SRW
 // acquire/release pairs call diag_wait_begin/end every time and
@@ -87,7 +88,7 @@ uint64_t diag_wait_begin(const char* what, uint64_t handle, uint32_t ms,
     w = {what, handle, ms,
          recomp_last_dispatch_no ? recomp_last_dispatch_no() : 0,
          host_tid(), tok, true, guest_current_tid(), ret_addr, {0},
-         std::chrono::steady_clock::now()};
+         std::chrono::steady_clock::now(), 0, 0};
     return tok;
   }
   g_waiters_dropped++;
@@ -107,6 +108,30 @@ uint64_t diag_wait_begin_multi(const char* what, const uint64_t* handles,
     break;
   }
   return tok;
+}
+void diag_wait_set_owner(uint64_t token, uint32_t owner_tid,
+                         uint64_t owner_ret) {
+  std::lock_guard<std::mutex> g(g_wait_m);
+  for (auto& w : g_waiters)
+    if (w.used && w.tok == token) {
+      w.owner_tid = owner_tid; w.owner_ret = owner_ret; return;
+    }
+}
+bool diag_guest_waiting_infinite(uint32_t guest_tid, uint64_t min_age_ms) {
+  if (!guest_tid) return false;
+  auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> g(g_wait_m);
+  for (auto& w : g_waiters) {
+    if (!w.used || w.guest_tid != guest_tid ||
+        w.timeout_ms != 0xffffffffu) continue;
+    if (!std::strcmp(w.what, "GetMessageW") ||
+        !std::strcmp(w.what, "WaitMessage") ||
+        !std::strcmp(w.what, "SleepINFINITE")) continue;
+    auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - w.since).count();
+    if (age >= (long long)min_age_ms) return true;
+  }
+  return false;
 }
 size_t diag_waiter_count() {
   std::lock_guard<std::mutex> g(g_wait_m);
@@ -578,12 +603,14 @@ void diag_start_heartbeat() {
               std::chrono::steady_clock::now() - w.since).count();
           std::fprintf(stderr,
               "checkpoint heartbeat waiter what=%s handle=0x%llx handles=%s timeout=%u "
-              "age=%llds dispatch_at_wait=%llu ret=0x%llx guest_tid=%u\n",
+              "age=%llds dispatch_at_wait=%llu ret=0x%llx guest_tid=%u "
+              "owner_tid=%u owner_ret=0x%llx\n",
               w.what,
               (unsigned long long)w.handle,
               w.handles[0] ? w.handles : "-", w.timeout_ms,
               (long long)age, (unsigned long long)w.dispatch,
-              (unsigned long long)w.ret, w.guest_tid);
+              (unsigned long long)w.ret, w.guest_tid, w.owner_tid,
+              (unsigned long long)w.owner_ret);
         }
         for (auto& e : g_inflight) {
           if (!e.used) continue;

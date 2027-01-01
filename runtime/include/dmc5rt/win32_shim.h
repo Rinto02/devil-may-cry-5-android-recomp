@@ -47,4 +47,5 @@ void unregister_waitable_handle(uint64_t handle);
 int poll_wait_handles(const uint64_t* handles, uint32_t count,
                       bool wait_all);
 uint32_t guest_current_tid();
+void guest_set_current_tid(uint32_t tid);  // thread body + host tests
 }  // namespace dmc5rt

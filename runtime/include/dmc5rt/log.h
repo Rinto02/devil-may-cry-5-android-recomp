@@ -25,6 +25,15 @@ uint64_t diag_wait_begin_multi(const char* what, const uint64_t* handles,
                                size_t count, uint32_t timeout_ms,
                                uint64_t ret_addr = 0);
 void diag_wait_end(uint64_t token, const char* result);
+// CS waiter forensics (presents=7986 freeze): heartbeat named the
+// blocked threads but never the CS owner, so the deadlock cycle
+// was invisible. Attach owner identity to the waiter entry.
+void diag_wait_set_owner(uint64_t token, uint32_t owner_tid,
+                         uint64_t owner_ret);
+// True when guest_tid is parked in an INFINITE shim wait (message
+// loops excluded: holding a CS across GetMessageW can be legit)
+// for at least min_age_ms. CS deadlock recovery gate.
+bool diag_guest_waiting_infinite(uint32_t guest_tid, uint64_t min_age_ms);
 // In-flight host-call registry: bridge_com logs only after the host
 // call returns, so a thread stuck inside DXVK (shader compile /
 // Vulkan fence) was invisible in heartbeat (2026-12-28 presents
