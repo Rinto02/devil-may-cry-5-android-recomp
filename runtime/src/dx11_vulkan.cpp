@@ -2982,14 +2982,23 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   // ExecuteCommandList bump a generation, no 160-loop.
   if (kind == kContext && (slot == 110 || slot == 56)) {
     dedupe_cur_gen++;
-  } else if (!resource_bind && kind == kContext && slot >= 7 && slot <= 70 &&
-             slot != 17 && slot != 42 && slot != 43 &&
-             slot != 12 && slot != 13 && slot != 19 && slot != 20 &&
-             slot != 26 && slot != 27 && slot != 38 && slot != 39 &&
-             slot != 40 && slot != 44 && slot != 45 && slot != 46 &&
-             slot != 47 && slot != 48 && slot != 49 && slot != 50 &&
-             slot != 51 && slot != 52 && slot != 53 && slot != 54 &&
-             slot != 55) {
+  } else if (!resource_bind && kind == kContext &&
+             // WHITELIST only (2027-01-01 video black again after
+             // cf1ad79, FPS13.9 GPU87 draw429): generation dedupe
+             // surviving resource binds exposed the old blacklist
+             // deduping DrawInstanced(21)/Map(14)/Unmap(15)/End(28)/
+             // Resolve(57)/Execute(58) -- identical args skipped =
+             // missing draws/video black. Before cf1ad79 every
+             // resource bind wiped the cache so those never hit.
+             // Only pure state setters dedupe: CB 7/16/22/62/66/71,
+             // shader 9/11/23/60/64/69, sampler 10/26/32/61/65/70,
+             // blend/depth/raster/topology 35/36/43/24.
+             (slot == 7 || slot == 9 || slot == 10 || slot == 11 ||
+              slot == 16 || slot == 22 || slot == 23 || slot == 24 ||
+              slot == 26 || slot == 32 || slot == 35 || slot == 36 ||
+              slot == 43 || slot == 60 || slot == 61 || slot == 62 ||
+              slot == 64 || slot == 65 || slot == 66 || slot == 69 ||
+              slot == 70 || slot == 71)) {
     uint64_t h = 1469598103934665603ull ^ self;
     auto mix = [&](uint64_t v) {
       h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
