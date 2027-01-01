@@ -912,6 +912,32 @@ uint64_t wrap_host(GuestCtx& c, Kind kind, void* host,
 // unregistered, or garbage-field guest objects.
 void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
   if (!obj || !guest_range(c, obj, 240)) return nullptr;
+  // Fast path (2026-12-31: 10k ctx calls/frame, every array
+  // element took shared_lock + unordered_set + 2 page probes).
+  // Thread-local direct-mapped cache of fully-validated
+  // obj->host; hit still re-checks kind/refs and the host
+  // field, so a released/reused wrapper (refs=0, kind
+  // dead, or different host) misses and revalidates fully.
+  // Freeze batch 2027-01-01 (Nero presents5760 fps16.7
+  // frame59.9 bridge10.0 com13417/frame draw2302/frame):
+  // cache check ran AFTER guest_span_ok = VMA recent-list
+  // scan per element. Wrappers are never freed (Release only
+  // marks kDead), so a cached obj page stays mapped: check
+  // cache first, direct field reads, no span probe on hit.
+  struct VCache { uint64_t obj = 0; void* host = nullptr; };
+  static thread_local VCache vcache[256];
+  VCache& vc = vcache[(obj >> 4) & 255];
+  if (vc.obj == obj && vc.host) {
+    const uint8_t* cop = guest_ptr(c, obj);
+    uint32_t ckind, crefs; void* chost = nullptr;
+    std::memcpy(&crefs, cop + 8, 4);
+    std::memcpy(&ckind, cop + 12, 4);
+    std::memcpy(&chost, cop + kHostPtrOff, 8);
+    if (ckind != kDead && ckind <= kOutput && crefs &&
+        crefs <= 1000000u && chost == vc.host)
+      return vc.host;
+    vc.obj = 0; vc.host = nullptr;  // stale: full revalidate
+  }
   // Garbage hot path (2026-12-31 fps13.1 frame76 bridge17.7,
   // com11861/frame): field32 x2 + host_ptr_of = 3 guest_read =
   // 6 page probes per array element before the cache check.
@@ -924,19 +950,8 @@ void* validated_host_ptr(GuestCtx& c, uint64_t obj) {
   std::memcpy(&kind, op + 12, 4);
   if (kind == kDead || kind > kOutput || !refs || refs > 1000000u)
     return nullptr;
-  // Fast path (2026-12-31: 10k ctx calls/frame, every array
-  // element took shared_lock + unordered_set + 2 page probes).
-  // Thread-local direct-mapped cache of fully-validated
-  // obj->host; hit still re-checks kind/refs above and the host
-  // field below, so a released/reused wrapper (refs=0, kind
-  // dead, or different host) misses and revalidates fully.
-  struct VCache { uint64_t obj = 0; void* host = nullptr; };
-  static thread_local VCache vcache[256];
-  VCache& vc = vcache[(obj >> 4) & 255];
   void* host_field = nullptr;
   std::memcpy(&host_field, op + kHostPtrOff, 8);
-  if (vc.obj == obj && vc.host && host_field == vc.host)
-    return vc.host;
   uint64_t vt = 0, slot0 = 0, slot2 = 0;
   if (!guest_read(c, obj, vt) || !vt || !guest_range(c, vt, 24) ||
       !guest_read(c, vt, slot0) || !guest_read(c, vt + 16, slot2) ||
@@ -1546,7 +1561,14 @@ uint64_t guest_arg(GuestCtx& c, int i) {
   if (i == 1) return c.gpr[8];
   if (i == 2) return c.gpr[9];
   uint64_t v = 0;
-  guest_read(c, c.gpr[RSP] + 0x28 + (uint64_t)(i - 3) * 8, v);
+  // Freeze batch 2027-01-01: guest_read = VMA probe per stack
+  // arg, 13k ctx calls/frame. Guest RSP stack is mapped by
+  // construction in identity mode; direct read.
+  if (c.identity_mem)
+    std::memcpy(&v, guest_ptr(c, c.gpr[RSP] + 0x28 +
+                                   (uint64_t)(i - 3) * 8), 8);
+  else
+    guest_read(c, c.gpr[RSP] + 0x28 + (uint64_t)(i - 3) * 8, v);
   return v;
 }
 // Fullscreen/resize transitions are window-message producers on
@@ -2679,6 +2701,81 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   uint64_t ga[11] = {}, ha[11] = {};
   int argc = args_len;
   for (int i = 0; i < argc && i < 11; i++) ga[i] = guest_arg(c, i);
+  // Early setter dedupe (freeze batch 2027-01-01, Nero
+  // presents5760 fps16.7 frame59.9 bridge10.0 com13417/frame
+  // draw2302/frame, setter_dedupe skipped ~1666/frame):
+  // dedupe check ran AFTER arg translation, so every skipped
+  // setter still paid validated_host_ptr per array element.
+  // Hash GUEST args before translation; wrappers are never
+  // freed, so guest identity == host identity. WHITELIST
+  // only, pure state setters (CB/shader/sampler/blend/depth/
+  // raster/topology): resource binds NEVER dedupe (hazard
+  // auto-unbind, Nero black 2026-12-31), action calls
+  // (Draw/Dispatch/Map/End/Resolve/Execute) NEVER dedupe
+  // (video black cf1ad79). ClearState/Execute bump generation.
+  {
+    static std::atomic<uint64_t> dedupe_skipped{0}, dedupe_seen{0};
+    static uint64_t dedupe_hash[160] = {};
+    static uint64_t dedupe_self[160] = {};
+    static uint64_t dedupe_gen[160] = {};
+    static uint64_t dedupe_cur_gen = 1;
+    if (kind == kContext && (slot == 110 || slot == 56)) {
+      dedupe_cur_gen++;
+    } else if (kind == kContext &&
+               (slot == 7 || slot == 9 || slot == 10 || slot == 11 ||
+                slot == 16 || slot == 22 || slot == 23 || slot == 24 ||
+                slot == 26 || slot == 32 || slot == 35 || slot == 36 ||
+                slot == 43 || slot == 60 || slot == 61 || slot == 62 ||
+                slot == 64 || slot == 65 || slot == 66 || slot == 69 ||
+                slot == 70 || slot == 71)) {
+      uint64_t h = 1469598103934665603ull ^ self;
+      auto mix = [&](uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      };
+      bool ok = true;
+      for (int i = 0; i < argc && ok; i++) {
+        if (args[i] == 'a' || args[i] == 'b') {
+          int ac = args[i] == 'a' ? sig.array_count : sig.array2_count;
+          uint32_t count = ac >= 0 ? (uint32_t)ga[ac] : 0;
+          if (count > 128) { ok = false; break; }
+          mix(count);
+          const uint8_t* arrp = nullptr;
+          if (ga[i] && count &&
+              (!c.identity_mem ||
+               guest_span_ok(c, ga[i], count * 8ull, false)))
+            arrp = guest_ptr(c, ga[i]);
+          else if (ga[i] && count) { ok = false; break; }
+          for (uint32_t j = 0; j < count; j++) {
+            uint64_t gobj = 0;
+            if (arrp) std::memcpy(&gobj, arrp + j * 8, 8);
+            else if (ga[i]) guest_read(c, ga[i] + j * 8, gobj);
+            mix(gobj);
+          }
+        } else if (args[i] != 'p' && args[i] != 'r') {
+          mix(ga[i]);
+        } else {
+          ok = false;  // pointer-data arg: never dedupe
+        }
+      }
+      if (ok && h) {
+        dedupe_seen.fetch_add(1, std::memory_order_relaxed);
+        if (dedupe_gen[slot] == dedupe_cur_gen &&
+            dedupe_hash[slot] == h && dedupe_self[slot] == self) {
+          uint64_t n = dedupe_skipped.fetch_add(1) + 1;
+          if (n == 1 || n % 100000 == 0)
+            std::fprintf(stderr,
+                "checkpoint setter_dedupe skipped=%llu seen=%llu "
+                "slot=%d name=%s early=1\n",
+                (unsigned long long)n,
+                (unsigned long long)dedupe_seen.load(), slot,
+                com_slot_name(kind, slot));
+          c.gpr[RAX] = 0; return true;  // state already set
+        }
+        dedupe_hash[slot] = h; dedupe_self[slot] = self;
+        dedupe_gen[slot] = dedupe_cur_gen;
+      }
+    }
+  }
   // CreateQuery/Predicate/Counter/CreateQuery1: desc is
   // {Query/Counter enum, MiscFlags} (8B), out is ppQuery (may be
   // null = validate only). Read+validate desc before the host call
@@ -2991,93 +3088,8 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         g_host_window.load());
     g_bb_pixel_samples.store(0);  // prove bb content post-resume
   }
-  // Redundant state-setter dedupe (2026-12-30 run_3_gpi8: menu
-  // animation fps=11.2 frame=89ms bridge=23ms com_calls=13587/
-  // frame, top PSSetShaderResources/CSSetUAV/CSSetShaderResources
-  // ~5000/frame). D3D11 state persists on the context, so setting
-  // the identical shader/resource/UAV array again is a semantic
-  // no-op; skip forwarding it to DXVK. Cache is last-value per
-  // slot (A-B-A forwards), cleared by ClearState/ExecuteCommandList.
-  // Pointer-data setters (IASetVertexBuffers strides, viewports,
-  // scissors) excluded: same pointer, changed contents.
-  static std::atomic<uint64_t> dedupe_skipped{0}, dedupe_seen{0};
-  static uint64_t dedupe_hash[160] = {};
-  static uint64_t dedupe_self[160] = {};
-  static uint64_t dedupe_gen[160] = {};
-  static uint64_t dedupe_cur_gen = 1;
-  // Resource-bind slots are NEVER deduped and invalidate the
-  // cache (2026-12-31 Turnip Nero black, presents9240 draw851250
-  // bb max_rgb=12): D3D11 hazard rules auto-unbind a resource
-  // bound as RTV when it is bound as SRV/UAV and vice versa, so
-  // re-setting the identical OMSetRenderTargets/PSSetShader-
-  // Resources/CSSetUAV array is NOT a no-op -- skipping it left
-  // no RT/SRV bound and the animation composited black. Only
-  // shader/CB/sampler/state setters (no hazard unbind) dedupe.
-  const bool resource_bind = kind == kContext &&
-      (slot == 8 || slot == 25 || slot == 31 || slot == 33 ||
-       slot == 34 || slot == 37 || slot == 59 || slot == 63 ||
-       slot == 67 || slot == 68);
-  // Garbage (2026-12-31): resource_bind cleared all 160 entries
-  // on EVERY bind (~5k/frame) and killed shader/CB/sampler
-  // dedupe entirely (setter_dedupe skipped=0 in log) -- hazard
-  // unbind only affects resource slots, which are never
-  // deduped; shader/CB/sampler/state stay bound. ClearState /
-  // ExecuteCommandList bump a generation, no 160-loop.
-  if (kind == kContext && (slot == 110 || slot == 56)) {
-    dedupe_cur_gen++;
-  } else if (!resource_bind && kind == kContext &&
-             // WHITELIST only (2027-01-01 video black again after
-             // cf1ad79, FPS13.9 GPU87 draw429): generation dedupe
-             // surviving resource binds exposed the old blacklist
-             // deduping DrawInstanced(21)/Map(14)/Unmap(15)/End(28)/
-             // Resolve(57)/Execute(58) -- identical args skipped =
-             // missing draws/video black. Before cf1ad79 every
-             // resource bind wiped the cache so those never hit.
-             // Only pure state setters dedupe: CB 7/16/22/62/66/71,
-             // shader 9/11/23/60/64/69, sampler 10/26/32/61/65/70,
-             // blend/depth/raster/topology 35/36/43/24.
-             (slot == 7 || slot == 9 || slot == 10 || slot == 11 ||
-              slot == 16 || slot == 22 || slot == 23 || slot == 24 ||
-              slot == 26 || slot == 32 || slot == 35 || slot == 36 ||
-              slot == 43 || slot == 60 || slot == 61 || slot == 62 ||
-              slot == 64 || slot == 65 || slot == 66 || slot == 69 ||
-              slot == 70 || slot == 71)) {
-    uint64_t h = 1469598103934665603ull ^ self;
-    auto mix = [&](uint64_t v) {
-      h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-    };
-    for (int i = 0; i < argc; i++) {
-      if (args[i] == 'a' || args[i] == 'b') {
-        int ac = args[i] == 'a' ? sig.array_count : sig.array2_count;
-        uint32_t count = ac >= 0 ? (uint32_t)ga[ac] : 0;
-        mix(count);
-        void** arr = (void**)(uintptr_t)ha[i];
-        for (uint32_t j = 0; j < count && arr; j++)
-          mix((uint64_t)(uintptr_t)arr[j]);
-      } else if (args[i] != 'p' && args[i] != 'r') {
-        mix(ha[i]);
-      } else {
-        h = 0; break;  // pointer-data arg: never dedupe
-      }
-    }
-    if (h) {
-      dedupe_seen.fetch_add(1, std::memory_order_relaxed);
-      if (dedupe_gen[slot] == dedupe_cur_gen &&
-          dedupe_hash[slot] == h && dedupe_self[slot] == self) {
-        uint64_t n = dedupe_skipped.fetch_add(1) + 1;
-        if (n == 1 || n % 100000 == 0)
-          std::fprintf(stderr,
-              "checkpoint setter_dedupe skipped=%llu seen=%llu "
-              "slot=%d name=%s\n",
-              (unsigned long long)n,
-              (unsigned long long)dedupe_seen.load(), slot,
-              com_slot_name(kind, slot));
-        c.gpr[RAX] = 0; return true;  // void setter, state already set
-      }
-      dedupe_hash[slot] = h; dedupe_self[slot] = self;
-      dedupe_gen[slot] = dedupe_cur_gen;
-    }
-  }
+  // Setter dedupe moved before arg translation (early=1 log,
+  // freeze batch 2027-01-01); whitelist/resource-bind rules there.
   // Inflight registry took 2 mutex + 64-scan per bridge call;
   // only Present (GPU wait) needs stuck-call naming.
   uint64_t inflight = is_present
