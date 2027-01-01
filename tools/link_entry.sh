@@ -210,7 +210,7 @@ _rt_objs=""; _rt_pending=""
 for _f in $_rt_srcs; do
   _o="$RT_OBJ/$(basename "$_f").o"; _rt_objs="$_rt_objs $_o"
   # A changed runtime header must rebuild too, not only the source file.
-  if [ ! -f "$_o" ] || [ "$_f" -nt "$_o" ] || [ ! -f "$_o.o3" ] \
+  if [ ! -f "$_o" ] || [ "$_f" -nt "$_o" ] || [ ! -f "$_o.o3" ] || [ ! -f "$_o.size1" ] \
      || [ -n "$(find "$ROOT/runtime/include" -name '*.h' -newer "$_o")" ]; then
     _rt_pending="$_rt_pending $_f"
   fi
@@ -220,7 +220,7 @@ if [ -n "$_rt_pending" ]; then
   printf '%s\n' $_rt_pending | xargs -P "${WORKERS:-8}" -I{} sh -c '
     o="$1/$(basename "$2").o"
     case "$2" in *.c) cc="${CC:-clang}"; std="-std=c11";; *) cc="${CXX:-c++}"; std="-std=c++17";; esac
-    "$cc" -c -fPIC -O3 -g0 -w $std -I"$3/runtime/include" "$2" -o "$o" && touch "$o.o3"
+    "$cc" -c -fPIC -O3 -g0 -w -ffunction-sections -fdata-sections -fno-ident $std -I"$3/runtime/include" "$2" -o "$o" && touch "$o.o3" "$o.size1"
   ' _ "$RT_OBJ" {} "$ROOT" || { echo "FAIL: rt_compile (see compiler errors above); not linking stale/missing runtime objects"; exit 1; }
 fi
 # Device 2026-12-27 regression: an absent/empty extra.stamp made the
@@ -240,7 +240,11 @@ else
 fi
 for _try in "$@"; do
   # shellcheck disable=SC2086
-  if "$CXX" -shared -fPIC -O3 -g0 -w -std=c++17 \
+  # Size flags first (packed relocs/ICF/gnu-hash/gc, see
+  # build_app_lib.sh); plain link is the fallback candidate.
+  for _size in "-Wl,--pack-dyn-relocs=android -Wl,--icf=all -Wl,--hash-style=gnu -Wl,-z,noseparate-code -Wl,--gc-sections" ""; do
+  # shellcheck disable=SC2086
+  if "$CXX" -shared -fPIC -O3 -g0 -w -std=c++17 $_size \
        $OBJS $_rt_objs \
        -o "$OUT/libdmc5gen.so" -lm -ldl $_try > "$LOG/link.log" 2>&1; then
     # Link success is not enough: reject a lib that still needs
@@ -248,12 +252,13 @@ for _try in "$@"; do
     if nm -D -u "$OUT/libdmc5gen.so" 2>/dev/null | grep -q __android_log_print \
        && ! readelf -d "$OUT/libdmc5gen.so" 2>/dev/null | grep -q 'liblog\.so'; then
       echo "checkpoint link_reject extra='${_try:-none}' reason=android_log_unbound"
-      continue
+      continue 2
     fi
     LINK_RC=0; USED_EXTRA="$_try"
     echo "${_try:-none}" > "$LOG/extra.stamp"
-    echo "link extra libs: ${_try:-none}"; break
+    echo "link extra libs: ${_try:-none} size_flags=${_size:-none} size_bytes=$(stat -c%s "$OUT/libdmc5gen.so" 2>/dev/null || echo unknown)"; break 2
   fi
+  done
 done
 echo "link rc=$LINK_RC $([ $LINK_RC -eq 0 ] && echo OK || echo FAIL) lib=$OUT/libdmc5gen.so"
 if [ $LINK_RC -ne 0 ]; then

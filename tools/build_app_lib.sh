@@ -125,7 +125,7 @@ for f in $srcs; do
   o="$WORK/$(basename "$f").o"; rt_objs+=("$o")
   case "$f" in *.c) comp=$CC; std=-std=c11;; *) comp=$CXX; std=-std=c++17;; esac
   echo "app_lib: compile $(basename "$f") opt=-O3"
-  "$comp" -c -fPIC -O3 -g0 -w $std -I"$ROOT/runtime/include" $defs "$f" -o "$o"
+  "$comp" -c -fPIC -O3 -g0 -w -ffunction-sections -fdata-sections -fno-ident $std -I"$ROOT/runtime/include" $defs "$f" -o "$o"
 done
 [ "$TEST" = 1 ] && objs=()
 
@@ -134,11 +134,23 @@ LIBS="-lm -ldl"
 [ -n "${PREFIX:-}" ] && LIBS="-llog $LIBS"
 # -Wl,-s drops .symtab/debug only (size); .dynsym stays, so dlsym of L_*
 # symbols and dmc5_app_run still works.
-linked=0
-for extra in "-latomic" ""; do
-  if "$CXX" -shared -fPIC -Wl,-Bsymbolic -Wl,-z,defs -Wl,-s ${objs[@]+"${objs[@]}"} "${rt_objs[@]}" \
-       -o "$WORK/$NAME" $LIBS -lpthread $extra 2>"$WORK/link.log"; then linked=1; break; fi
+# Size link flags (2027-01-01, lib 950MB): packed Android relocs,
+# ICF-fold identical lifted functions (needs -ffunction-sections
+# objects; no-op on old objects), gnu hash only, no separate-code
+# padding, gc dead runtime sections. L_* exports are gc roots, so
+# dlsym dispatch targets stay. GNU ld rejects lld flags, so probe
+# by trying size flags first and falling back to the plain link.
+linked=0; size_flags_used=""
+for size_flags in "-Wl,--pack-dyn-relocs=android -Wl,--icf=all -Wl,--hash-style=gnu -Wl,-z,noseparate-code -Wl,--gc-sections" ""; do
+  for extra in "-latomic" ""; do
+    # shellcheck disable=SC2086
+    if "$CXX" -shared -fPIC -Wl,-Bsymbolic -Wl,-z,defs -Wl,-s $size_flags ${objs[@]+"${objs[@]}"} "${rt_objs[@]}" \
+         -o "$WORK/$NAME" $LIBS -lpthread $extra 2>"$WORK/link.log"; then
+      linked=1; size_flags_used="$size_flags"; break 2
+    fi
+  done
 done
+echo "app_lib: size_flags=${size_flags_used:-none} size_bytes=$(stat -c%s "$WORK/$NAME" 2>/dev/null || echo unknown)"
 [ "$linked" = 1 ] || { echo "FAIL: link"; tail -20 "$WORK/link.log"; exit 1; }
 cp "$WORK/$NAME" "$DEST/$NAME"
 if [ -n "${PREFIX:-}" ] && [ -f "$PREFIX/lib/libc++_shared.so" ]; then
