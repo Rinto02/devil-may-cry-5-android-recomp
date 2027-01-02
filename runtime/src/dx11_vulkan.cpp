@@ -380,17 +380,7 @@ constexpr int kSlots = 160;
 
 uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
   if (!size) return 0;
-  if (c.identity_mem) {  // guest VA == host VA: host heap is guest heap
-    void* p = std::calloc(1, (size_t)size + 256);  // zero slack: field/slot over-read stays in-object
-    return guest_untag((uint64_t)(uintptr_t)p);
-  }
-  if (!c.mem) return 0;
-  if (!c.bump) c.bump = 0x100000;
-  uint64_t at = (c.bump + 15) & ~15ull;
-  if (size > c.mem_size || at > c.mem_size - size) return 0;
-  std::memset(c.mem + at, 0, (size_t)size);
-  c.bump = at + size;
-  return at;
+  return guest_alloc(c, (size_t)size);
 }
 uint32_t field32(GuestCtx& c, uint64_t obj, uint64_t off) {
   uint32_t v = 0; guest_read(c, obj + off, v); return v;
@@ -2472,6 +2462,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     if (!gr) {
       guest_write(c, self + kHostPtrOff, (uint64_t)0);
       set_field32(c, self, 12, kDead);
+      guest_free(c, self);
       std::unique_lock<std::shared_mutex> lk(g_wrap_m);
       g_wrapper_objs.erase(self);
       for (auto it = g_wrappers.begin(); it != g_wrappers.end();) {
@@ -3803,7 +3794,10 @@ void com_dispatch_inner(GuestCtx& c, int slot, uint32_t kind_in = 0xffffffffu) {
     uint32_t r = field32(c, self, 8);
     r = r ? r - 1 : 0;
     set_field32(c, self, 8, r);
-    if (!r) set_field32(c, self, 12, kDead);
+    if (!r) {
+      set_field32(c, self, 12, kDead);
+      guest_free(c, self);
+    }
     c.gpr[RAX] = r; return;
   }
   uint64_t device = 0; guest_read(c, self + 16, device);

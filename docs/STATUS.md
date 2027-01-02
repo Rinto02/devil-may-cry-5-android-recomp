@@ -72,6 +72,10 @@ game itself, presents=5040, shader=3650, draw=44145, custom Turnip.*
    (`docs/APP-LIB.md`) and loaded by the app.
 4. Save load round-trip, DLC detection from the owner's files,
    lifecycle/background survival.
+5. Host-side guest heap reuse is implemented to prevent freed
+   allocations growing the process indefinitely. It is not
+   phone-proven; rebuild `libdmc5game.so`, run a gameplay session,
+   and compare RSS plus crash/freeze recovery logs before D7.
 
 ## Next steps, in order
 

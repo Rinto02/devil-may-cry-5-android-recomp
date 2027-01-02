@@ -55,17 +55,7 @@ uint64_t stack_arg(GuestCtx& c, int idx) {
 }
 uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
   if (!size) return 0;
-  if (c.identity_mem) {  // guest VA == host VA: host heap is guest heap
-    void* p = std::calloc(1, (size_t)size + 256);  // zero slack: field/slot over-read stays in-object
-    return guest_untag((uint64_t)(uintptr_t)p);
-  }
-  if (!c.mem) return 0;
-  if (!c.bump) c.bump = 0x100000;
-  uint64_t at = (c.bump + 15) & ~15ull;
-  if (size > c.mem_size || at > c.mem_size - size) return 0;
-  std::memset(c.mem + at, 0, (size_t)size);
-  c.bump = at + size;
-  return at;
+  return guest_alloc(c, (size_t)size);
 }
 // Buffer for bulk IO: range + first/last page actually mapped in
 // identity mode, so fread/ReadFile into a bad guest buffer fails
@@ -248,7 +238,7 @@ uint64_t heap_alloc(GuestCtx& c, uint64_t size, bool zero) {
   // overwriting with a pattern only manufactured crashes. Null
   // fields are what guest null-checks expect. (2026-12-30)
   (void)zero;
-  if (size) std::memset(c.mem + at + 16, 0, (size_t)size);
+  if (size) std::memset(guest_ptr(c, at + 16), 0, (size_t)size);
   return at + 16;
 }
 bool heap_size(GuestCtx& c, uint64_t ptr, uint64_t& size) {
@@ -264,15 +254,20 @@ void s_calloc(GuestCtx& c) {
 }
 void s_realloc(GuestCtx& c) {
   if (!c.gpr[RCX]) { c.gpr[RAX] = heap_alloc(c, c.gpr[RDX], false); return; }
-  if (!c.gpr[RDX]) { c.gpr[RAX] = 0; return; }  // realloc(p,0) frees
+  if (!c.gpr[RDX]) { guest_free(c, c.gpr[RCX] - 16); c.gpr[RAX] = 0; return; }
   uint64_t old = 0;
   if (!heap_size(c, c.gpr[RCX], old)) { c.gpr[RAX] = 0; return; }
   uint64_t np = heap_alloc(c, c.gpr[RDX], false);
-  if (np) std::memcpy(c.mem + np, c.mem + c.gpr[RCX],
+  if (np) std::memcpy(guest_ptr(c, np), guest_ptr(c, c.gpr[RCX]),
                       (size_t)std::min(old, c.gpr[RDX]));
+  if (np) guest_free(c, c.gpr[RCX] - 16);
   c.gpr[RAX] = np;
 }
-void s_free(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_free(GuestCtx& c) {
+  uint64_t ptr = c.gpr[RCX];
+  if (ptr >= 16) guest_free(c, ptr - 16);
+  c.gpr[RAX] = 0;
+}
 static int g_new_mode = 0;
 void s_set_new_mode(GuestCtx& c) {
   int prev = g_new_mode;
@@ -282,12 +277,22 @@ void s_set_new_mode(GuestCtx& c) {
 void s_local_alloc(GuestCtx& c) {  // (flags, bytes); LMEM_ZEROINIT=0x40
   c.gpr[RAX] = heap_alloc(c, c.gpr[RDX], (c.gpr[RCX] & 0x40) != 0);
 }
-void s_local_free(GuestCtx& c) {  // returns NULL on success
+void s_local_free(GuestCtx& c) {
+  uint64_t ptr = c.gpr[RCX];
   uint64_t sz = 0;
-  c.gpr[RAX] = (!c.gpr[RCX] || heap_size(c, c.gpr[RCX], sz)) ? 0 : c.gpr[RCX];
+  if (ptr && heap_size(c, ptr, sz)) {
+    guest_free(c, ptr - 16);
+    c.gpr[RAX] = 0;
+  } else {
+    c.gpr[RAX] = ptr;
+  }
 }
 void s_co_task_mem_alloc(GuestCtx& c) { c.gpr[RAX] = heap_alloc(c, c.gpr[RCX], false); }
-void s_co_task_mem_free(GuestCtx& c) { c.gpr[RAX] = 0; }
+void s_co_task_mem_free(GuestCtx& c) {
+  uint64_t ptr = c.gpr[RCX];
+  if (ptr >= 16) guest_free(c, ptr - 16);
+  c.gpr[RAX] = 0;
+}
 
 // ---- CRT math (xmm0/xmm1 in, xmm0 out; host libm semantics) ----
 template <double (*F)(double)> void math1(GuestCtx& c) { set_xmm0_double(c, F(xmm0_double(c))); }

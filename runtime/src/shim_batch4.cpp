@@ -49,15 +49,7 @@ uint64_t sarg(GuestCtx& c, int i) {
 }
 uint64_t alloc_g(GuestCtx& c, uint64_t n) {
   if (!n) return 0;
-  if (c.identity_mem) {  // guest VA == host VA (device)
-    void* p = std::calloc(1, (size_t)n + 256);  // zero slack
-    return guest_untag((uint64_t)(uintptr_t)p);
-  }
-  if (!c.mem) return 0;
-  if (!c.bump) c.bump = 0x100000;
-  uint64_t at = (c.bump + 15) & ~15ull;
-  if (n > c.mem_size || at > c.mem_size - n) return 0;
-  std::memset(guest_ptr(c, at), 0, (size_t)n); c.bump = at + n; return at;
+  return guest_alloc(c, (size_t)n);
 }
 std::string rn(GuestCtx& c, uint64_t at, size_t mx = 4096) {
   std::string s;

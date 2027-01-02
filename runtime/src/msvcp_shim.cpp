@@ -45,17 +45,7 @@ Ios& ios(uint64_t self) {
 }
 uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
   if (!size) return 0;
-  if (c.identity_mem) {  // guest VA == host VA: host heap is guest heap
-    void* p = std::calloc(1, (size_t)size + 256);  // zero slack: field/slot over-read stays in-object
-    return guest_untag((uint64_t)(uintptr_t)p);
-  }
-  if (!c.mem) return 0;
-  if (!c.bump) c.bump = 0x100000;
-  uint64_t at = (c.bump + 15) & ~15ull;
-  if (size > c.mem_size || at > c.mem_size - size) return 0;
-  std::memset(guest_ptr(c, at), 0, (size_t)size);
-  c.bump = at + size;
-  return at;
+  return guest_alloc(c, (size_t)size);
 }
 
 // --- guest-visible object layout (MSVC x64) ---

@@ -53,17 +53,7 @@ constexpr uint32_t kErrTimeout = 1460;
 // Bump-allocate zeroed guest memory (shared heap with VirtualAlloc).
 uint64_t alloc_guest(GuestCtx& c, uint64_t size) {
   if (!size) return 0;
-  if (c.identity_mem) {  // guest VA == host VA: host heap is guest heap
-    void* p = std::calloc(1, (size_t)size + 256);  // zero slack: field/slot over-read stays in-object
-    return guest_untag((uint64_t)(uintptr_t)p);
-  }
-  if (!c.mem) return 0;
-  if (!c.bump) c.bump = 0x100000;  // keep low guest addrs null-ish
-  uint64_t at = (c.bump + 15) & ~15ull;
-  if (at < c.bump || size > c.mem_size || at > c.mem_size - size) return 0;
-  std::memset(c.mem + at, 0, (size_t)size);
-  c.bump = at + size;
-  return at;
+  return guest_alloc(c, (size_t)size);
 }
 // Guest errno cell: one stable address per guest memory (errno identity).
 uint64_t errno_slot(GuestCtx& c) {
@@ -265,6 +255,28 @@ static void s_valloc(GuestCtx& c) {  // (addr,size,type,protect)
         r.committed = true; r.protect = protect; c.gpr[RAX] = page; return;
       }
     set_last_error(kErrInvalidParameter); c.gpr[RAX] = 0; return;
+  }
+  {
+    // Reuse released VirtualAlloc regions before mapping a fresh
+    // bionic VA range. MADV_DONTNEED/VirtualFree left the region
+    // mapped only for teardown-race safety; the OS pages can be
+    // restored and the guest region returned immediately.
+    std::lock_guard<std::mutex> g(vregions_m());
+    for (auto& r : vregions()) {
+      if (!r.released || r.size < size) continue;
+      if (addr && (r.base & ~0xffffull) != (addr & ~0xffffull)) continue;
+      int prot = host_prot(protect);
+      if (mprotect((void*)(uintptr_t)r.base, (size_t)r.size, prot))
+        continue;
+      madvise((void*)(uintptr_t)r.base, (size_t)r.size, MADV_NORMAL);
+      std::memset((void*)(uintptr_t)r.base, 0, (size_t)size);
+      r.size = size;
+      r.protect = protect;
+      r.committed = commit;
+      r.released = false;
+      c.gpr[RAX] = r.base;
+      return;
+    }
   }
   int prot = host_prot(protect);  // reserve stays RW-mapped (above)
   void* hint = addr ? (void*)(uintptr_t)(addr & ~0xffffull) : nullptr;
@@ -1361,15 +1373,8 @@ static void s_heap_alloc(GuestCtx& c) {  // (heap, flags, size)
   c.gpr[RAX] = p;
 }
 static void s_heap_free(GuestCtx& c) {  // (heap, flags, ptr)
-  // Quarantine (see VirtualFree): large calloc is mmap-backed, so
-  // std::free unmaps and a racing teardown field read faults
-  // (rip=0x1424cf394 [r13+0x3da0]). Never return guest heap to OS;
-  // CRT free() already no-ops for the same reason.
   uint64_t p = c.gpr[8];
-  if (p && c.identity_mem) {
-    std::lock_guard<std::mutex> g(heap_ptrs_m());
-    if (heap_ptrs().erase(p)) quarantine_log(0);
-  }
+  if (p) guest_free(c, p);
   c.gpr[RAX] = 1;
 }
 

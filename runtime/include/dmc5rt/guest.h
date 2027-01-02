@@ -26,6 +26,11 @@ struct GuestCtx {
 enum : int { RAX=0, RCX=1, RDX=2, RBX=3, RSP=4, RBP=5, RSI=6, RDI=7 };
 bool guest_init(GuestCtx& ctx, size_t bytes);
 void guest_shutdown(GuestCtx& ctx);
+// Identity-mode guest allocation cache. Freed blocks remain mapped (required
+// by teardown races), but are reused by later allocations instead of growing
+// the process until OOM. Flat guest-memory mode uses the existing bump heap.
+uint64_t guest_alloc(GuestCtx& ctx, size_t bytes);
+bool guest_free(GuestCtx& ctx, uint64_t guest_ptr);
 // Bounds-checked guest memory access (generated code helpers).
 inline bool guest_range(const GuestCtx& c, uint64_t a, size_t n) {
   // Identity mode: guest VA == host VA, including Android tagged heap
@@ -116,7 +121,8 @@ inline bool guest_page_probe(uint64_t a, bool writable) {
           v = (v << 4) | (uint64_t)(*p <= '9' ? *p - '0' : *p - 'a' + 10); p++; }
         return v; };
       s = hex(); if (*p != '-') continue; p++; e = hex();
-      if (*p != ' ') continue; p++;
+      if (*p != ' ') continue;
+      p++;
       if (addr >= s && addr < e) {
         lo = s; hi = e; found = true;
         perms = (p[0] == 'r' ? 1 : 0) | (p[1] == 'w' ? 2 : 0);
