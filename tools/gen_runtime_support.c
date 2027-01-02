@@ -654,6 +654,19 @@ static uint64_t dispatch_dummy_addr(void) {
  * contract as sig11_recover (return 0, callee-saved untouched,
  * rsp popped, rip=ret), logged rate-limited, cap 1M then fatal
  * so a tight retry loop still surfaces honestly. */
+/* Diagnostic: with the flag file present no fault is skipped or
+ * papered over, so the log ends at the FIRST bad pointer instead of a
+ * later crash caused by an earlier "recovery". */
+static int strict_mode(void) {
+    static int mode; /* 0 unknown, 1 normal, 2 strict */
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    if (!m) {
+        m = access("/sdcard/Download/dmc5-app/strict", F_OK) == 0 ? 2 : 1;
+        __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
+        fprintf(stderr, "checkpoint strict=%s\n", m == 2 ? "on" : "off");
+    }
+    return m == 2;
+}
 static int guard_target(void *cpu, uint64_t target, const char *kind) {
     if (target_plausible(target)) return 0;
     {
@@ -664,7 +677,8 @@ static int guard_target(void *cpu, uint64_t target, const char *kind) {
         if (g[4] > 0x10000ULL && page_mapped(g[4]) &&
             page_mapped(g[4] + 7))
             memcpy(&ret, (void *)(uintptr_t)g[4], 8);
-        if (ret && ret != EXIT_SENTINEL && target_plausible(ret)) {
+        if (!strict_mode() && ret && ret != EXIT_SENTINEL &&
+            target_plausible(ret)) {
             unsigned long n = __atomic_add_fetch(
                 &g_dispatch_recoveries, 1, __ATOMIC_RELAXED);
             /* Device 2027-01-01 (lib 5fb8b39, presents6630,
@@ -1338,7 +1352,8 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * the entry qwords so the count/object stay visible. This is
      * a bypass, not the root: why qword[0] holds hash data where
      * a pointer is expected still needs the caller objdump. */
-    if ((target == 0x14258a760ULL || target == 0x14258cb50ULL) &&
+    if (!strict_mode() &&
+        (target == 0x14258a760ULL || target == 0x14258cb50ULL) &&
         (g[1] < 0x10000ULL || g[1] >= 0x800000000000ULL)) {
         static unsigned long g_sig11_guards;
         uint64_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
@@ -1385,7 +1400,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * -1 (the value already in rax/rcx at fault). Bypass:
      * why caller passes pattern needs objdump
      * 0x142a21880-0x142a21940 + 0x142a25660-0x142a25700. */
-    if (target == 0x142a25660ULL &&
+    if (!strict_mode() && target == 0x142a25660ULL &&
         (g[2] == 0xc8c8c8c8c8c8c8c8ULL ||
          g[2] == 0x8080808080808080ULL ||
          (g[2] >> 48) == 0xc8c8ULL)) {
@@ -1564,12 +1579,12 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * Different chain from demon 1427b; same null-deref class.
      * Scoped recovery returns dummy. Recovery, not root:
      * objdump 0x1428bb000-0x1428be000 owed. */
-    int scoped_recover =
+    int scoped_recover = !strict_mode() && (
         (target >= 0x1427b6900ULL && target < 0x1427b7800ULL) ||
         (ret_addr >= 0x1427b6900ULL && ret_addr < 0x1427b7800ULL) ||
         (target >= 0x1428b000ULL && target < 0x1428c000ULL) ||
-        (ret_addr >= 0x1428b000ULL && ret_addr < 0x1428c000ULL);
-    int recoverable = (recover_on || scoped_recover) &&
+        (ret_addr >= 0x1428b000ULL && ret_addr < 0x1428c000ULL));
+    int recoverable = ((recover_on && !strict_mode()) || scoped_recover) &&
                       target >= 0x140001000ULL &&
                       target < 0x144600000ULL;
     uint64_t lock_mark = (recoverable && recomp_lock_journal_mark)
@@ -1633,7 +1648,8 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * (ret 0x1427b7528, count args) is untouched. Recovery, not
      * root: why 69e0 returns null needs objdump
      * 0x1427b6900-0x1427b6c00. */
-    if (target == 0x1427b69e0ULL && ret_addr == 0x1427b69aaULL &&
+    if (!strict_mode() &&
+        target == 0x1427b69e0ULL && ret_addr == 0x1427b69aaULL &&
         g[0] == 0) {
         static unsigned long g_b69e0_nullret;
         unsigned long n = __atomic_add_fetch(&g_b69e0_nullret, 1,
