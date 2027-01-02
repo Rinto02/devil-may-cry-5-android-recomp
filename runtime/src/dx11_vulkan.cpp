@@ -2883,12 +2883,15 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   // (Draw/Dispatch/Map/End/Resolve/Execute) NEVER dedupe
   // (video black cf1ad79). ClearState/Execute bump generation.
   {
-    static uint64_t dedupe_skipped = 0, dedupe_seen = 0;
+    static uint64_t dedupe_skipped = 0;
+    // Log-only count: per thread, no shared write on every setter.
+    static thread_local uint64_t dedupe_seen = 0;
     static uint64_t dedupe_hash[160] = {};
     static uint64_t dedupe_self[160] = {};
     static uint64_t dedupe_gen[160] = {};
     static uint64_t dedupe_cur_gen = 1;
-    if (kind == kContext && (slot == 110 || slot == 58 || slot == 131)) { // ClearState/Execute/SwapState: state changes outside setters, stale dedupe skip risk (56 was override-handled, never reached here)
+    if (kind == kContext && (slot == 110 || slot == 58 || slot == 131 ||
+                             slot == 114)) { // ClearState/Execute/SwapState/FinishCommandList: state changes outside setters, stale dedupe skip risk (56 was override-handled, never reached here)
       dedupe_cur_gen++;
     } else if (kind == kContext &&
                (slot == 7 || slot == 9 || slot == 10 || slot == 11 ||

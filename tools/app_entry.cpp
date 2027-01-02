@@ -12,6 +12,12 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
+#include <cstdio>
+#include <algorithm>
+#include <map>
+#include <string>
+#include <vector>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -40,6 +46,77 @@ namespace {
 // 2027-01-01 presents=5220 crash left no fault line at all.
 const int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT,
                         SIGTRAP, SIGSYS, SIGQUIT};
+
+/* Opt-in CPU sampling profiler: create the file
+ * /sdcard/Download/dmc5-app/profile. Every 10s logs which module
+ * and exported symbol the CPU time went to. */
+#define PROF_N 65536
+static uintptr_t g_prof_pc[PROF_N];
+static unsigned g_prof_i;
+static void on_prof(int, siginfo_t*, void* uc) {
+    ucontext_t* u = static_cast<ucontext_t*>(uc);
+#if defined(__aarch64__)
+    uintptr_t pc = u->uc_mcontext.pc;
+#else
+    uintptr_t pc = u->uc_mcontext.gregs[REG_RIP];
+#endif
+    unsigned i = __atomic_fetch_add(&g_prof_i, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_prof_pc[i % PROF_N], pc, __ATOMIC_RELAXED);
+}
+static void* prof_report(void*) {
+    unsigned done = 0;
+    for (;;) {
+        sleep(10);
+        unsigned end = __atomic_load_n(&g_prof_i, __ATOMIC_RELAXED);
+        unsigned n = end - done;
+        if (n > PROF_N) n = PROF_N;
+        std::map<std::string, unsigned> mods, syms;
+        for (unsigned k = end - n; k != end; k++) {
+            uintptr_t pc = __atomic_load_n(&g_prof_pc[k % PROF_N], __ATOMIC_RELAXED);
+            Dl_info d;
+            std::string mod = "?", sym = "?";
+            if (dladdr(reinterpret_cast<void*>(pc), &d) && d.dli_fname) {
+                const char* b = strrchr(d.dli_fname, '/');
+                mod = b ? b + 1 : d.dli_fname;
+                if (d.dli_sname) sym = d.dli_sname;
+            }
+            mods[mod]++;
+            syms[mod + ":" + sym]++;
+        }
+        done = end;
+        if (!n) continue;
+        auto top = [n](const char* tag, std::map<std::string, unsigned>& m, int max) {
+            std::vector<std::pair<unsigned, std::string>> v;
+            for (auto& kv : m) v.push_back({kv.second, kv.first});
+            std::sort(v.rbegin(), v.rend());
+            for (int i = 0; i < max && i < (int)v.size(); i++)
+                fprintf(stderr, "checkpoint %s %.1f%% %s\n", tag,
+                        100.0 * v[i].first / n, v[i].second.c_str());
+        };
+        fprintf(stderr, "checkpoint prof samples=%u\n", n);
+        top("prof_module", mods, 8);
+        top("prof_symbol", syms, 25);
+        fflush(stderr);
+    }
+    return nullptr;
+}
+static void start_profiler() {
+    static bool on = false;
+    if (on || access("/sdcard/Download/dmc5-app/profile", F_OK) != 0) return;
+    on = true;
+    struct sigaction sa = {};
+    sa.sa_sigaction = on_prof;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGPROF, &sa, nullptr);
+    pthread_t t;
+    if (pthread_create(&t, nullptr, prof_report, nullptr)) return;
+    pthread_detach(t);
+    struct itimerval it = {};
+    it.it_interval.tv_usec = it.it_value.tv_usec = 4000;
+    setitimer(ITIMER_PROF, &it, nullptr);
+    fprintf(stderr, "checkpoint prof started\n");
+}
 struct sigaction g_old[8];
 
 /* Record where it died, then hand the signal back to the previous
@@ -194,6 +271,7 @@ int dmc5_app_run(const Dmc5AppParams *p) {
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     for (int i = 0; i < 8; i++) sigaction(kSignals[i], &sa, &g_old[i]);
+    start_profiler();
 
     Dl_info info;
     void *self = dladdr((void *)dmc5_app_run, &info) && info.dli_fname
