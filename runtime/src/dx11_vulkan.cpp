@@ -238,10 +238,7 @@ static std::atomic<uint64_t> g_ctx_slot[160];
 static std::atomic<uint64_t> g_vs_set{0},g_ps_set{0},g_ia_vb{0},g_ia_ib{0},g_ia_topo{0};
 static std::atomic<uint64_t> g_sync_override{0};
 static std::atomic<int> g_last_ctx_slot{-1};
-uint64_t dx11_shader_count(){return g_shader.load();}
-uint64_t dx11_draw_count(){return g_draw.load();}
 const char* com_slot_name(uint32_t kind, int slot);
-const char* dx11_last_com_name(){int l=g_last_ctx_slot.load();return l>=0?com_slot_name(5,l):"none";}
 void draw_probe_print() {
   static uint64_t last_shader=0,last_texture=0,last_buffer=0,last_view=0,last_layout=0;
   uint64_t sh=g_shader.load(),tx=g_texture.load(),bf=g_buffer.load(),
@@ -1768,20 +1765,52 @@ void bridge_milestone(Kind kind, int slot, uint32_t hr,
              (slot == 10 || slot == 15 || slot == 16 || slot == 24)) {
     milestone_note("swapchain_create");
   } else if (kind == kContext) {
+    // Freeze batch 2027-01-02 (Vergil transition presents9900
+    // com17122/frame frame111ms): every context call took shared
+    // atomic RMWs (ctx_slot + last_ctx store + prerequisite +
+    // cat load/inc) bouncing cache lines across deferred-context
+    // threads. TLS-batch like frame_kinds; first milestone still
+    // immediate via the load==0 path.
+    static thread_local uint64_t pend_slot[160] = {};
+    static thread_local uint64_t pend_pre[5] = {};
+    static thread_local uint64_t pend_cat[8] = {};
+    static thread_local unsigned pend_n = 0;
+    auto publish = [&]() {
+      for (int i = 0; i < 160; i++) if (pend_slot[i]) {
+        g_ctx_slot[i].fetch_add(pend_slot[i], std::memory_order_relaxed);
+        pend_slot[i] = 0; }
+      std::atomic<uint64_t>* pre[5] = {&g_vs_set,&g_ps_set,&g_ia_vb,&g_ia_ib,&g_ia_topo};
+      for (int i = 0; i < 5; i++) if (pend_pre[i]) {
+        pre[i]->fetch_add(pend_pre[i], std::memory_order_relaxed); pend_pre[i] = 0; }
+      std::atomic<uint64_t>* cats[8] = {&g_draw,&g_dispatch,&g_clear,&g_om_rt,
+                                        &g_viewport,&g_ia_layout,&g_flush,&g_clear};
+      for (int i = 0; i < 7; i++) if (pend_cat[i]) {
+        cats[i]->fetch_add(pend_cat[i], std::memory_order_relaxed); pend_cat[i] = 0; }
+      pend_n = 0;
+    };
     if (slot>=0 && slot<160) {
-      g_ctx_slot[slot].fetch_add(1, std::memory_order_relaxed);
-      g_last_ctx_slot.store(slot, std::memory_order_relaxed);
+      pend_slot[slot]++;
+      static thread_local int last_slot_tls = -1;
+      if (slot != last_slot_tls) {
+        last_slot_tls = slot;
+        g_last_ctx_slot.store(slot, std::memory_order_relaxed);
+      }
     }
     if (c) {  // non-null prerequisite sets only; null unbind != ready
-      if (slot==11 && c->gpr[RDX]) g_vs_set++;
-      else if (slot==9 && c->gpr[RDX]) g_ps_set++;
-      else if (slot==18) g_ia_vb++;
-      else if (slot==19 && c->gpr[RDX]) g_ia_ib++;
-      else if (slot==24 && c->gpr[RDX]) g_ia_topo++;
+      if (slot==11 && c->gpr[RDX]) pend_pre[0]++;
+      else if (slot==9 && c->gpr[RDX]) pend_pre[1]++;
+      else if (slot==18) pend_pre[2]++;
+      else if (slot==19 && c->gpr[RDX]) pend_pre[3]++;
+      else if (slot==24 && c->gpr[RDX]) pend_pre[4]++;
     }
     auto cat = [&](std::atomic<uint64_t>& ctr, const char* name) {
-      if (ctr.load() == 0) milestone_note(name); else ctr++;
+      int idx = &ctr==&g_draw?0:&ctr==&g_dispatch?1:&ctr==&g_clear?2:
+                &ctr==&g_om_rt?3:&ctr==&g_viewport?4:&ctr==&g_ia_layout?5:6;
+      if (ctr.load(std::memory_order_relaxed) == 0 && pend_cat[idx] == 0)
+        milestone_note(name);
+      else pend_cat[idx]++;
     };
+    if (++pend_n >= 256) publish();
     if (c && (slot==33||slot==34)) {
       // Backbuffer bind identity only: no host COM calls here
       // (render-thread churn regressed stable run, see above).
@@ -5390,6 +5419,12 @@ void s_d3d_compile(GuestCtx& c) {
   c.gpr[RAX] = kENotImpl;
 }
 }  // namespace
+// Real accessors (freeze log 2027-01-02: these lived in the anon
+// namespace, so log.cpp weak fallbacks won and heartbeat always
+// showed shader=0 draw=0 last_com=none during a freeze).
+uint64_t dx11_shader_count(){return g_shader.load(std::memory_order_relaxed);}
+uint64_t dx11_draw_count(){return g_draw.load(std::memory_order_relaxed);}
+const char* dx11_last_com_name(){int l=g_last_ctx_slot.load(std::memory_order_relaxed);return l>=0?com_slot_name(5,l):"none";}
 void dx11_set_host_window(void* native_window) {
   void* old = g_host_window.exchange(native_window);
   // Only a true resume (presented, window lost to background,

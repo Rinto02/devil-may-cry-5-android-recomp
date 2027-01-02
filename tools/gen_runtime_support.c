@@ -1102,12 +1102,15 @@ static inline void sync_dispatch(void) {
 }
 static int fast_calls(void) {
     static int mode; /* 0 unknown, 1 safe, 2 fast */
+    static __thread int tls_mode; /* freeze batch: atomic load/dispatch */
+    if (tls_mode) return tls_mode == 2;
     int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
     if (!m) {
         m = access("/sdcard/Download/dmc5-app/fast_calls", F_OK) == 0 ? 2 : 1;
         __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
         fprintf(stderr, "checkpoint call_sync=%s\n", m == 2 ? "fast" : "safe");
     }
+    tls_mode = m;
     return m == 2;
 }
 static void call_target(void *cpu, uint64_t target, const char *kind) {
@@ -1134,7 +1137,7 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
          * evicted guest data at 941k dispatches/frame (audit
          * 2027-01-02). Exact while boot forensics need it, then
          * sample 1/8; fault dump still names recent boundaries. */
-        if (dispatch_no > 65536 && (seq & 7)) goto ring_done;
+        if (dispatch_no > 65536 && (seq & 63)) goto ring_done;
         {
         __typeof__(g_ring[0]) *e = &g_ring[seq % RING_SIZE];
         e->seq = seq; e->no = dispatch_no; e->tid = host_tid();
