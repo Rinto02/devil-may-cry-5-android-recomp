@@ -56,12 +56,14 @@ else
   # emutls (android24) chunk objects fails/mismatches, so refuse
   # and name the recompile instead of producing a broken lib.
   if [ -n "$TARGET_CFLAGS" ]; then
-    _bad=0
+    _bad=0; _bad_list=""
     for _o in "${objs[@]}"; do
-      grep -qF "target=$TARGET_CFLAGS" "$_o.flags" 2>/dev/null || _bad=$((_bad+1))
+      if ! grep -qF "target=$TARGET_CFLAGS" "$_o.flags" 2>/dev/null; then
+        _bad=$((_bad+1)); _bad_list="$_bad_list $(basename "$_o")"
+      fi
     done
     if [ "$_bad" -gt 0 ]; then
-      echo "FAIL: $_bad/${#objs[@]} generated objects are not $TARGET_CFLAGS (emutls android24 era)."
+      echo "FAIL: $_bad/${#objs[@]} generated objects are not $TARGET_CFLAGS (emutls android24 era):$_bad_list"
       echo "Run first (full generated recompile, resumable): bash tools/compile_generated.sh"
       echo "Then supplement objects: bash tools/supplement_lift.sh /sdcard/Download/Maglev/DevilMayCry5/DevilMayCry5.exe"
       echo "Rollback instead: DMC5_ANDROID_API=24 bash tools/build_app_lib.sh"

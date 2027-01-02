@@ -8,7 +8,12 @@
 # in place, so a flags change invalidates exactly the old objects.
 # Usage: bash tools/compile_generated.sh
 # Env: LIFT_OUT=~/dmc5-lift-local WORKERS=8 CC=clang OPT=-O0
-#      MAX_CHUNKS=all CHUNK_TIMEOUT=900 EXTRA_CFLAGS=
+#      MAX_CHUNKS=all CHUNK_TIMEOUT=1800 (alias COMPILE_TIMEOUT)
+#      EXTRA_CFLAGS=
+# A chunk that times out (rc=124) or aborts (rc>=128, OOM) is split
+# at L_ boundaries into 4 smaller TUs (split_supp_chunk.py, same as
+# supplement), compiled serially; the original .c is quarantined
+# and its stale .o removed so the lib guard never counts it.
 # Before compiling, the owner-local pcrecomp cpu64.h is patched in
 # place (backup cpu64.h.orig, idempotent): its x86-64 inline asm
 # gs: TEB access (movq %gs:(...)) cannot assemble on ARM64, so
@@ -26,7 +31,11 @@ WORKERS="${WORKERS:-8}"; MAX_CHUNKS="${MAX_CHUNKS:-100000}"
 # and must not recompile an optimised build back to -O0.
 if [ -n "${OPT:-}" ]; then printf '%s\n' "$OPT" > "$OUT/opt-level"
 else OPT="$(cat "$OUT/opt-level" 2>/dev/null || echo -O0)"; fi
-CHUNK_TIMEOUT="${CHUNK_TIMEOUT:-900}"
+# COMPILE_TIMEOUT is the name the finish sheet / owner used on
+# 2027-01-02; it was silently ignored (chunk-0107 died at the 900s
+# default despite COMPILE_TIMEOUT=1800). Accept both, default 1800:
+# the biggest chunks need >900s at -Os under worker contention.
+CHUNK_TIMEOUT="${CHUNK_TIMEOUT:-${COMPILE_TIMEOUT:-1800}}"
 # Optimised builds (OPT=-O1) need x86 semantics kept: no aliasing or
 # overflow assumptions, no null-check removal (fault recovery needs
 # the access), no fused multiply-add. Volatile guest accesses are
@@ -233,61 +242,95 @@ for cf in "$GEN"/chunk-*.c; do
   if [ "$queued" -lt "$MAX_CHUNKS" ]; then echo "$cf" >> "$PENDING"; queued=$((queued+1)); fi
 done
 echo "compile: chunks $initial/$TOTAL done, $queued queued ($stale stale-flag objects to recompile), workers=$WORKERS cc=$CC $OPT -fPIC arch=$(uname -m)"
-export OUT OBJ LOG CC OPT INCLUDES CHUNK_TIMEOUT TOTAL FLAGS_SIG SIZE_CFLAGS TARGET_CFLAGS
+export OUT OBJ LOG CC OPT INCLUDES CHUNK_TIMEOUT TOTAL FLAGS_SIG SIZE_CFLAGS TARGET_CFLAGS ROOT
 export INITIAL="$initial" START_EPOCH=$(date +%s)
 rm -f "$LOG"/chunk-*.fail
-# Fail-fast probe: compile the first pending chunk alone before
-# fanning out. A header/patch break (v1 TODO macro) otherwise fails
-# all 179 chunks identically and buries the one real error.
-if [ "$queued" -gt 0 ]; then
-  probe=$(head -n 1 "$PENDING"); pbase=$(basename "$probe" .c)
-  echo "compile probe: $pbase first (fail-fast before $queued chunks)"
+# compile_one $1=c-file $2=base. Timeout (rc=124) / abort (rc>=128)
+# on a huge TU repeats identically on retry (chunk-0107, 2027-01-02:
+# 900s default because COMPILE_TIMEOUT was not the env name), so
+# split at L_ boundaries into 4 parts like supplement_lift.sh,
+# compile parts serially (recursing if a part still times out),
+# quarantine the original .c and drop its stale .o/.flags so the
+# build_app_lib guard counts only the stamped parts.
+compile_one() {
   # shellcheck disable=SC2086
   timeout "$CHUNK_TIMEOUT" "$CC" -c $OPT -fPIC -g0 -w -ferror-limit=20 $TARGET_CFLAGS \
-    $SIZE_CFLAGS $INCLUDES ${EXTRA_CFLAGS:-} "$probe" -o "$OBJ/$pbase.o.tmp" \
-    > "$LOG/$pbase.log" 2>&1
-  prc=$?
-  if [ $prc -ne 0 ] || [ ! -s "$OBJ/$pbase.o.tmp" ]; then
-    rm -f "$OBJ/$pbase.o.tmp"; echo "$prc" > "$LOG/$pbase.fail"
+    $SIZE_CFLAGS $INCLUDES ${EXTRA_CFLAGS:-} "$1" -o "$OBJ/$2.o.tmp" \
+    > "$LOG/$2.log" 2>&1
+  rc=$?
+  if [ $rc -eq 124 ] || [ $rc -ge 128 ]; then
+    parts=$(python3 "$ROOT/tools/split_supp_chunk.py" "$1" 4) || parts=""
+    if [ -n "$parts" ]; then
+      echo "compile split $2 rc=$rc timeout=${CHUNK_TIMEOUT}s; split into $(echo "$parts" | wc -l) parts"
+      mkdir -p "$OUT/quarantine"
+      mv "$1" "$OUT/quarantine/" 2>/dev/null || true
+      rm -f "$OBJ/$2.o.tmp" "$OBJ/$2.o" "$OBJ/$2.o.flags"
+      ok=1
+      for pf in $parts; do
+        pb=$(basename "$pf" .c)
+        if [ -s "$OBJ/$pb.o" ] && [ "$(cat "$OBJ/$pb.o.flags" 2>/dev/null)" = "$FLAGS_SIG" ]; then
+          echo "compiled $pb (already stamped)"; continue
+        fi
+        compile_one "$pf" "$pb" || ok=0
+      done
+      [ $ok -eq 1 ] && return 0
+      return 1
+    fi
+  fi
+  if [ $rc -ne 0 ] || [ ! -s "$OBJ/$2.o.tmp" ]; then
+    rm -f "$OBJ/$2.o.tmp"
+    echo "FAIL: compile $2 rc=$rc (see $LOG/$2.log)"
+    return $rc
+  fi
+  mv "$OBJ/$2.o.tmp" "$OBJ/$2.o"
+  printf "%s\n" "$FLAGS_SIG" > "$OBJ/$2.o.flags.tmp"
+  mv "$OBJ/$2.o.flags.tmp" "$OBJ/$2.o.flags"
+  echo "compiled $2"
+  return 0
+}
+export -f compile_one
+# Fail-fast probe: compile the first pending chunk alone before
+# fanning out. A header/patch break (v1 TODO macro) otherwise fails
+# all 179 chunks identically and buries the one real error. A probe
+# timeout/abort splits instead of failing fast (not a header break).
+if [ "$queued" -gt 0 ]; then
+  probe=$(head -n 1 "$PENDING"); pbase=$(basename "$probe" .c)
+  echo "compile probe: $pbase first (fail-fast before $queued chunks, timeout=${CHUNK_TIMEOUT}s)"
+  compile_one "$probe" "$pbase"; prc=$?
+  if [ $prc -ne 0 ]; then
+    echo "$prc" > "$LOG/$pbase.fail"
     echo "FAIL: compile probe $pbase rc=$prc"
-    head -n 20 "$LOG/$pbase.log"
+    head -n 20 "$LOG/$pbase.log" 2>/dev/null
     echo "======================================================"
     echo "VERDICT compile stop=fail_fast probe=$pbase rc=$prc compiled=$initial/$TOTAL queued=$queued (rest not attempted)"
     echo "DONE (terminal output above is enough; full log: $LOG/$pbase.log)"
     exit 1
   fi
-  mv "$OBJ/$pbase.o.tmp" "$OBJ/$pbase.o"
-  printf "%s\n" "$FLAGS_SIG" > "$OBJ/$pbase.o.flags"
   echo "compile probe: $pbase ok, fanning out workers=$WORKERS"
 fi
 # -w: warnings are not the signal; errors are classified in summary.
 # -ferror-limit keeps logs bounded. EXTRA_CFLAGS for owner overrides.
 xargs -a "$PENDING" -P "$WORKERS" -I{} bash -c '
   cf="$1"; base=$(basename "$cf" .c)
+  [ -f "$cf" ] || exit 0
   if [ -s "$OBJ/$base.o" ] && [ "$(cat "$OBJ/$base.o.flags" 2>/dev/null)" = "$FLAGS_SIG" ]; then
     exit 0
   fi
-  # shellcheck disable=SC2086
-  timeout "$CHUNK_TIMEOUT" "$CC" -c $OPT -fPIC -g0 -w -ferror-limit=20 $TARGET_CFLAGS \
-    $SIZE_CFLAGS $INCLUDES ${EXTRA_CFLAGS:-} "$cf" -o "$OBJ/$base.o.tmp" \
-    > "$LOG/$base.log" 2>&1
-  rc=$?
-  if [ $rc -ne 0 ] || [ ! -s "$OBJ/$base.o.tmp" ]; then
-    rm -f "$OBJ/$base.o.tmp"; echo "$rc" > "$LOG/$base.fail"
-    echo "FAIL: compile $base rc=$rc (see $LOG/$base.log)"; exit 1
-  fi
-  mv "$OBJ/$base.o.tmp" "$OBJ/$base.o"
-  printf "%s\n" "$FLAGS_SIG" > "$OBJ/$base.o.flags.tmp"
-  mv "$OBJ/$base.o.flags.tmp" "$OBJ/$base.o.flags"
+  compile_one "$cf" "$base"; rc=$?
+  if [ $rc -ne 0 ]; then echo "$rc" > "$LOG/$base.fail"; exit 1; fi
   done_n=$(grep -l -x -F "$FLAGS_SIG" "$OBJ"/chunk-*.o.flags 2>/dev/null | wc -l)
+  total_now=$(ls "$OUT"/generated/chunk-*.c 2>/dev/null | wc -l)
   elapsed=$(( $(date +%s) - START_EPOCH )); [ "$elapsed" -lt 1 ] && elapsed=1
   run_n=$(( done_n - INITIAL )); [ "$run_n" -lt 1 ] && run_n=1
-  eta=$(( elapsed * (TOTAL - done_n) / run_n ))
-  echo "progress: compiled $done_n/$TOTAL eta=~${eta}s elapsed=${elapsed}s"
+  eta=$(( elapsed * (total_now - done_n) / run_n )); [ "$eta" -lt 0 ] && eta=0
+  echo "progress: compiled $done_n/$total_now eta=~${eta}s elapsed=${elapsed}s"
 ' _ {} || true
 python3 - "$OUT" "$TOTAL" "$FLAGS_SIG" <<'PY'
 import collections, glob, json, os, re, sys
 out, total, flags_sig = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+# A split chunk changes the file count mid-run (1 quarantined,
+# 4 parts added); recount so complete is judged against reality.
+total = len(glob.glob(os.path.join(out, 'generated', 'chunk-*.c'))) or total
 # Only objects stamped with the current flags count as compiled;
 # stale-flag .o still on disk must not inflate the total.
 obj = []
