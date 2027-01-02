@@ -168,6 +168,19 @@ shopt -s nullglob
 OBJ_ARR=("$OBJ"/chunk-*.o "$OBJ"/supp-*.o)
 OBJS="${OBJ_ARR[*]}"
 CC="${CC:-clang}"; command -v "$CC" >/dev/null || CC=cc
+# Native ELF TLS (TLSDESC) needs API 29+: Termux clang defaults to
+# aarch64-unknown-linux-android24 (owner clang 21.1.8, phone SDK 37),
+# so every thread_local -- guest TEB/TLS in generated code, COM/TLS
+# counters in runtime -- compiled to a __emutls_get_address() call.
+# Host-proven: android24/26/28 emit emutls calls, android29+ emits
+# TLSDESC relocations (mrs tpidr + cached offset, no call). Only
+# retarget when the compiler already targets Android (host CI stays
+# native); DMC5_ANDROID_API=24 rolls back (full recompile either way).
+ANDROID_API="${DMC5_ANDROID_API:-29}"
+TARGET_CFLAGS=""
+case "$("$CC" -dumpmachine 2>/dev/null)" in
+  *android*) TARGET_CFLAGS="--target=aarch64-linux-android$ANDROID_API";;
+esac
 ENTRY_RVA="${ENTRY_RVA:-4492134}"
 echo "link: objects=$(ls $OBJS 2>/dev/null | wc -l) cc=$CC entry_rva=0x$ENTRY_RVA"
 # Pre-PIC objects (no -fPIC flags stamp from compile_generated.sh)
@@ -217,17 +230,18 @@ _rt_objs=""; _rt_pending=""
 for _f in $_rt_srcs; do
   _o="$RT_OBJ/$(basename "$_f").o"; _rt_objs="$_rt_objs $_o"
   # A changed runtime header must rebuild too, not only the source file.
-  if [ ! -f "$_o" ] || [ "$_f" -nt "$_o" ] || [ ! -f "$_o.opt$RUNTIME_OPT" ] || [ ! -f "$_o.size2" ] \
+  if [ ! -f "$_o" ] || [ "$_f" -nt "$_o" ] || [ ! -f "$_o.opt$RUNTIME_OPT" ] || [ ! -f "$_o.size2" ] || [ ! -f "$_o.tls$ANDROID_API" ] \
      || [ -n "$(find "$ROOT/runtime/include" -name '*.h' -newer "$_o")" ]; then
     _rt_pending="$_rt_pending $_f"
   fi
 done
 if [ -n "$_rt_pending" ]; then
   echo "checkpoint rt_compile pending=$(echo $_rt_pending | wc -w) opt=$RUNTIME_OPT"
+  export TARGET_CFLAGS ANDROID_API
   printf '%s\n' $_rt_pending | xargs -P "${WORKERS:-8}" -I{} sh -c '
     o="$1/$(basename "$2").o"
     case "$2" in *.c) cc="${CC:-clang}"; std="-std=c11";; *) cc="${CXX:-c++}"; std="-std=c++17";; esac
-    "$cc" -c -fPIC "$RUNTIME_OPT" -g0 -w -ffunction-sections -fdata-sections -fno-ident -fno-math-errno $std -I"$3/runtime/include" "$2" -o "$o" && touch "$o.opt$RUNTIME_OPT" "$o.size2"
+    "$cc" -c -fPIC $TARGET_CFLAGS "$RUNTIME_OPT" -g0 -w -ffunction-sections -fdata-sections -fno-ident -fno-math-errno $std -I"$3/runtime/include" "$2" -o "$o" && touch "$o.opt$RUNTIME_OPT" "$o.size2" "$o.tls$ANDROID_API"
   ' _ "$RT_OBJ" {} "$ROOT" || { echo "FAIL: rt_compile (see compiler errors above); not linking stale/missing runtime objects"; exit 1; }
 fi
 # Device 2026-12-27 regression: an absent/empty extra.stamp made the
@@ -251,7 +265,7 @@ for _try in "$@"; do
   # build_app_lib.sh); plain link is the fallback candidate.
   for _size in "-Wl,--pack-dyn-relocs=android -Wl,--icf=all -Wl,--hash-style=gnu -Wl,-z,noseparate-code -Wl,--gc-sections" ""; do
   # shellcheck disable=SC2086
-  if "$CXX" -shared -fPIC "$RUNTIME_OPT" -g0 -w -std=c++17 $_size \
+  if "$CXX" -shared -fPIC $TARGET_CFLAGS "$RUNTIME_OPT" -g0 -w -std=c++17 $_size \
        $OBJS $_rt_objs \
        -o "$OUT/libdmc5gen.so" -lm -ldl $_try > "$LOG/link.log" 2>&1; then
     # Link success is not enough: reject a lib that still needs

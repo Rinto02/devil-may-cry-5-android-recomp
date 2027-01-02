@@ -41,8 +41,21 @@ OPT="${OPT:--O0}"
 if [ "$OPT" != "-O0" ]; then
   OPT="$OPT -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks -ffp-contract=off"
 fi
+# Native ELF TLS (TLSDESC) needs API 29+: Termux clang defaults to
+# aarch64-unknown-linux-android24 (owner clang 21.1.8, phone SDK 37),
+# so every thread_local -- guest TEB/TLS in generated code, COM/TLS
+# counters in runtime -- compiled to a __emutls_get_address() call.
+# Host-proven: android24/26/28 emit emutls calls, android29+ emits
+# TLSDESC relocations (mrs tpidr + cached offset, no call). Only
+# retarget when the compiler already targets Android (host CI stays
+# native); DMC5_ANDROID_API=24 rolls back (full recompile either way).
+ANDROID_API="${DMC5_ANDROID_API:-29}"
+TARGET_CFLAGS=""
+case "$("$CC" -dumpmachine 2>/dev/null)" in
+  *android*) TARGET_CFLAGS="--target=aarch64-linux-android$ANDROID_API";;
+esac
 SIZE_CFLAGS="-ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -fmerge-all-constants -fno-semantic-interposition"
-FLAGS_SIG="v6 cc=$CC opt=$OPT -fPIC -g0 size=$SIZE_CFLAGS extra=${EXTRA_CFLAGS:-}"
+FLAGS_SIG="v7 cc=$CC opt=$OPT -fPIC -g0 target=$TARGET_CFLAGS size=$SIZE_CFLAGS extra=${EXTRA_CFLAGS:-}"
 # Closure can need many rounds (owner run: 1827 -> 652 -> 406 after
 # 3 rounds, still missing). Iterate until missing=0, stagnation
 # (lifter not emitting requested symbols), or MAX_ROUNDS.
@@ -438,7 +451,7 @@ print('supp scan: targets=%d defined=%d missing=%d mid_function=%d exact_144494c
        'defined' if 0x144494c50 in defined else 'MISSING'))
 PY
 }
-export OUT EXE LIFT INCLUDES FLAGS_SIG CC OPT SIZE_CFLAGS SUPP_EXISTING_ONLY ROOT
+export OUT EXE LIFT INCLUDES FLAGS_SIG CC OPT SIZE_CFLAGS SUPP_EXISTING_ONLY ROOT TARGET_CFLAGS
 compile_supp() {  # $1=glob under generated (default all supp)
 SUPP_GLOB="${1:-supp-*.c}"; export SUPP_GLOB
 # Same RECOMP_TODO postprocess as compile_generated.sh (bnd jcc,
@@ -459,7 +472,7 @@ if ! ls "$GEN"/$SUPP_GLOB | xargs -P "$WORKERS" -I{} bash -c '
   fi
   compile_one() {  # $1=c file $2=base; abort -> split into parts
     # shellcheck disable=SC2086
-    "$CC" -c $OPT -fPIC -g0 -w -ferror-limit=20 $SIZE_CFLAGS $INCLUDES ${EXTRA_CFLAGS:-} \
+    "$CC" -c $OPT -fPIC -g0 -w -ferror-limit=20 $TARGET_CFLAGS $SIZE_CFLAGS $INCLUDES ${EXTRA_CFLAGS:-} \
       "$1" -o "$OUT/obj/$2.o.tmp" > "$OUT/logs/$2-compile.log" 2>&1
     rc=$?
     if [ $rc -ge 128 ]; then

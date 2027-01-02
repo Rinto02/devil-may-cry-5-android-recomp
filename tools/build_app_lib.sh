@@ -12,6 +12,19 @@ CC="${CC:-clang}"; CXX="${CXX:-clang++}"
 # Runtime (shim) opt: -Os by default (owner 2027-01-01: generated
 # code is -Os, runtime must not silently stay -O3). Override only
 # explicitly, e.g. RUNTIME_OPT=-O3 for an FPS A/B rollback.
+# Native ELF TLS (TLSDESC) needs API 29+: Termux clang defaults to
+# aarch64-unknown-linux-android24 (owner clang 21.1.8, phone SDK 37),
+# so every thread_local -- guest TEB/TLS in generated code, COM/TLS
+# counters in runtime -- compiled to a __emutls_get_address() call.
+# Host-proven: android24/26/28 emit emutls calls, android29+ emits
+# TLSDESC relocations (mrs tpidr + cached offset, no call). Only
+# retarget when the compiler already targets Android (host CI stays
+# native); DMC5_ANDROID_API=24 rolls back (full recompile either way).
+ANDROID_API="${DMC5_ANDROID_API:-29}"
+TARGET_CFLAGS=""
+case "$("$CC" -dumpmachine 2>/dev/null)" in
+  *android*) TARGET_CFLAGS="--target=aarch64-linux-android$ANDROID_API";;
+esac
 RUNTIME_OPT="${RUNTIME_OPT:--Os}"
 case "$RUNTIME_OPT" in
   -O0|-O1|-O2|-O3|-Os) ;;
@@ -37,6 +50,24 @@ else
   }
   collect_objs
   [ "${#objs[@]}" -gt 0 ] || { echo "FAIL: no objects in $OUT/obj (run link_entry.sh first)"; exit 1; }
+  # TLS model must match across generated+runtime: recomp_guest_tls
+  # is defined weak thread-local in generated chunks and extern in
+  # gen_runtime_support.c. Linking native-TLS runtime against old
+  # emutls (android24) chunk objects fails/mismatches, so refuse
+  # and name the recompile instead of producing a broken lib.
+  if [ -n "$TARGET_CFLAGS" ]; then
+    _bad=0
+    for _o in "${objs[@]}"; do
+      grep -qF "target=$TARGET_CFLAGS" "$_o.flags" 2>/dev/null || _bad=$((_bad+1))
+    done
+    if [ "$_bad" -gt 0 ]; then
+      echo "FAIL: $_bad/${#objs[@]} generated objects are not $TARGET_CFLAGS (emutls android24 era)."
+      echo "Run first (full generated recompile, resumable): bash tools/compile_generated.sh"
+      echo "Then supplement objects: bash tools/supplement_lift.sh /sdcard/Download/Maglev/DevilMayCry5/DevilMayCry5.exe"
+      echo "Rollback instead: DMC5_ANDROID_API=24 bash tools/build_app_lib.sh"
+      exit 1
+    fi
+  fi
   # Harvest ONLY the latest unresolved dispatch target (last FATAL
   # in the APK run.log, else last in the Termux entry log) BEFORE
   # linking. Device 2026-12-28: presents=240, AK threads alive,
@@ -138,13 +169,13 @@ behind=$(git -C "$ROOT" rev-list --count HEAD..origin/main 2>/dev/null || echo 0
 [ "$behind" != 0 ] && echo "app_lib: WARN clone is $behind commit(s) behind origin/main -- git pull first, stamp will be old"
 [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ] && \
   echo "app_lib: WARN working tree dirty -- stamp names HEAD, not the dirty code"
-echo "app_lib: runtime_opt=$RUNTIME_OPT generated_opt=$(cat "$OUT/opt-level" 2>/dev/null || echo unknown)"
+echo "app_lib: target=${TARGET_CFLAGS:-host} runtime_opt=$RUNTIME_OPT generated_opt=$(cat "$OUT/opt-level" 2>/dev/null || echo unknown)"
 rt_objs=()
 for f in $srcs; do
   o="$WORK/$(basename "$f").o"; rt_objs+=("$o")
   case "$f" in *.c) comp=$CC; std=-std=c11;; *) comp=$CXX; std=-std=c++17;; esac
   echo "app_lib: compile $(basename "$f") opt=$RUNTIME_OPT"
-  "$comp" -c -fPIC "$RUNTIME_OPT" -g0 -w -ffunction-sections -fdata-sections -fno-ident -fno-math-errno $std -I"$ROOT/runtime/include" $defs "$f" -o "$o"
+  "$comp" -c -fPIC $TARGET_CFLAGS "$RUNTIME_OPT" -g0 -w -ffunction-sections -fdata-sections -fno-ident -fno-math-errno $std -I"$ROOT/runtime/include" $defs "$f" -o "$o"
 done
 [ "$TEST" = 1 ] && objs=()
 
@@ -163,7 +194,7 @@ linked=0; size_flags_used=""
 for size_flags in "-Wl,--pack-dyn-relocs=android -Wl,--icf=all -Wl,--hash-style=gnu -Wl,-z,noseparate-code -Wl,--gc-sections" ""; do
   for extra in "-latomic" ""; do
     # shellcheck disable=SC2086
-    if "$CXX" -shared -fPIC -Wl,-Bsymbolic -Wl,-z,defs -Wl,-s $size_flags ${objs[@]+"${objs[@]}"} "${rt_objs[@]}" \
+    if "$CXX" -shared -fPIC $TARGET_CFLAGS -Wl,-Bsymbolic -Wl,-z,defs -Wl,-s $size_flags ${objs[@]+"${objs[@]}"} "${rt_objs[@]}" \
          -o "$WORK/$NAME" $LIBS -lpthread $extra 2>"$WORK/link.log"; then
       linked=1; size_flags_used="$size_flags"; break 2
     fi
@@ -225,6 +256,8 @@ if [ -n "${PREFIX:-}" ] && [ -f "$PREFIX/lib/libc++_shared.so" ]; then
   fi
 fi
 command -v readelf >/dev/null && readelf -d "$DEST/$NAME" | grep NEEDED || true
+# Proof the emutls hot path is gone from the shipped lib.
+echo "app_lib: emutls_refs=$(nm -D -u "$DEST/$NAME" 2>/dev/null | grep -c __emutls || true) target=${TARGET_CFLAGS:-host}"
 echo "app_lib: OK $DEST/$NAME stamp=$STAMP size=$dst_size"
 # Terminal proof both libs + stamp, so "which one built" is
 # answered by this listing, not file-manager timestamps.

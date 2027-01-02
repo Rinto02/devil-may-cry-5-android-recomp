@@ -43,8 +43,21 @@ fi
 # dlsym dispatch, so gc cannot drop guest functions. Changing
 # these invalidates chunk objects: next compile_generated run is a
 # full recompile, build_app_lib alone relinks existing objects.
+# Native ELF TLS (TLSDESC) needs API 29+: Termux clang defaults to
+# aarch64-unknown-linux-android24 (owner clang 21.1.8, phone SDK 37),
+# so every thread_local -- guest TEB/TLS in generated code, COM/TLS
+# counters in runtime -- compiled to a __emutls_get_address() call.
+# Host-proven: android24/26/28 emit emutls calls, android29+ emits
+# TLSDESC relocations (mrs tpidr + cached offset, no call). Only
+# retarget when the compiler already targets Android (host CI stays
+# native); DMC5_ANDROID_API=24 rolls back (full recompile either way).
+ANDROID_API="${DMC5_ANDROID_API:-29}"
+TARGET_CFLAGS=""
+case "$("$CC" -dumpmachine 2>/dev/null)" in
+  *android*) TARGET_CFLAGS="--target=aarch64-linux-android$ANDROID_API";;
+esac
 SIZE_CFLAGS="-ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -fmerge-all-constants -fno-semantic-interposition"
-FLAGS_SIG="v5 cc=$CC opt=$OPT -fPIC -g0 size=$SIZE_CFLAGS extra=${EXTRA_CFLAGS:-}"
+FLAGS_SIG="v6 cc=$CC opt=$OPT -fPIC -g0 target=$TARGET_CFLAGS size=$SIZE_CFLAGS extra=${EXTRA_CFLAGS:-}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # Include dirs: runtime headers + any pcrecomp headers (owner-local).
 INCLUDES="-I$ROOT/runtime/include -I$GEN -I$OUT"
@@ -220,7 +233,7 @@ for cf in "$GEN"/chunk-*.c; do
   if [ "$queued" -lt "$MAX_CHUNKS" ]; then echo "$cf" >> "$PENDING"; queued=$((queued+1)); fi
 done
 echo "compile: chunks $initial/$TOTAL done, $queued queued ($stale stale-flag objects to recompile), workers=$WORKERS cc=$CC $OPT -fPIC arch=$(uname -m)"
-export OUT OBJ LOG CC OPT INCLUDES CHUNK_TIMEOUT TOTAL FLAGS_SIG SIZE_CFLAGS
+export OUT OBJ LOG CC OPT INCLUDES CHUNK_TIMEOUT TOTAL FLAGS_SIG SIZE_CFLAGS TARGET_CFLAGS
 export INITIAL="$initial" START_EPOCH=$(date +%s)
 rm -f "$LOG"/chunk-*.fail
 # Fail-fast probe: compile the first pending chunk alone before
@@ -230,7 +243,7 @@ if [ "$queued" -gt 0 ]; then
   probe=$(head -n 1 "$PENDING"); pbase=$(basename "$probe" .c)
   echo "compile probe: $pbase first (fail-fast before $queued chunks)"
   # shellcheck disable=SC2086
-  timeout "$CHUNK_TIMEOUT" "$CC" -c $OPT -fPIC -g0 -w -ferror-limit=20 \
+  timeout "$CHUNK_TIMEOUT" "$CC" -c $OPT -fPIC -g0 -w -ferror-limit=20 $TARGET_CFLAGS \
     $SIZE_CFLAGS $INCLUDES ${EXTRA_CFLAGS:-} "$probe" -o "$OBJ/$pbase.o.tmp" \
     > "$LOG/$pbase.log" 2>&1
   prc=$?
@@ -255,7 +268,7 @@ xargs -a "$PENDING" -P "$WORKERS" -I{} bash -c '
     exit 0
   fi
   # shellcheck disable=SC2086
-  timeout "$CHUNK_TIMEOUT" "$CC" -c $OPT -fPIC -g0 -w -ferror-limit=20 \
+  timeout "$CHUNK_TIMEOUT" "$CC" -c $OPT -fPIC -g0 -w -ferror-limit=20 $TARGET_CFLAGS \
     $SIZE_CFLAGS $INCLUDES ${EXTRA_CFLAGS:-} "$cf" -o "$OBJ/$base.o.tmp" \
     > "$LOG/$base.log" 2>&1
   rc=$?

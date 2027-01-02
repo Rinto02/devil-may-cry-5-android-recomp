@@ -11,7 +11,7 @@ android {
     defaultConfig {
         applicationId "dev.rinto02.dmc5recomp"
         // 26 = first release with a stable Vulkan loader + adaptive icons.
-        minSdk 26
+        minSdk 29 // native ELF TLS (TLSDESC) lib needs API 29+; was 26 with emutls
         targetSdk 34
         versionCode = Integer.parseInt((project.findProperty('dmc5VersionCode') ?: '1').toString())
         versionName "0.2.0-apk-link"

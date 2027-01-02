@@ -3683,9 +3683,16 @@ const Backend* load_backend() {
     cfg +=
         "dxvk.tilerMode=False;dxvk.lowerSinCos=True;"
         "dxvk.enableImplicitResolves=False;";
-    cfg += system_driver
-        ? "dxvk.numCompilerThreads=1;dxvk.enableStateCache=False;"
-        : "dxvk.numCompilerThreads=4;";
+    if (system_driver) {
+      cfg += "dxvk.numCompilerThreads=1;dxvk.enableStateCache=False;";
+    } else {
+      // Owner order 2027-01-02: all CPU cores on shader compile.
+      // 4 capped an 8-core phone; use online cores (cap 8, heat).
+      long cores = sysconf(_SC_NPROCESSORS_ONLN);
+      if (cores < 1) cores = 4;
+      if (cores > 8) cores = 8;
+      cfg += "dxvk.numCompilerThreads=" + std::to_string(cores) + ";";
+    }
     cfg +=
         "dxvk.enableUnifiedImageLayouts=False;"
         "dxvk.enableGraphicsPipelineLibrary=False;"
