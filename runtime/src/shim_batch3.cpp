@@ -398,17 +398,58 @@ void s_memcmp(GuestCtx& c) {
   int r = std::memcmp(guest_ptr(c, c.gpr[RCX]), guest_ptr(c, c.gpr[RDX]), (size_t)n);
   c.gpr[RAX] = (uint64_t)(int64_t)r;
 }
+// Vergil freeze 2027-01-02 (lib 9d8248f presents=12886): guest
+// string-search spin, wcsstr 1.77M/30s + memmove 1.51M/30s, reads
+// frozen, no sig11 recovery in run. Old s_wcsstr/s_strstr copied
+// haystack+needle into heap strings on EVERY call -- allocation +
+// full copy per search made the loading lookup crawl. Search in
+// place now: needle into a stack buffer, haystack scanned raw in
+// mapped page chunks, no allocation. Distinct needles logged
+// (capped) so a future stall names what the guest is searching for.
+void log_search_needle(const char* fn, const std::string& needle) {
+  static std::mutex mu; static std::unordered_set<std::string> seen;
+  std::lock_guard<std::mutex> lk(mu);
+  if (seen.size() >= 64 || !seen.insert(needle).second) return;
+  std::fprintf(stderr, "checkpoint str_search fn=%s needle=%s\n", fn,
+               needle.c_str());
+  std::fflush(stderr);
+}
 void s_strstr(GuestCtx& c) {
   uint8_t probe = 0;
   if (!guest_read(c, c.gpr[RCX], probe) || !guest_read(c, c.gpr[RDX], probe)) {
     str_scan_stop("strstr", c.gpr[RCX], 0); c.gpr[RAX] = 0; return;
   }
-  std::string hay = read_narrow(c, c.gpr[RCX], (size_t)kStrScanCap);
-  std::string needle = read_narrow(c, c.gpr[RDX], 1 << 16);
-  size_t pos = needle.empty() ? 0 : hay.find(needle);
-  if (pos == std::string::npos && hay.size() >= kStrScanCap)
-    str_scan_stop("strstr", c.gpr[RCX], hay.size());
-  c.gpr[RAX] = pos == std::string::npos ? 0 : c.gpr[RCX] + pos;
+  char needle[512]; size_t nlen = 0;
+  while (nlen < sizeof(needle) - 1) {
+    uint8_t v = 0;
+    if (!guest_read(c, c.gpr[RDX] + nlen, v) || !v) break;
+    needle[nlen++] = (char)v;
+  }
+  needle[nlen] = 0;
+  if (!nlen) { c.gpr[RAX] = c.gpr[RCX]; return; }
+  log_search_needle("strstr", std::string(needle, nlen));
+  uint64_t scanned = 0;
+  while (scanned < kStrScanCap) {
+    uint64_t cur = c.gpr[RCX] + scanned;
+    if (c.identity_mem && !guest_page_mapped(cur)) break;
+    size_t chunk = (size_t)std::min<uint64_t>(kStrScanCap - scanned, 0x1000);
+    if (c.identity_mem) chunk = std::min(chunk, (size_t)(0x1000 - (cur & 0xFFF)));
+    const char* p = (const char*)guest_ptr(c, cur);
+    for (size_t i = 0; i < chunk; i++) {
+      if (!p[i]) { c.gpr[RAX] = 0; return; }
+      if (p[i] != needle[0]) continue;
+      size_t j = 1;
+      while (j < nlen) {
+        uint8_t v = 0;
+        if (!guest_read(c, cur + i + j, v) || v != (uint8_t)needle[j]) break;
+        j++;
+      }
+      if (j == nlen) { c.gpr[RAX] = cur + i; return; }
+    }
+    scanned += chunk;
+  }
+  str_scan_stop("strstr", c.gpr[RCX], scanned);
+  c.gpr[RAX] = 0;
 }
 void s_wcschr(GuestCtx& c) {
   uint16_t want = (uint16_t)c.gpr[RDX];
@@ -437,12 +478,49 @@ void s_wcsstr(GuestCtx& c) {
   if (!guest_read(c, c.gpr[RCX], probe) || !guest_read(c, c.gpr[RDX], probe)) {
     str_scan_stop("wcsstr", c.gpr[RCX], 0); c.gpr[RAX] = 0; return;
   }
-  std::u16string hay = read_wide(c, c.gpr[RCX], (size_t)kStrScanCap);
-  std::u16string needle = read_wide(c, c.gpr[RDX], 1 << 16);
-  size_t pos = needle.empty() ? 0 : hay.find(needle);
-  if (pos == std::u16string::npos && hay.size() >= kStrScanCap)
-    str_scan_stop("wcsstr", c.gpr[RCX], hay.size());
-  c.gpr[RAX] = pos == std::u16string::npos ? 0 : c.gpr[RCX] + pos * 2;
+  uint16_t needle[512]; size_t nlen = 0;
+  while (nlen < 511) {
+    uint16_t v = 0;
+    if (!guest_read(c, c.gpr[RDX] + nlen * 2, v) || !v) break;
+    needle[nlen++] = v;
+  }
+  if (!nlen) { c.gpr[RAX] = c.gpr[RCX]; return; }
+  {
+    std::string narrow;
+    for (size_t i = 0; i < nlen && i < 128; i++)
+      narrow.push_back(needle[i] < 0x80 ? (char)needle[i] : '?');
+    log_search_needle("wcsstr", narrow);
+  }
+  uint64_t scanned = 0;  // units
+  while (scanned < kStrScanCap) {
+    uint64_t cur = c.gpr[RCX] + scanned * 2;
+    if (c.identity_mem && !guest_page_mapped(cur)) break;
+    size_t chunk = (size_t)std::min<uint64_t>(kStrScanCap - scanned, 0x800);
+    if (c.identity_mem) {
+      size_t to_page = (0x1000 - (size_t)(cur & 0xFFF)) / 2;
+      if (!to_page) {  // unit straddles page: checked single step
+        uint16_t v = 0;
+        if (!guest_read(c, cur, v) || !v) { c.gpr[RAX] = 0; return; }
+        scanned++; continue;
+      }
+      chunk = std::min(chunk, to_page);
+    }
+    const uint16_t* p = (const uint16_t*)guest_ptr(c, cur);
+    for (size_t i = 0; i < chunk; i++) {
+      if (!p[i]) { c.gpr[RAX] = 0; return; }
+      if (p[i] != needle[0]) continue;
+      size_t j = 1;
+      while (j < nlen) {
+        uint16_t v = 0;
+        if (!guest_read(c, cur + (i + j) * 2, v) || v != needle[j]) break;
+        j++;
+      }
+      if (j == nlen) { c.gpr[RAX] = cur + i * 2; return; }
+    }
+    scanned += chunk;
+  }
+  str_scan_stop("wcsstr", c.gpr[RCX], scanned);
+  c.gpr[RAX] = 0;
 }
 
 // ---- KERNEL32 module / process misc ----
