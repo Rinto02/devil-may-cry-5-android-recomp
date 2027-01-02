@@ -7,7 +7,6 @@
 #include <unordered_map>
 #include <string>
 #include <limits>
-#include <map>
 #include <vector>
 namespace dmc5rt {
 namespace {
@@ -24,26 +23,19 @@ std::unordered_map<uint64_t, HostBlock>& host_blocks() {
   static std::unordered_map<uint64_t, HostBlock> m;
   return m;
 }
-// Freed blocks by size. The old linear scan over every block, under
-// the global lock, was 7.6% of gameplay CPU samples (2027-01-02).
-std::multimap<size_t, uint64_t>& free_blocks() {
-  static std::multimap<size_t, uint64_t> m;
-  return m;
-}
 uint64_t guest_alloc_identity(GuestCtx& ctx, size_t bytes) {
   if (!bytes || bytes > (1ull << 31)) return 0;
   if (bytes > SIZE_MAX - 256) return 0;
   size_t requested = (bytes + 15) & ~size_t(15);
   if (requested < bytes) return 0;
   std::lock_guard<std::mutex> lk(host_blocks_mutex());
-  auto fit = free_blocks().lower_bound(requested);  // best fit
-  if (fit != free_blocks().end()) {
-    uint64_t key = fit->second;
-    free_blocks().erase(fit);
-    HostBlock& block = host_blocks()[key];
-    block.live = true;
-    std::memset(block.ptr, 0, block.size);
-    return key;
+  for (auto& kv : host_blocks()) {
+    HostBlock& block = kv.second;
+    if (!block.live && block.size >= requested) {
+      block.live = true;
+      std::memset(block.ptr, 0, block.size);
+      return kv.first;
+    }
   }
   void* p = std::calloc(1, requested + 256);
   if (!p) return 0;
@@ -80,10 +72,7 @@ bool guest_free(GuestCtx& ctx, uint64_t guest_ptr) {
   std::lock_guard<std::mutex> lk(host_blocks_mutex());
   auto it = host_blocks().find(guest_untag(guest_ptr));
   if (it == host_blocks().end()) return false;
-  if (it->second.live) {  // a double free must not list it twice
-    it->second.live = false;
-    free_blocks().emplace(it->second.size, it->first);
-  }
+  it->second.live = false;
   return true;
 }
 static std::unordered_map<std::string, ShimFn>& shims() {
