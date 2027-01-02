@@ -52,16 +52,20 @@ const int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT,
  * and exported symbol the CPU time went to. */
 #define PROF_N 65536
 static uintptr_t g_prof_pc[PROF_N];
+static uintptr_t g_prof_lr[PROF_N];
 static unsigned g_prof_i;
 static void on_prof(int, siginfo_t*, void* uc) {
     ucontext_t* u = static_cast<ucontext_t*>(uc);
 #if defined(__aarch64__)
     uintptr_t pc = u->uc_mcontext.pc;
+    uintptr_t lr = u->uc_mcontext.regs[30];
 #else
     uintptr_t pc = u->uc_mcontext.gregs[REG_RIP];
+    uintptr_t lr = 0;
 #endif
     unsigned i = __atomic_fetch_add(&g_prof_i, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&g_prof_pc[i % PROF_N], pc, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_prof_lr[i % PROF_N], lr, __ATOMIC_RELAXED);
 }
 static void* prof_report(void*) {
     unsigned done = 0;
@@ -70,7 +74,7 @@ static void* prof_report(void*) {
         unsigned end = __atomic_load_n(&g_prof_i, __ATOMIC_RELAXED);
         unsigned n = end - done;
         if (n > PROF_N) n = PROF_N;
-        std::map<std::string, unsigned> mods, syms;
+        std::map<std::string, unsigned> mods, syms, callers;
         for (unsigned k = end - n; k != end; k++) {
             uintptr_t pc = __atomic_load_n(&g_prof_pc[k % PROF_N], __ATOMIC_RELAXED);
             Dl_info d;
@@ -82,6 +86,19 @@ static void* prof_report(void*) {
             }
             mods[mod]++;
             syms[mod + ":" + sym]++;
+            /* Who called into libc/linker: lr is exact for leaf
+             * functions, a hint for the rest. */
+            if (mod == "libc.so" || mod == "linker64" || mod == "libc++_shared.so") {
+                uintptr_t lr = __atomic_load_n(&g_prof_lr[k % PROF_N], __ATOMIC_RELAXED);
+                std::string from = "?";
+                Dl_info c;
+                if (lr && dladdr(reinterpret_cast<void*>(lr), &c) && c.dli_fname) {
+                    const char* b = strrchr(c.dli_fname, '/');
+                    from = std::string(b ? b + 1 : c.dli_fname) + ":" +
+                           (c.dli_sname ? c.dli_sname : "?");
+                }
+                callers[mod + ":" + sym + " <- " + from]++;
+            }
         }
         done = end;
         if (!n) continue;
@@ -96,6 +113,7 @@ static void* prof_report(void*) {
         fprintf(stderr, "checkpoint prof samples=%u\n", n);
         top("prof_module", mods, 8);
         top("prof_symbol", syms, 25);
+        top("prof_caller", callers, 20);
         fflush(stderr);
     }
     return nullptr;
