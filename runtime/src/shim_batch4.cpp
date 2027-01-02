@@ -9,6 +9,7 @@
 #endif
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -1124,11 +1125,77 @@ bool steam_write_atomic(const std::string& path, const uint8_t* data,
 #endif
   return true;
 }
+// The player's own <GAME_DIR>/win64_save is the primary home of the
+// save files: load from it, create folder + file there if missing.
+// The app-private copy stays as a backup / fallback.
+std::string steam_lower(std::string s) {
+  for (char& ch : s) ch = (char)std::tolower((unsigned char)ch);
+  return s;
+}
+// "./win64_save/x.bin", "win64_save\\x.bin" or the flattened
+// "._win64_save_x.bin" -> "x.bin"; anything else -> "".
+std::string steam_save_base(const std::string& name) {
+  const std::string flat_pre = "._win64_save_";
+  std::string base;
+  if (name.rfind(flat_pre, 0) == 0) {
+    base = name.substr(flat_pre.size());
+  } else {
+    std::string p = name;
+    for (char& ch : p) if (ch == '\\') ch = '/';
+    size_t cut = p.find_last_of('/');
+    if (cut == std::string::npos) return "";
+    std::string dir = steam_lower(p.substr(0, cut));
+    if (dir != "win64_save" && dir != "./win64_save") return "";
+    base = p.substr(cut + 1);
+  }
+  if (base.size() < 5 || base.find_first_of("/\\:") != std::string::npos ||
+      steam_lower(base.substr(base.size() - 4)) != ".bin")
+    return "";
+  return base;
+}
+// Existing entry matching case-insensitively, else dir/want.
+std::filesystem::path steam_child(const std::filesystem::path& dir,
+                                  const std::string& want) {
+  std::error_code ec;
+  std::filesystem::path exact = dir / want;
+  if (std::filesystem::exists(exact, ec)) return exact;
+  for (auto& e : std::filesystem::directory_iterator(dir, ec))
+    if (steam_lower(e.path().filename().string()) == steam_lower(want))
+      return e.path();
+  return exact;
+}
+std::string steam_game_save_path(const std::string& name) {
+  std::string base = steam_save_base(name);
+  if (base.empty()) return "";
+  for (const char* var : {"GAME_DIR", "DMC5RT_GAME_DIR"}) {
+    const char* d = std::getenv(var);
+    if (d && *d)
+      return steam_child(steam_child(d, "win64_save"), base).string();
+  }
+  return "";
+}
+// Marker: the last game-folder write failed, so the private copy is
+// the newer one until a later write succeeds.
+std::string steam_pending_path(const std::string& name) {
+  std::string base = steam_save_base(name);
+  return base.empty() ? "" : save_dir() + "/steam_pending/" + base;
+}
+bool steam_private_is_newer(const std::string& name,
+                            const std::string& game) {
+  std::error_code ec;
+  if (!std::filesystem::exists(steam_pending_path(name), ec)) return false;
+  auto mine = std::filesystem::last_write_time(steam_remote_path(name), ec);
+  if (ec) return false;
+  auto theirs = std::filesystem::last_write_time(game, ec);
+  return ec || mine >= theirs;
+}
 std::string steam_mirror_path(const std::string& name) {
   // Mirror is the guest local-file view: win64_save/<basename>, NOT
   // the flattened steam name (win64_save_data000.bin) the guest
   // never looks for -- views diverged (audit 2027-01-01).
-  std::string flat = std::filesystem::path(name).filename().string();
+  std::string flat = steam_save_base(name);
+  if (flat.empty())
+    flat = std::filesystem::path(name).filename().string();
   if (flat.empty() || flat == "." || flat == "..") return "";
   const char* root = std::getenv("DMC5RT_GUEST_ROOT");
   std::string base = root && *root ? root : "guest_fs";
@@ -1145,7 +1212,24 @@ bool steam_remote_write(const std::string& name, const uint8_t* data,
       "checkpoint save_persist write name=%s bytes=%zu steam=%d "
       "mirror=%d dir=%s\n", name.c_str(), n, ok ? 1 : 0, mok ? 1 : 0,
       save_dir().c_str());
-  return ok;
+  std::string game = steam_game_save_path(name);
+  if (game.empty()) return ok;
+  std::error_code ec;
+  // Keep the file the player had before we first overwrite it.
+  std::string backup = game + ".bak-orig";
+  if (std::filesystem::exists(game, ec) &&
+      !std::filesystem::exists(backup, ec))
+    std::filesystem::copy_file(game, backup, ec);
+  errno = 0;
+  bool gok = steam_write_atomic(game, data, n);
+  int err = errno;
+  std::string pending = steam_pending_path(name);
+  if (gok) std::filesystem::remove(pending, ec);
+  else steam_write_atomic(pending, data, 0);
+  std::fprintf(stderr,
+      "checkpoint save_game_folder write path=%s bytes=%zu ret=%d "
+      "errno=%d\n", game.c_str(), n, gok ? 1 : 0, gok ? 0 : err);
+  return ok || gok;
 }
 bool steam_remote_read(const std::string& name, std::vector<uint8_t>& out) {
   static bool probed = false;
@@ -1163,43 +1247,30 @@ bool steam_remote_read(const std::string& name, std::vector<uint8_t>& out) {
   }
   std::string path = steam_remote_path(name);
   if (path.empty()) return false;
-  FILE* f = std::fopen(path.c_str(), "rb");
+  FILE* f = nullptr;
+  std::string game = steam_game_save_path(name);
+  if (!game.empty() && !steam_private_is_newer(name, game)) {
+    f = std::fopen(game.c_str(), "rb");
+    static std::atomic<int> slot_logs{0};
+    if (f && slot_logs.fetch_add(1) < 32)
+      std::fprintf(stderr,
+          "checkpoint save_game_folder read name=%s path=%s\n",
+          name.c_str(), game.c_str());
+  }
+  if (!f) f = std::fopen(path.c_str(), "rb");
   if (!f) {  // fall back to the guest_fs/win64_save mirror
     std::string mirror = steam_mirror_path(name);
     if (!mirror.empty()) f = std::fopen(mirror.c_str(), "rb");
-    if (!f) {  // game-folder win64_save slot file (device
-      // 2027-01-02: GameHub-created win64_save/data001Slot.bin
-      // 4.72MB in the player's game folder; guest slot scan
-      // must see it. Read-only here -- writes go to steam_remote
-      // + guest-root mirror, GameHub file never overwritten.)
-      std::string base_name =
-          std::filesystem::path(name).filename().string();
-      for (const char* var : {"GAME_DIR", "DMC5RT_GAME_DIR"}) {
-        const char* d = std::getenv(var);
-        if (!d || !*d || base_name.empty()) continue;
-        std::string cand = std::string(d) + "/win64_save/" + base_name;
-        f = std::fopen(cand.c_str(), "rb");
-        if (f) {
-          static std::atomic<int> slot_logs{0};
-          if (slot_logs.fetch_add(1) < 16)
-            std::fprintf(stderr,
-                "checkpoint save_slot_resolve name=%s host=%s "
-                "source=game_folder_win64_save\n",
-                name.c_str(), cand.c_str());
-          break;
-        }
-      }
-    }
-    if (!f) {  // legacy flattened mirror name from older builds
-      std::string legacy = std::filesystem::path(
-          steam_remote_path(name)).filename().string();
-      const char* root = std::getenv("DMC5RT_GUEST_ROOT");
-      std::string base = root && *root ? root : "guest_fs";
-      if (!legacy.empty())
-        f = std::fopen((base + "/win64_save/" + legacy).c_str(), "rb");
-    }
-    if (!f) return false;
   }
+  if (!f) {  // legacy flattened mirror name from older builds
+    std::string legacy =
+        std::filesystem::path(path).filename().string();
+    const char* root = std::getenv("DMC5RT_GUEST_ROOT");
+    std::string base = root && *root ? root : "guest_fs";
+    if (!legacy.empty())
+      f = std::fopen((base + "/win64_save/" + legacy).c_str(), "rb");
+  }
+  if (!f) return false;
   out.clear();
   uint8_t buf[8192]; size_t n;
   while ((n = std::fread(buf, 1, sizeof buf, f)) > 0)
@@ -1232,13 +1303,14 @@ std::vector<std::string> steam_remote_list() {
       std::string n = e.path().filename().string();
       std::string low = n;
       for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
-      bool slot = low.rfind("data", 0) == 0 &&
-          low.find("slot.bin") != std::string::npos;
-      if (!slot) continue;
+      bool save = low.rfind("data", 0) == 0 && low.size() > 4 &&
+          low.compare(low.size() - 4, 4, ".bin") == 0;
+      if (!save) continue;
       std::string key = "._win64_save_" + n;
-      if (std::find(v.begin(), v.end(), key) == v.end() &&
-          std::find(v.begin(), v.end(), n) == v.end())
-        v.push_back(key);
+      bool seen = std::any_of(v.begin(), v.end(), [&](const std::string& k) {
+        return steam_lower(k) == steam_lower(key) || steam_lower(k) == low;
+      });
+      if (!seen) v.push_back(key);
     }
   };
   { const char* root = std::getenv("DMC5RT_GUEST_ROOT");
@@ -1802,6 +1874,12 @@ void steam_dispatch(GuestCtx& c, int slot) {
           if (slot == 6) {  // mirror too, else fallback resurrects it
             std::string mirror = steam_mirror_path(name);
             if (!mirror.empty()) std::filesystem::remove(mirror, ec);
+            // Game-folder file is renamed, not destroyed.
+            std::string game = steam_game_save_path(name);
+            if (!game.empty() && std::filesystem::exists(game, ec)) {
+              std::filesystem::rename(game, game + ".deleted", ec);
+              ok = !ec;
+            }
           }
           return done(ok ? 1 : 0);
         }
@@ -1879,8 +1957,13 @@ void steam_dispatch(GuestCtx& c, int slot) {
           return done(found ? (uint64_t)(uint32_t)data.size() : 0);
         }
         case 16: {                           // GetFileTimestamp
-          std::string path = steam_remote_path(A[0] ? rn(c, A[0], 512) : "");
+          std::string name = A[0] ? rn(c, A[0], 512) : "";
+          std::string path = steam_remote_path(name);
           std::error_code ec;
+          std::string game = steam_game_save_path(name);
+          if (!game.empty() && std::filesystem::exists(game, ec) &&
+              !steam_private_is_newer(name, game))
+            path = game;
           auto t = std::filesystem::last_write_time(path, ec);
           if (ec) return done(0);
           auto secs = std::chrono::duration_cast<std::chrono::seconds>(

@@ -1,3 +1,6 @@
+#include <iterator>
+#include <filesystem>
+#include <fstream>
 // Phase F batch 4: sockets (loopback), offline WinHTTP/Steam, AGS,
 // toolhelp, setjmp/longjmp, honest failure codes.
 #include "dmc5rt/guest.h"
@@ -442,6 +445,49 @@ int main() {
   put8(A,"./win64_save/data999Slot.bin");
   CHECK(steam_call(remote,13,A)==0);
   CHECK(steam_call(remote,15,A)==0);
+  // Game folder win64_save is the primary save location.
+  {
+    namespace fs = std::filesystem;
+    fs::path game = fs::temp_directory_path() / "dmc5rt_game_save_test";
+    fs::remove_all(game); fs::create_directories(game);
+    setenv("GAME_DIR", game.string().c_str(), 1);
+    auto slurp = [](const fs::path& p) {
+      std::ifstream in(p, std::ios::binary);
+      return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    // Missing folder is created on write.
+    put8(A,"./win64_save/data002Slot.bin"); put8(B,"new-save");
+    CHECK(steam_call(remote,0,A,B,8)==1);
+    CHECK(slurp(game/"win64_save"/"data002Slot.bin")=="new-save");
+    // A file the player put there wins over the private copy.
+    { std::ofstream(game/"win64_save"/"data002Slot.bin") << "players-own-save"; }
+    CHECK(steam_call(remote,15,A)==16);
+    CHECK(steam_call(remote,1,A,C,64)==16);
+    CHECK(std::memcmp(ctx.mem+C,"players-own-save",16)==0);
+    // First overwrite keeps a backup of it.
+    CHECK(steam_call(remote,0,A,B,8)==1);
+    CHECK(slurp(game/"win64_save"/"data002Slot.bin.bak-orig")=="players-own-save");
+    // Game-folder-only files are enumerated with their real size.
+    { std::ofstream(game/"win64_save"/"data001Slot.bin") << "gamehub"; }
+    bool listed = false;
+    int64_t count = (int64_t)steam_call(remote,18);
+    for (int64_t i = 0; i < count; i++) {
+      guest_write(ctx,C,(int32_t)-1);
+      uint64_t nm = steam_call(remote,19,(uint64_t)i,C);
+      if (nm && std::strcmp((const char*)ctx.mem+nm,
+                            "./win64_save/data001Slot.bin")==0) {
+        int32_t sz=0; guest_read(ctx,C,sz); CHECK(sz==7); listed = true;
+      }
+    }
+    CHECK(listed);
+    // Delete renames, never destroys.
+    put8(A,"./win64_save/data001Slot.bin");
+    CHECK(steam_call(remote,6,A)==1);
+    CHECK(steam_call(remote,13,A)==0);
+    CHECK(fs::exists(game/"win64_save"/"data001Slot.bin.deleted"));
+    unsetenv("GAME_DIR");
+    fs::remove_all(game);
+  }
   // FileWriteStream quartet slots 9-12 round-trip.
   put8(A,"stream.dat"); put8(B,"stream-bytes");
   uint64_t wh = steam_call(remote,9,A);
