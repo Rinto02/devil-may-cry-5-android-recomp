@@ -128,6 +128,16 @@ if [ "$TEST" != 1 ] && [ -s "$OUT/unresolved-targets.txt" ]; then
 fi
 defs="$defs -DDMC5_LIB_STAMP=\"$STAMP\""
 echo "app_lib: stamp=$STAMP"
+# Stamp comes from HEAD at build time (no cache): print the commit
+# subject and warn when this clone is behind origin/main or dirty,
+# so a stale-clone build is visible in the terminal instead of
+# only in the device log after a wasted test (2027-01-02: pull
+# done, log stamp still previous commit).
+git -C "$ROOT" log -1 --format='app_lib: HEAD %h %s' 2>/dev/null || true
+behind=$(git -C "$ROOT" rev-list --count HEAD..origin/main 2>/dev/null || echo 0)
+[ "$behind" != 0 ] && echo "app_lib: WARN clone is $behind commit(s) behind origin/main -- git pull first, stamp will be old"
+[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ] && \
+  echo "app_lib: WARN working tree dirty -- stamp names HEAD, not the dirty code"
 echo "app_lib: runtime_opt=$RUNTIME_OPT generated_opt=$(cat "$OUT/opt-level" 2>/dev/null || echo unknown)"
 rt_objs=()
 for f in $srcs; do
@@ -161,9 +171,23 @@ for size_flags in "-Wl,--pack-dyn-relocs=android -Wl,--icf=all -Wl,--hash-style=
 done
 echo "app_lib: size_flags=${size_flags_used:-none} size_bytes=$(stat -c%s "$WORK/$NAME" 2>/dev/null || echo unknown)"
 [ "$linked" = 1 ] || { echo "FAIL: link"; tail -20 "$WORK/link.log"; exit 1; }
-cp "$WORK/$NAME" "$DEST/$NAME"
+# Atomic publish: copy beside, verify size, then rename. A direct
+# cp overwrote the destination in place, so Load libs during (or
+# after an interrupted) 900MB+ copy could import a partial/old
+# mix under the new name with no error anywhere.
+cp "$WORK/$NAME" "$DEST/$NAME.tmp"
+src_size=$(stat -c%s "$WORK/$NAME"); dst_size=$(stat -c%s "$DEST/$NAME.tmp")
+if [ "$src_size" != "$dst_size" ]; then
+  echo "FAIL: copy size mismatch src=$src_size dst=$dst_size (old lib left in place)"
+  rm -f "$DEST/$NAME.tmp"; exit 1
+fi
+mv -f "$DEST/$NAME.tmp" "$DEST/$NAME"
+# Sidecar so the phone can prove which build sits in DEST without
+# starting the game: cat Download/dmc5-app/libdmc5game.stamp.txt
+printf 'stamp=%s\nsize=%s\nbuilt=%s\n' "$STAMP" "$dst_size" \
+  "$(date '+%Y-%m-%d %H:%M:%S')" > "$DEST/${NAME%.so}.stamp.txt"
 if [ -n "${PREFIX:-}" ] && [ -f "$PREFIX/lib/libc++_shared.so" ]; then
   cp "$PREFIX/lib/libc++_shared.so" "$DEST/"
 fi
 command -v readelf >/dev/null && readelf -d "$DEST/$NAME" | grep NEEDED || true
-echo "app_lib: OK $DEST/$NAME"
+echo "app_lib: OK $DEST/$NAME stamp=$STAMP size=$dst_size"

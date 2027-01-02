@@ -117,6 +117,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private LinearLayout actionBar, libBar;
     private Button logButton;
     private GamepadView gamepad;
+    // True while Load libs is still copying (the game lib is
+    // 900MB+, SAF copy takes a while). START during the copy ran
+    // the OLD applib copy, so the log stamp stayed on the previous
+    // commit even after a fresh build+load (2027-01-02).
+    private volatile boolean libImportRunning = false;
     private boolean gameStarted = false;
     private boolean surfaceLostAfterStart = false;
     private boolean libStarted = false;
@@ -663,6 +668,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private void runLib(String name, boolean needsGame) {
         if (!nativeLoaded) return;
+        if (libImportRunning) {
+            showStatus("[app-lib] Load libs still copying -- wait for "
+                    + "\"loaded\" status, then START (old lib would run)");
+            return;
+        }
         File lib = new File(libDir(), name);
         if (!lib.isFile()) {
             showStatus("[app-lib] " + name + " not loaded yet: use Load libs");
@@ -810,14 +820,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void importLibs(List<Uri> uris) {
+        libImportRunning = true;
+        try {
+            importLibsInner(uris);
+        } finally {
+            libImportRunning = false;
+        }
+    }
+
+    private void importLibsInner(List<Uri> uris) {
         StringBuilder done = new StringBuilder();
         File dir = libDir();
         dir.mkdirs();
         for (Uri uri : uris) {
             String name = null;
+            long expectSize = -1;
             try (Cursor c = getContentResolver().query(uri,
-                    new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-                if (c != null && c.moveToFirst()) name = c.getString(0);
+                    new String[]{OpenableColumns.DISPLAY_NAME,
+                            OpenableColumns.SIZE}, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    name = c.getString(0);
+                    if (!c.isNull(1)) expectSize = c.getLong(1);
+                }
             }
             if (GEN_LIB.equals(name)) name = GAME_LIB; // Termux alias
             if (!GAME_LIB.equals(name) && !TEST_LIB.equals(name) && !CXX_LIB.equals(name)) {
@@ -835,12 +859,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 done.append("FAIL ").append(name).append(": ").append(e).append("; ");
                 continue;
             }
+            if (expectSize >= 0 && tmp.length() != expectSize) {
+                long got = tmp.length();
+                tmp.delete();
+                done.append("FAIL ").append(name).append(": copied ")
+                        .append(got).append(" of ")
+                        .append(expectSize).append(" bytes; ");
+                continue;
+            }
             tmp.setReadOnly();
             File dst = new File(dir, name);
             done.append(tmp.renameTo(dst) ? "loaded " : "FAIL rename ")
                     .append(name).append(" (").append(dst.length()).append(" bytes); ");
         }
-        showStatus("[app-lib] " + done);
+        showStatus("[app-lib] " + done + "-- copy done, START now");
     }
 
 
