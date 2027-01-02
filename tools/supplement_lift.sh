@@ -484,7 +484,10 @@ if ! ls "$GEN"/$SUPP_GLOB | xargs -P "$WORKERS" -I{} bash -c '
         echo "compile abort $2 rc=$rc; split into $(echo "$parts" | wc -l) parts"
         mkdir -p "$OUT/quarantine"
         mv "$1" "$OUT/quarantine/" 2>/dev/null || true
-        rm -f "$OUT/obj/$2.o.tmp"
+        # Drop the stale parent object too: parts replace it, and a
+        # leftover android24-era parent .o trips the build_app_lib
+        # TLS guard (device 2027-01-02: supp-r1-0003-ddb5370a.o).
+        rm -f "$OUT/obj/$2.o.tmp" "$OUT/obj/$2.o" "$OUT/obj/$2.o.flags"
         ok=1
         for pf in $parts; do
           pb=$(basename "$pf" .c)

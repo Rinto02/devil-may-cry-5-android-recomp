@@ -56,6 +56,25 @@ else
   # emutls (android24) chunk objects fails/mismatches, so refuse
   # and name the recompile instead of producing a broken lib.
   if [ -n "$TARGET_CFLAGS" ]; then
+    # Split-parent cleanup: a chunk split into -p1..-p4 parts (OOM
+    # abort in supplement, timeout in compile_generated) replaces
+    # the parent object. Older supplement runs quarantined only
+    # the .c, leaving a stale android24 parent .o that trips this
+    # guard forever (device 2027-01-02: supp-r1-0003-ddb5370a.o,
+    # parts compiled). If all 4 parts exist, quarantine the parent
+    # .o/.flags here so lib build alone finishes -- no supplement
+    # rerun for an already-split chunk.
+    for _o in "${objs[@]}"; do
+      _base="${_o%.o}"
+      if [ -s "$_base-p1.o" ] && [ -s "$_base-p2.o" ] && \
+         [ -s "$_base-p3.o" ] && [ -s "$_base-p4.o" ]; then
+        mkdir -p "$OUT/quarantine"
+        mv "$_o" "$OUT/quarantine/" 2>/dev/null || true
+        [ -f "$_o.flags" ] && mv "$_o.flags" "$OUT/quarantine/" 2>/dev/null || true
+        echo "app_lib: quarantine split parent $(basename "$_o") (parts p1-p4 present)"
+      fi
+    done
+    collect_objs
     _bad=0; _bad_list=""
     for _o in "${objs[@]}"; do
       if ! grep -qF "target=$TARGET_CFLAGS" "$_o.flags" 2>/dev/null; then
