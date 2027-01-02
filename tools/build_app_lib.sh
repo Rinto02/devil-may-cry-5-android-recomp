@@ -175,19 +175,59 @@ echo "app_lib: size_flags=${size_flags_used:-none} size_bytes=$(stat -c%s "$WORK
 # cp overwrote the destination in place, so Load libs during (or
 # after an interrupted) 900MB+ copy could import a partial/old
 # mix under the new name with no error anywhere.
-cp "$WORK/$NAME" "$DEST/$NAME.tmp"
-src_size=$(stat -c%s "$WORK/$NAME"); dst_size=$(stat -c%s "$DEST/$NAME.tmp")
+# Cost: DEST needs one extra lib-size of free space during the
+# copy. A failed cp (ENOSPC) used to leave the partial .tmp
+# behind eating that space, so every retry failed the same way
+# and only the old libs sat in DEST (device 2027-01-02: "only
+# libc++_shared built, libdmc5 did not"). Clean our tmp first,
+# check space up front, and never leave a partial tmp.
+rm -f "$DEST/$NAME.tmp"
+src_size=$(stat -c%s "$WORK/$NAME")
+avail_kb=$(df -kP "$DEST" 2>/dev/null | awk 'NR==2 {print $4}')
+if [ -n "$avail_kb" ] && [ "$avail_kb" -lt $((src_size / 1024 + 10240)) ]; then
+  echo "FAIL: not enough free space in $DEST for atomic publish: need $((src_size / 1048576))MB free, have $((avail_kb / 1024))MB (old lib left in place)"
+  exit 1
+fi
+if ! cp "$WORK/$NAME" "$DEST/$NAME.tmp"; then
+  echo "FAIL: copy to $DEST/$NAME.tmp failed (old lib left in place)"
+  rm -f "$DEST/$NAME.tmp"; exit 1
+fi
+dst_size=$(stat -c%s "$DEST/$NAME.tmp")
 if [ "$src_size" != "$dst_size" ]; then
   echo "FAIL: copy size mismatch src=$src_size dst=$dst_size (old lib left in place)"
   rm -f "$DEST/$NAME.tmp"; exit 1
 fi
-mv -f "$DEST/$NAME.tmp" "$DEST/$NAME"
+if ! mv -f "$DEST/$NAME.tmp" "$DEST/$NAME"; then
+  echo "FAIL: rename $DEST/$NAME.tmp -> $DEST/$NAME failed (old lib left in place)"
+  rm -f "$DEST/$NAME.tmp"; exit 1
+fi
+# /sdcard FUSE rename-over can keep the old file's mtime, making a
+# fresh lib look unbuilt in a file listing (device 2027-01-02:
+# stamp built=09:12, ls showed 08:26). Touch so the listing
+# agrees with the stamp; verify the published size too.
+touch "$DEST/$NAME" 2>/dev/null || true
+final_size=$(stat -c%s "$DEST/$NAME")
+if [ "$src_size" != "$final_size" ]; then
+  echo "FAIL: published size mismatch src=$src_size dst=$final_size"
+  exit 1
+fi
 # Sidecar so the phone can prove which build sits in DEST without
 # starting the game: cat Download/dmc5-app/libdmc5game.stamp.txt
 printf 'stamp=%s\nsize=%s\nbuilt=%s\n' "$STAMP" "$dst_size" \
   "$(date '+%Y-%m-%d %H:%M:%S')" > "$DEST/${NAME%.so}.stamp.txt"
+# Shared copy is last and warn-only: the game lib above is the
+# deliverable, a shared-copy hiccup must not hide its OK line.
 if [ -n "${PREFIX:-}" ] && [ -f "$PREFIX/lib/libc++_shared.so" ]; then
-  cp "$PREFIX/lib/libc++_shared.so" "$DEST/"
+  if cp "$PREFIX/lib/libc++_shared.so" "$DEST/"; then
+    echo "app_lib: libc++_shared.so copied"
+  else
+    echo "app_lib: WARN libc++_shared.so copy failed (game lib OK)"
+  fi
 fi
 command -v readelf >/dev/null && readelf -d "$DEST/$NAME" | grep NEEDED || true
 echo "app_lib: OK $DEST/$NAME stamp=$STAMP size=$dst_size"
+# Terminal proof both libs + stamp, so "which one built" is
+# answered by this listing, not file-manager timestamps.
+ls -l "$DEST/$NAME" "$DEST/${NAME%.so}.stamp.txt" \
+  ${PREFIX:+"$DEST/libc++_shared.so"} 2>/dev/null || true
+cat "$DEST/${NAME%.so}.stamp.txt"
