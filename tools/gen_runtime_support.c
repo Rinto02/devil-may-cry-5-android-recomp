@@ -359,10 +359,13 @@ static int route_special(void *cpu, uint64_t target) {
         return 1;
     }
     /* Registered guest-fn VAs (GetProcAddress 0x7FF2..., DX11 COM
-     * vtable slots 0x7FF1...): bridge into the shim registry.
+     * vtable slots 0x7FF1..., MF COM 0x7FF38...): bridge into
+     * the shim registry. Device 2027-01-02 Vergil loading crash:
+     * MF base 0x7FF380000000 was outside the old <0x7FF30 range,
+     * guard skip_return_0 x5 then caller 0x1428ba711 null deref.
      * Device #5300 guard-aborted calling the first GetProcAddress
      * result because only IMPORT_BASE was routable. */
-    if (target >= 0x7FF100000000ULL && target < 0x7FF300000000ULL) {
+    if (target >= 0x7FF100000000ULL && target < 0x7FF400000000ULL) {
         if (g_dispatch_count < 256)
             fprintf(stderr,
                     "checkpoint dispatch #%lu target=0x%llx "
@@ -400,7 +403,7 @@ static int target_plausible(uint64_t t) {
      * resolving a nonsense L_ symbol. */
     if (t >= 0x140001000ULL && t < 0x144600000ULL) return 1;
     if (t >= IMPORT_BASE && t < IMPORT_END) return 1;
-    if (t >= 0x7FF100000000ULL && t < 0x7FF300000000ULL) return 1;
+    if (t >= 0x7FF100000000ULL && t < 0x7FF400000000ULL) return 1;
     if (t == EXIT_SENTINEL) return 1;
     return 0;
 }

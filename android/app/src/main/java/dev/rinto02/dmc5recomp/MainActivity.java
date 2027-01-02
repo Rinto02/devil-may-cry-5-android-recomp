@@ -154,7 +154,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         : getString(R.string.shell_status) + "\n" + nativeStatus
                                 + (milestone.isEmpty() ? "" : "\n" + milestone));
             }
-            if (hudView != null) hudView.setText(hudText());
+            if (hudView != null) { hudView.setText(hudText()); hudView.bringToFront(); }
             mirrorLogMaybe();
             handler.postDelayed(this, 1000);
         }
@@ -421,7 +421,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT);
         statusLp.setMargins(0, 0, 190, 0); // keep clear of the LOG button
         root.addView(statusView, statusLp);
-        // Simple one-line HUD, top-right under the LOG button
+        // Simple one-line HUD, top-right beside (left of) LOG button
         // (user request 2027-01-02): FPS / CPU / GPU / battery
         // temp only, screen stays clear. DXVK full HUD is off.
         hudView = new TextView(this);
@@ -434,7 +434,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT);
         hudLp.gravity = Gravity.TOP | Gravity.END;
-        hudLp.setMargins(0, 120, 8, 0); // below the LOG button
+        hudLp.setMargins(0, 8, 190, 0); // beside LOG, clear of RB/RT
         root.addView(hudView, hudLp);
         // Below the bars so their buttons win where they overlap.
         gamepad = new GamepadView(this, new GamepadView.Listener() {
