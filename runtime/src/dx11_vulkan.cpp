@@ -45,6 +45,14 @@ static std::atomic<uint64_t> g_fc_bridge_ns{0},g_fc_present_ns{0},g_fc_host_ns{0
 // printed top5 in frame_cost; hitch logger names >120ms present
 // intervals. Logger first, no behaviour change.
 static std::atomic<uint64_t> g_slot_ns[160];
+// Call-kind counters (Idea batch 2027-01-02, 13,587 calls/frame
+// flood): rate-limited print in draw_probe (every 60 presents),
+// TLS-batched publish in com_dispatch, real bridge work only --
+// dedupe-skipped setters counted separately, never as forwarded.
+enum CallKind { CK_DRAW, CK_DISPATCH, CK_BIND, CK_SETTER, CK_ACTION,
+                CK_PRESENT, CK_OTHER, CK_N };
+static std::atomic<uint64_t> g_ck[CK_N];
+static std::atomic<uint64_t> g_ck_dedupe_skipped{0};
 static bool g_init = false;
 bool dx11_init(void*) {
   g_init = true;
@@ -359,6 +367,7 @@ void draw_probe_print() {
       (double)(pr-last_present)/1e6/frames,
       (double)(cm-last_com)/frames,(double)(cx-last_ctx)/frames,
       (double)(dr-last_draw)/frames,(double)(di-last_disp)/frames);
+    uint64_t last_com_before=last_com;
     last_bridge=b;last_present=pr;last_com=cm;last_ctx=cx;last_host=ho;
     last_draw=dr;last_disp=di;
     static uint64_t last_slot_ns[160] = {};
@@ -376,6 +385,22 @@ void draw_probe_print() {
       "checkpoint frame_slots presents=%llu top=%s\n",
       (unsigned long long)dx11_present_count(),
       tops.empty()?"none":tops.c_str());
+    static uint64_t last_ck[CK_N] = {}, last_skip = 0;
+    uint64_t ck[CK_N], skip = g_ck_dedupe_skipped.load();
+    for (int i = 0; i < CK_N; i++) ck[i] = g_ck[i].load();
+    auto pf = [&](int i){ return (double)(ck[i]-last_ck[i])/frames; };
+    std::fprintf(stderr,
+      "checkpoint frame_kinds presents=%llu frame_ms=%.2f "
+      "draw=%.1f dispatch=%.1f bind=%.1f setter=%.1f action=%.1f "
+      "present=%.1f other=%.1f dedupe_skipped=%.1f real_per_frame=%.1f\n",
+      (unsigned long long)dx11_present_count(),
+      interval_ms?(double)interval_ms/60.0:0,
+      pf(CK_DRAW), pf(CK_DISPATCH), pf(CK_BIND), pf(CK_SETTER),
+      pf(CK_ACTION), pf(CK_PRESENT), pf(CK_OTHER),
+      (double)(skip-last_skip)/frames,
+      (double)((cm-last_com_before)-(skip-last_skip))/frames);
+    for (int i = 0; i < CK_N; i++) last_ck[i] = ck[i];
+    last_skip = skip;
   }
 }
 constexpr uint64_t kComBase = 0x7FF100000000ull;
@@ -2871,6 +2896,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         if (dedupe_gen[slot] == dedupe_cur_gen &&
             dedupe_hash[slot] == h && dedupe_self[slot] == self) {
           uint64_t n = ++dedupe_skipped;
+          g_ck_dedupe_skipped.fetch_add(1, std::memory_order_relaxed);
           if (n == 1 || n % 100000 == 0)
             std::fprintf(stderr,
                 "checkpoint setter_dedupe skipped=%llu seen=%llu "
@@ -4972,18 +4998,39 @@ void com_dispatch(GuestCtx& c, int slot) {
   auto fc_t0 = fc_sample ? std::chrono::steady_clock::now()
                          : std::chrono::steady_clock::time_point{};
   uint64_t self=c.gpr[RCX], rdx=c.gpr[RDX], r8=c.gpr[8], r9=c.gpr[9];
-  uint32_t kind = guest_range(c,self,160) ? field32(c,self,12) : 0;
+  // Root-cause cut beyond setter dedupe (2027-01-02): field32 ->
+  // guest_read -> guest_page_mapped VMA scan on EVERY COM call
+  // (13k+/frame). Self arrived via its own vtable, guest already
+  // dereferenced it: identity mode direct header read, no probe.
+  uint32_t kind = 0;
+  if (guest_range(c,self,160)) {
+    if (c.identity_mem) std::memcpy(&kind, guest_ptr(c,self)+12, 4);
+    else kind = field32(c,self,12);
+  }
   com_dispatch_inner(c, slot, kind);
   { // TLS-batched counters: 2 shared atomic RMW per COM call
     // bounced one cache line across guest threads (audit
     // 2027-01-02). Publish every 256 calls/thread; frame_cost
     // lag <256/thread, totals exact at publish.
     static thread_local uint64_t pend_com = 0, pend_ctx = 0;
+    static thread_local uint64_t pend_ck[CK_N] = {};
     pend_com++; if (kind == kContext) pend_ctx++;
+    int ck = CK_OTHER;
+    if (kind == kSwapChain && (slot == 8 || slot == 22)) ck = CK_PRESENT;
+    else if (kind == kContext) {
+      if (slot==12||slot==13||slot==20||slot==21||slot==38||slot==39||slot==40) ck = CK_DRAW;
+      else if (slot==41||slot==42) ck = CK_DISPATCH;
+      else if (slot==8||slot==25||slot==31||slot==33||slot==34||slot==59||slot==63||slot==67||slot==68) ck = CK_BIND;
+      else if (slot==7||slot==9||slot==10||slot==11||slot==16||slot==22||slot==23||slot==24||slot==26||slot==32||slot==35||slot==36||slot==43||slot==60||slot==61||slot==62||slot==64||slot==65||slot==66||slot==69||slot==70||slot==71) ck = CK_SETTER;
+      else if (slot>=14 && slot<=58) ck = CK_ACTION;
+    }
+    pend_ck[ck]++;
     if (pend_com >= 256) {
       g_fc_com_calls.fetch_add(pend_com, std::memory_order_relaxed);
       if (pend_ctx)
         g_fc_ctx_calls.fetch_add(pend_ctx, std::memory_order_relaxed);
+      for (int i = 0; i < CK_N; i++)
+        if (pend_ck[i]) { g_ck[i].fetch_add(pend_ck[i], std::memory_order_relaxed); pend_ck[i]=0; }
       pend_com = pend_ctx = 0;
     }
     if (fc_sample) {
