@@ -752,6 +752,7 @@ std::string g_steam_persona = "Player";
 std::map<std::string, std::string> g_steam_rich;
 std::map<uint64_t, bool> g_steam_calls;  // apicall -> io_failed
 std::set<uint64_t> g_steam_leaderboard_calls;
+std::string g_steam_leaderboard_name;  // local handle 1 (offline)
 std::atomic<uint64_t> g_steam_next_call{0x1000};
 std::atomic<uint64_t> g_steam_next_handle{0x100};
 struct SteamCallResult { uint64_t cb, call; };
@@ -2043,19 +2044,25 @@ void steam_dispatch(GuestCtx& c, int slot) {
         default: return done(0);
       }
     case kStStats: {
+      // ISteamUserStats011 exact header order (audit 2027-01-02):
+      // slots 14/15 were missing, so 16..42 were shifted -2 --
+      // guest 19 GetUserAchievement landed on ResetAllStats
+      // (achievement wipe), guest 22/23 leaderboard find got an
+      // invalid apicall, guest 15/24 string returns got integers.
+      // Int/float overloads are declaration order: int first.
       steam_stats_load();
       auto name = [&]() { return A[0] ? rn(c, A[0], 256) : std::string(); };
       switch (slot) {
         case 0: return done(1);              // RequestCurrentStats (local)
-        case 2:                              // GetStat int32 (MSVC overload order)
+        case 1:                              // GetStat int32
           if (A[1]) guest_write(c, A[1],
                                 (int32_t)g_steam_stat_i[name()]);
           return done(1);
-        case 1:                              // GetStat float (MSVC overload order)
+        case 2:                              // GetStat float
           if (A[1]) guest_write(c, A[1], g_steam_stat_f[name()]);
           return done(1);
-        case 4: g_steam_stat_i[name()] = (int32_t)A[1]; return done(1);  // SetStat int
-        case 3: {                            // SetStat float (xmm1, MSVC overload order)
+        case 3: g_steam_stat_i[name()] = (int32_t)A[1]; return done(1);  // SetStat int
+        case 4: {                            // SetStat float (xmm1)
           float v = 0;
           std::memcpy(&v, c.ymm[1], 4);
           g_steam_stat_f[name()] = v;
@@ -2071,7 +2078,7 @@ void steam_dispatch(GuestCtx& c, int slot) {
           if (!g_steam_ach.count(name()))
             g_steam_ach[name()] = (uint32_t)std::time(nullptr);
           return done(1);
-        case 8: g_steam_ach.erase(name()); return done(1);
+        case 8: g_steam_ach.erase(name()); return done(1);  // ClearAchievement
         case 9: {                            // GetAchievementAndUnlockTime
           auto it = g_steam_ach.find(name());
           if (A[1]) guest_write(c, A[1], (uint8_t)(it != g_steam_ach.end()));
@@ -2080,59 +2087,90 @@ void steam_dispatch(GuestCtx& c, int slot) {
           return done(1);
         }
         case 10: return done(steam_stats_save() ? 1 : 0);  // StoreStats
-        case 11: return done(0);             // achievement icon: none
-        case 12: return str_ret("");         // display attribute
+        case 11: return done(0);             // GetAchievementIcon: none
+        case 12: return str_ret("");         // GetAchievementDisplayAttribute
         case 13: return done(1);             // IndicateAchievementProgress
-        case 14: case 31: case 32: case 36: return fail_call();
-        case 20: case 21: {  // FindOrCreate/FindLeaderboard (local)
-          // Device 2026-12-30: slot23-era call returned call=0 and
-          // the title looped save-scan -> network-error dialog ->
-          // save-scan, never main menu. A zero SteamAPICall_t is
-          // invalid; complete locally with a found leaderboard
-          // (empty entries), no online claim.
+        case 14:                             // GetNumAchievements
+          // Only locally known (unlocked) achievements exist
+          // offline; slot15 enumerates exactly this set.
+          return done((uint64_t)g_steam_ach.size());
+        case 15: {                           // GetAchievementName(index)
+          uint32_t idx = (uint32_t)A[0];
+          if (idx >= g_steam_ach.size()) return str_ret("");
+          auto it = g_steam_ach.begin();
+          std::advance(it, idx);
+          return str_ret(it->first);
+        }
+        case 16:                             // RequestUserStats(SteamID)
+          return A[0] == kSteamIdLocal ? ok_call() : fail_call();
+        case 17: {                           // GetUserStat int32
+          bool local = A[0] == kSteamIdLocal;
+          if (A[2]) guest_write(c, A[2], local && A[1]
+              ? (int32_t)g_steam_stat_i[rn(c, A[1], 256)] : (int32_t)0);
+          return done(local ? 1 : 0);
+        }
+        case 18: {                           // GetUserStat float
+          bool local = A[0] == kSteamIdLocal;
+          if (A[2]) guest_write(c, A[2], local && A[1]
+              ? g_steam_stat_f[rn(c, A[1], 256)] : 0.0f);
+          return done(local ? 1 : 0);
+        }
+        case 19: case 20: {                  // GetUserAchievement[AndUnlockTime]
+          auto it = A[0] == kSteamIdLocal && A[1]
+              ? g_steam_ach.find(rn(c, A[1], 256)) : g_steam_ach.end();
+          if (A[2]) guest_write(c, A[2], (uint8_t)(it != g_steam_ach.end()));
+          if (slot == 20 && A[3])
+            guest_write(c, A[3], it == g_steam_ach.end() ? 0u : it->second);
+          return done(1);
+        }
+        case 21:                             // ResetAllStats(achievementsToo)
+          g_steam_stat_i.clear(); g_steam_stat_f.clear();
+          if (A[0]) g_steam_ach.clear();
+          return done(steam_stats_save() ? 1 : 0);
+        case 22: case 23: {  // FindOrCreate/FindLeaderboard (local)
+          // Device 2026-12-30: a zero SteamAPICall_t is invalid;
+          // the title looped save-scan -> network-error dialog.
+          // Complete locally with a found leaderboard (empty
+          // entries), no online claim.
           uint64_t call = steam_new_call(false);
           g_steam_leaderboard_calls.insert(call);
+          g_steam_leaderboard_name = name();
           std::fprintf(stderr,
               "checkpoint steam_call leaderboard_find slot=%d name=%s "
               "call=%llu local_offline=1\n", slot, name().c_str(),
               (unsigned long long)call);
           return done(call);
         }
-        case 26: case 27: case 29: case 30:
-          return ok_call();  // download/upload/attach: local empty
-        case 16:                             // GetUserStat int32 (MSVC overload order)
-          if (A[2]) guest_write(c, A[2], (int32_t)0);
-          return done(A[0] == kSteamIdLocal ? 1 : 0);
-        case 15:  // GetUserStat float (MSVC overload order)
+        case 24: return str_ret(g_steam_leaderboard_name);  // GetLeaderboardName
+        case 25: return done(0);             // GetLeaderboardEntryCount
+        case 26: return done(0);             // GetLeaderboardSortMethod: none
+        case 27: return done(0);             // GetLeaderboardDisplayType: none
+        case 28: case 29: case 31: case 32:
+          return ok_call();  // download/download-users/upload/attach: local empty
+        case 30: return done(0);             // GetDownloadedLeaderboardEntry
+        case 33: case 34: case 38: return fail_call();
+          // GetNumberOfCurrentPlayers / RequestGlobalAchievement-
+          // Percentages / RequestGlobalStats: server features.
+        case 35: case 36: {                  // Get[Next]MostAchievedAchievementInfo
+          if (A[0] && (int32_t)A[1] > 0) guest_write(c, A[0], (uint8_t)0);
           if (A[2]) guest_write(c, A[2], 0.0f);
-          return done(A[0] == kSteamIdLocal ? 1 : 0);
-        case 17: case 18: {
-          bool got = A[0] == kSteamIdLocal &&
-                     g_steam_ach.count(A[1] ? rn(c, A[1], 256) : "") != 0;
-          if (A[2]) guest_write(c, A[2], (uint8_t)(got ? 1 : 0));
-          if (slot == 18 && A[3]) guest_write(c, A[3], (uint32_t)0);
-          return done(1);
+          if (A[3]) guest_write(c, A[3], (uint8_t)0);
+          return done((uint64_t)(int64_t)-1);  // no global data offline
         }
-        case 19:                             // ResetAllStats
-          g_steam_stat_i.clear(); g_steam_stat_f.clear();
-          if (A[0]) g_steam_ach.clear();
-          return done(steam_stats_save() ? 1 : 0);
-        case 22: return str_ret("");         // leaderboard name
-        case 23: case 24: case 25: return done(0);
-        case 28: return done(0);             // downloaded entry
-        case 33: case 34: return done(0);    // most achieved info
-        case 35:
+        case 37:                             // GetAchievementAchievedPercent
           if (A[1]) guest_write(c, A[1], 0.0f);
           return done(0);
-        case 37: case 39:
+        case 39:                             // GetGlobalStat int64
           if (A[1]) guest_write(c, A[1], (int64_t)0);
           return done(0);
-        case 38: case 40:
+        case 40:                             // GetGlobalStat double
           if (A[1]) guest_write(c, A[1], 0.0);
           return done(0);
-        case 41: case 42:
-          if (A[1]) guest_write(c, A[1], (int32_t)0);
-          if (A[2]) guest_write(c, A[2], (int32_t)0);
+        case 41:                             // GetGlobalStatHistory int64
+          if (A[1] && (int32_t)A[2] >= 8) guest_write(c, A[1], (int64_t)0);
+          return done(0);                    // entries written: none
+        case 42:                             // GetGlobalStatHistory double
+          if (A[1] && (int32_t)A[2] >= 8) guest_write(c, A[1], 0.0);
           return done(0);
         default: return done(0);
       }

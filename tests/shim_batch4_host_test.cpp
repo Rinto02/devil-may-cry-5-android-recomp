@@ -378,7 +378,7 @@ int main() {
   // Completed APICall, empty local result: guest never waits and
   // ioFailure=0, so no connection-error popup offline.
   uint64_t stats = call(ST,"SteamUserStats");
-  uint64_t lb_call = steam_call(stats,20,A,0,0);  // FindOrCreateLeaderboard
+  uint64_t lb_call = steam_call(stats,22,A,0,0);  // FindOrCreateLeaderboard (011 slot22)
   CHECK(lb_call!=0);
   guest_write(ctx,B,(uint8_t)0);
   CHECK(steam_call(utils,11,lb_call,B)==1);   // IsAPICallCompleted
@@ -390,9 +390,9 @@ int main() {
   CHECK(steam_call(utils,12,lb_call)==0);     // failure reason: none
   // Stats/achievements round-trip + persist.
   put8(A,"kills");
-  CHECK(steam_call(stats,4,A,42)==1);         // SetStat int (MSVC overload)
+  CHECK(steam_call(stats,3,A,42)==1);         // SetStat int (011 slot3)
   guest_write(ctx,B,(int32_t)0);
-  CHECK(steam_call(stats,2,A,B)==1);          // GetStat int (MSVC overload)
+  CHECK(steam_call(stats,1,A,B)==1);          // GetStat int (011 slot1)
   int32_t stat_v=0; guest_read(ctx,B,stat_v); CHECK(stat_v==42);
   put8(A,"ACH_FIRST");
   CHECK(steam_call(stats,7,A)==1);            // SetAchievement
@@ -400,10 +400,41 @@ int main() {
   CHECK(steam_call(stats,6,A,B)==1 && ctx.mem[B]==1);
   CHECK(steam_call(stats,10)==1);             // StoreStats
   put8(A,"DMC5_SCORE");
-  CHECK(steam_call(stats,21,A)!=0);           // FindLeaderboard local call
-  CHECK(steam_call(stats,20,A,2,1)!=0);       // FindOrCreateLeaderboard
-  CHECK(steam_call(stats,26,1,0,1)!=0);    // DownloadEntries local
-  CHECK(steam_call(stats,29,1,0,100)!=0); // UploadScore local
+  CHECK(steam_call(stats,23,A)!=0);           // FindLeaderboard (011 slot23)
+  CHECK(steam_call(stats,22,A,2,1)!=0);       // FindOrCreateLeaderboard
+  CHECK(steam_call(stats,28,1,0,1)!=0);    // DownloadEntries (011 slot28)
+  CHECK(steam_call(stats,31,1,0,100)!=0); // UploadScore (011 slot31)
+  // ISteamUserStats011 slot audit 2027-01-02: 14/15 were missing,
+  // shifting 16..42 by -2. Guest 19 GetUserAchievement must NOT
+  // land on ResetAllStats (achievement wipe), 15/24 are string
+  // returns, float overloads are slots 2/4 (int first).
+  put8(A,"ratio"); float ratio_in = 2.5f;
+  std::memcpy(ctx.ymm[1], &ratio_in, 4);
+  CHECK(steam_call(stats,4,A)==1);            // SetStat float (xmm1)
+  guest_write(ctx,B,0.0f);
+  CHECK(steam_call(stats,2,A,B)==1);          // GetStat float
+  float ratio_out=0; guest_read(ctx,B,ratio_out); CHECK(ratio_out==2.5f);
+  CHECK(steam_call(stats,14)>=1);             // GetNumAchievements
+  uint64_t ach_name = steam_call(stats,15,0); // GetAchievementName(0)
+  CHECK(ach_name!=0 && ctx.mem[ach_name]!=0);
+  CHECK(steam_call(stats,15,9999)!=0 &&
+        ctx.mem[steam_call(stats,15,9999)]==0);  // out of range: ""
+  CHECK(steam_call(stats,16,steam_id)!=0);    // RequestUserStats local
+  put8(A,"kills"); guest_write(ctx,B,(int32_t)0);
+  CHECK(steam_call(stats,17,steam_id,A,B)==1);  // GetUserStat int
+  stat_v=0; guest_read(ctx,B,stat_v); CHECK(stat_v==42);
+  put8(A,"ACH_FIRST"); guest_write(ctx,B,(uint8_t)0);
+  CHECK(steam_call(stats,19,steam_id,A,B)==1);  // GetUserAchievement
+  CHECK(ctx.mem[B]==1);
+  guest_write(ctx,B,(uint8_t)0);
+  CHECK(steam_call(stats,6,A,B)==1 && ctx.mem[B]==1);  // NOT wiped
+  put8(A,"DMC5_SCORE");
+  CHECK(steam_call(stats,23,A)!=0);           // FindLeaderboard
+  uint64_t lb_name = steam_call(stats,24,1);  // GetLeaderboardName
+  CHECK(lb_name!=0 &&
+        std::strcmp((const char*)ctx.mem+lb_name,"DMC5_SCORE")==0);
+  CHECK(steam_call(stats,25,1)==0);           // entry count: empty
+  CHECK(steam_call(stats,37,A,B)==0);         // achieved percent: none
   // Remote storage backed by save_dir files.
   put8(A,"save1.dat"); put8(B,"hello-steam");
   CHECK(steam_call(remote,0,A,B,11)==1);      // FileWrite
