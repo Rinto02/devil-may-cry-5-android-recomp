@@ -2486,6 +2486,21 @@ void bb_pixel_sample(GuestCtx& c) {
   std::fflush(stderr);
 }
 
+// Array span probe cache (CPU batch 2027-01-02): guest_span_ok
+// scans the 16-entry recent-VMA list, and a setter array paid it
+// twice (dedupe hash + translation), bind arrays once, thousands
+// of times/frame, mostly for the same guest stack page. Cache the
+// last validated page per thread; a span inside it skips the scan.
+// Cross-page spans always take the full probe.
+bool span_ok_cached(GuestCtx& c, uint64_t a, uint64_t n) {
+  if (!c.identity_mem) return guest_span_ok(c, a, n, false);
+  static thread_local uint64_t page = 0;
+  uint64_t pg = a & ~0xfffull;
+  if (pg && pg == page && a + n - 1 < pg + 0x1000ull) return true;
+  if (!guest_span_ok(c, a, n, false)) return false;
+  if (a + n - 1 < pg + 0x1000ull) page = pg;
+  return true;
+}
 bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
                      void* host) {
   if (slot == 0) {  // QueryInterface(riid, ppv)
@@ -2817,8 +2832,13 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     bool illegal = (!om_keep_rtv && nrtv > 8) ||
         (slot == 34 && !om_keep_uav &&
          (ustart > 64 || unum > 64 || ustart + unum > 64));
-    uint64_t gn = om_guard_n.fetch_add(1) + 1;
-    if (illegal || gn <= 4 || om_keep_rtv || om_keep_uav)
+    // Load-first: unconditional fetch_add was a shared-line RMW on
+    // every OM bind (thousands/frame) for a log counter.
+    uint64_t gn = om_guard_n.load(std::memory_order_relaxed);
+    bool om_log = illegal || gn < 4 || om_keep_rtv || om_keep_uav;
+    if (om_log)
+      gn = om_guard_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (om_log)
       std::fprintf(stderr,
           "checkpoint om_guard count=%llu slot=%d nrtv=%u "
           "pp_rtv=0x%llx dsv=0x%llx ustart=%u unum=%u "
@@ -2883,23 +2903,36 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   // (Draw/Dispatch/Map/End/Resolve/Execute) NEVER dedupe
   // (video black cf1ad79). ClearState/Execute bump generation.
   {
-    static uint64_t dedupe_skipped = 0;
-    // Log-only count: per thread, no shared write on every setter.
-    static thread_local uint64_t dedupe_seen = 0;
-    static uint64_t dedupe_hash[160] = {};
-    static uint64_t dedupe_self[160] = {};
-    static uint64_t dedupe_gen[160] = {};
-    static uint64_t dedupe_cur_gen = 1;
+    // Per-context dedupe storage (CPU batch 2027-01-02): the old
+    // global per-slot hash/self/gen arrays were written by every
+    // deferred-context thread on shared cache lines, raced
+    // (non-atomic ++/writes), and thrashed: contexts alternating
+    // on one slot evicted each other, so dedupe missed. Hashes now
+    // live in the context wrapper itself (+256, 22 whitelist slots
+    // x 8B, wrapper alloc is 512B): per-context correct on any
+    // thread, no shared line, no race on distinct contexts.
+    // Whitelist/blacklist unchanged: binds/actions never dedupe.
+    static thread_local uint64_t dedupe_skipped = 0, dedupe_seen = 0;
+    auto dedupe_idx = [](int sl) -> int {
+      switch (sl) {
+        case 7: return 0; case 9: return 1; case 10: return 2;
+        case 11: return 3; case 16: return 4; case 22: return 5;
+        case 23: return 6; case 24: return 7; case 26: return 8;
+        case 32: return 9; case 35: return 10; case 36: return 11;
+        case 43: return 12; case 60: return 13; case 61: return 14;
+        case 62: return 15; case 64: return 16; case 65: return 17;
+        case 66: return 18; case 69: return 19; case 70: return 20;
+        case 71: return 21; default: return -1;
+      }
+    };
+    int didx = kind == kContext ? dedupe_idx(slot) : -1;
+    uint64_t* dedupe_hashes = kind == kContext
+        ? reinterpret_cast<uint64_t*>(guest_ptr(c, self) + 256)
+        : nullptr;
     if (kind == kContext && (slot == 110 || slot == 58 || slot == 131 ||
                              slot == 114)) { // ClearState/Execute/SwapState/FinishCommandList: state changes outside setters, stale dedupe skip risk (56 was override-handled, never reached here)
-      dedupe_cur_gen++;
-    } else if (kind == kContext &&
-               (slot == 7 || slot == 9 || slot == 10 || slot == 11 ||
-                slot == 16 || slot == 22 || slot == 23 || slot == 24 ||
-                slot == 26 || slot == 32 || slot == 35 || slot == 36 ||
-                slot == 43 || slot == 60 || slot == 61 || slot == 62 ||
-                slot == 64 || slot == 65 || slot == 66 || slot == 69 ||
-                slot == 70 || slot == 71)) {
+      std::memset(dedupe_hashes, 0, 22 * 8);
+    } else if (didx >= 0) {
       uint64_t h = 1469598103934665603ull ^ self;
       auto mix = [&](uint64_t v) {
         h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
@@ -2914,7 +2947,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
           const uint8_t* arrp = nullptr;
           if (ga[i] && count &&
               (!c.identity_mem ||
-               guest_span_ok(c, ga[i], count * 8ull, false)))
+               span_ok_cached(c, ga[i], count * 8ull)))
             arrp = guest_ptr(c, ga[i]);
           else if (ga[i] && count) { ok = false; break; }
           for (uint32_t j = 0; j < count; j++) {
@@ -2931,8 +2964,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
       }
       if (ok && h) {
         dedupe_seen++;
-        if (dedupe_gen[slot] == dedupe_cur_gen &&
-            dedupe_hash[slot] == h && dedupe_self[slot] == self) {
+        if (dedupe_hashes[didx] == h) {
           uint64_t n = ++dedupe_skipped;
           // TLS-batch the shared counter: 14.8k skipped/frame in
           // gameplay (2027-01-02 log) = 14.8k atomic RMWs on one
@@ -2952,8 +2984,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
                 com_slot_name(kind, slot));
           c.gpr[RAX] = 0; return true;  // state already set
         }
-        dedupe_hash[slot] = h; dedupe_self[slot] = self;
-        dedupe_gen[slot] = dedupe_cur_gen;
+        dedupe_hashes[didx] = h;
       }
     }
   }
@@ -3103,7 +3134,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         // guest_read per element was 2 page probes each.
         const uint8_t* arrp = nullptr;
         if (ga[i] && count &&
-            (!c.identity_mem || guest_span_ok(c, ga[i], count * 8ull, false)))
+            (!c.identity_mem || span_ok_cached(c, ga[i], count * 8ull)))
           arrp = guest_ptr(c, ga[i]);
         for (uint32_t j = 0; j < count; j++) {
           uint64_t gobj = 0;
@@ -3330,8 +3361,17 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     // Atomic counters, no mutex+map per bridge call (frame cost).
     static std::atomic<int> seen[16][160]{}, seen_fail[16][160]{};
     bool fail_hr = !sig.ret64 && (int32_t)hr < 0;
-    int n_seen = (kind < 16 && slot >= 0 && slot < 160)
-        ? seen[kind][slot].fetch_add(1, std::memory_order_relaxed) + 1 : 1;
+    // Load-first (CPU batch 2027-01-02): fetch_add on every
+    // forwarded call (42k/frame gameplay) bounced per-slot cache
+    // lines across deferred threads for a first-call log. Exact
+    // count only while logging; steady state is a relaxed load.
+    int n_seen = 1;
+    if (kind < 16 && slot >= 0 && slot < 160) {
+      int cur = seen[kind][slot].load(std::memory_order_relaxed);
+      n_seen = (cur < 2 || fail_hr)
+          ? seen[kind][slot].fetch_add(1, std::memory_order_relaxed) + 1
+          : cur;
+    }
     int n_fail = (fail_hr && kind < 16 && slot >= 0 && slot < 160)
         ? seen_fail[kind][slot].fetch_add(1, std::memory_order_relaxed) + 1 : 0;
     // First call + first failures + every 10000th repeat: a repeated
