@@ -1790,11 +1790,45 @@ void steam_dispatch(GuestCtx& c, int slot) {
         }
         case 15: {                           // GetFileNameAndSize
           auto list = steam_remote_list();
-          std::fprintf(stderr,
-              "checkpoint steam_call remote GetFileNameAndSize "
-              "index=%u count=%zu local_offline=1\n",
-              (uint32_t)A[0], list.size());
-          if ((uint32_t)A[0] >= list.size()) return str_ret("");
+          // Device 2027-01-02 (lib eceb7d8, "No save data
+          // exists" presents2280): guest never passes a small
+          // index here -- A[0] is a name-buffer pointer stepping
+          // 0x2c0 per save slot, A[1]=0x6e constant, 2688 calls,
+          // and returning "" for every one left the guest with
+          // no save name even though data000.bin exists
+          // (probe files=._win64_save_data000.bin:13066068,
+          // FileRead found=1 size=13066068 buf=NULL probe).
+          // When A[0] holds a readable name, answer with that
+          // name (and its size when A[1] is a real out-pointer)
+          // instead of empty. Small-index enumeration unchanged.
+          static uint64_t name_logs = 0;
+          if ((uint32_t)A[0] >= list.size()) {
+            std::string nm = A[0] ? rn(c, A[0], 512) : "";
+            bool name_like = nm.size() >= 4 &&
+                nm.find(".bin") != std::string::npos;
+            if (++name_logs <= 8 || name_logs % 512 == 0)
+              std::fprintf(stderr,
+                  "checkpoint steam_call remote GetFileNameAndSize "
+                  "index=%u count=%zu a0=0x%llx a1=0x%llx "
+                  "name=%s action=%s local_offline=1\n",
+                  (uint32_t)A[0], list.size(),
+                  (unsigned long long)A[0],
+                  (unsigned long long)A[1],
+                  name_like ? nm.c_str() : "-",
+                  name_like ? "return_name" : "return_empty");
+            if (!name_like) return str_ret("");
+            std::vector<uint8_t> data;
+            bool found = steam_remote_read(nm, data);
+            if (A[1] > 0x10000 && guest_range(c, A[1], 4))
+              guest_write(c, A[1],
+                          (int32_t)(found ? data.size() : 0));
+            return str_ret(nm);
+          }
+          if (++name_logs <= 8 || name_logs % 512 == 0)
+            std::fprintf(stderr,
+                "checkpoint steam_call remote GetFileNameAndSize "
+                "index=%u count=%zu local_offline=1\n",
+                (uint32_t)A[0], list.size());
           std::vector<uint8_t> data;
           steam_remote_read(list[(uint32_t)A[0]], data);
           if (A[1] && guest_range(c, A[1], 4))

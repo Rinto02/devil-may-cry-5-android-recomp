@@ -432,6 +432,12 @@ int main() {
                              "._win64_save_")==nullptr);
   }
   CHECK(saw_guest_name);
+  // Device 2027-01-02: guest passes name-buffer ptr + 0x6e to
+  // slot15, not a small index; empty return hid the save.
+  put8(A,"./win64_save/data000.bin");
+  uint64_t nm2 = steam_call(remote,15,A,0x6e);
+  CHECK(nm2 && std::strcmp((const char*)ctx.mem+nm2,
+                           "./win64_save/data000.bin")==0);
   // CallResult delivery through RunCallbacks (io_failure=1 offline).
   static int cb_run_calls=0; static uint64_t cb_io=99, cb_call_id=0;
   register_guest_fn(0x140009100ull, [](GuestCtx& c){
