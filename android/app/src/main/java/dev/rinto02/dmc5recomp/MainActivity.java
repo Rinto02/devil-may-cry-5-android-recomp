@@ -91,6 +91,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private native void nativeOnPadState(int buttons, float lx, float ly, float rx, float ry);
     private native String nativeStatus();
     private native long nativePresentCount();
+    private native int nativeGpuBusyPercent();
     private native void nativeSetPrivateDir(String dir);
     private native String nativePrepareEvaluate(String[] names, long[] sizes,
                                                 String exeSha256);
@@ -1064,6 +1065,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static boolean hudGpuLogged = false;
     private static long hudGpuBusyPrev = -1, hudGpuTotalPrev = -1;
     private int gpuBusyPercent() {
+        // Primary: Rise/Shadow KGSL memstore sampler (native shell),
+        // proven on this device; sysfs below is fallback only
+        // (blocked for apps on Adreno 825 - that is why GPU read
+        // failed before).
+        try {
+            int v = nativeGpuBusyPercent();
+            if (v >= 0 && v <= 100) {
+                if (!hudGpuLogged) { hudGpuLogged = true;
+                    appendCrash("hud_gpu_source=kgsl_memstore_rise_shadow"); }
+                return v;
+            }
+        } catch (Throwable ignored) { }
         // gpubusy = "<busy> <total>" cumulative; % from delta.
         try {
             String s = new String(java.nio.file.Files.readAllBytes(

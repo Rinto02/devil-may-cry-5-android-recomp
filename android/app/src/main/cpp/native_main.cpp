@@ -42,6 +42,9 @@
 #include <csignal>
 #include <fcntl.h>
 #include <sys/syscall.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <ctime>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -707,6 +710,74 @@ void release_dxvk_window() {
     g_dxvk_window = nullptr;
   }
 }
+// GPU busy % for HUD: exact source adapted from user's Rise/Shadow
+// ports (Rinto02/rise-of-the-tomb-raider-android-aot
+// android/native/android_main.c, same in Shadow), his own repos.
+// kgsl sysfs load nodes are blocked for apps on Redmi Turbo 4 Pro /
+// Adreno 825, so sample KGSL memstore instead (Winlator Ludashi /
+// Bannerlator approach, proven in Rise on this device 73-95% load):
+// map memstore read-only (KGSL_PROP_DEVICE_SHADOW); each context
+// entry start!=end-of-pipe timestamps = work on GPU. 5ms sampler
+// thread -> busy share. -1 unavailable, HUD shows --, never fake.
+struct KgslShadowProp { unsigned long gpuaddr; size_t size; unsigned int flags; };
+struct KgslGetProperty { unsigned int type; void* value; size_t sizebytes; };
+std::atomic<uint64_t> g_gpu_busy_samples{0}, g_gpu_samples{0};
+std::atomic<int> g_gpu_sampler_state{0};  // 0 untried 1 running -1 n/a
+void gpu_sampler_thread() {
+  int fd = open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC);
+  if (fd < 0) { g_gpu_sampler_state = -1; return; }
+  KgslShadowProp shadow{};
+  KgslGetProperty prop{2 /*KGSL_PROP_DEVICE_SHADOW*/, &shadow, sizeof(shadow)};
+  if (ioctl(fd, _IOWR(0x09, 0x02, KgslGetProperty), &prop) != 0 || shadow.size == 0) {
+    close(fd); g_gpu_sampler_state = -1; return;
+  }
+  void* map = mmap(nullptr, shadow.size, PROT_READ, MAP_SHARED, fd, (off_t)shadow.gpuaddr);
+  if (map == MAP_FAILED) { close(fd); g_gpu_sampler_state = -1; return; }
+  const size_t entry_words = 10;
+  const size_t entries = shadow.size / (entry_words * sizeof(uint32_t));
+  if (entries < 8) { g_gpu_sampler_state = -1; return; }
+  const volatile uint32_t* mem = (const volatile uint32_t*)map;
+  const size_t first_ring = entries - 6;
+  int live[96]; int n_live = 0, until_scan = 0;
+  for (;;) {
+    if (g_paused.load()) {
+      struct timespec bg{0, 250000000}; nanosleep(&bg, nullptr); continue;
+    }
+    if (until_scan-- <= 0) {
+      n_live = 0;
+      for (size_t id = 1; id < entries && n_live < 96; id++) {
+        const volatile uint32_t* e = mem + id * entry_words;
+        if (e[0] != 0 || id >= first_ring) live[n_live++] = (int)id;
+      }
+      until_scan = 40;
+    }
+    int busy = 0;
+    for (int i = 0; i < n_live; i++) {
+      const volatile uint32_t* e = mem + (size_t)live[i] * entry_words;
+      if (e[0] != e[2]) { busy = 1; break; }
+    }
+    if (busy) g_gpu_busy_samples.fetch_add(1, std::memory_order_relaxed);
+    g_gpu_samples.fetch_add(1, std::memory_order_relaxed);
+    struct timespec ts{0, 5000000}; nanosleep(&ts, nullptr);
+  }
+}
+int gpu_busy_percent() {
+  int expected = 0;
+  if (g_gpu_sampler_state.compare_exchange_strong(expected, 1)) {
+    try { std::thread(gpu_sampler_thread).detach(); }
+    catch (...) { g_gpu_sampler_state = -1; }
+  }
+  if (g_gpu_sampler_state.load() < 0) return -1;
+  static uint64_t last_busy = 0, last_samples = 0;
+  uint64_t busy = g_gpu_busy_samples.load(std::memory_order_relaxed);
+  uint64_t samples = g_gpu_samples.load(std::memory_order_relaxed);
+  uint64_t d = samples - last_samples;
+  if (d < 50) return -1;
+  int pct = (int)((busy - last_busy) * 100 / d);
+  last_busy = busy; last_samples = samples;
+  return pct;
+}
+
 }  // namespace
 
 extern "C" {
@@ -1140,6 +1211,11 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativePresentCount(JNIEnv*, jobject) {
   // -1 = old lib without the export; HUD shows --, never a
   // log-parsed spike value.
   return g_lib_present_count ? (jlong)g_lib_present_count() : -1;
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativeGpuBusyPercent(JNIEnv*, jobject) {
+  return gpu_busy_percent();  // Rise/Shadow KGSL memstore sampler
 }
 
 JNIEXPORT jstring JNICALL
