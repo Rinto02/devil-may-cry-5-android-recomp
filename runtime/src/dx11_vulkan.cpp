@@ -36,7 +36,7 @@ static std::atomic<uint64_t> g_presents{0};
 // measured, not guessed. com_dispatch wall time (bridge+DXVK host
 // call), Present subset, call counts; draw_probe prints per-frame
 // deltas every 60 presents so next log names bridge vs guest/GPU.
-static std::atomic<uint64_t> g_fc_bridge_ns{0},g_fc_present_ns{0},
+static std::atomic<uint64_t> g_fc_bridge_ns{0},g_fc_present_ns{0},g_fc_host_ns{0},
     g_fc_com_calls{0},g_fc_ctx_calls{0};
 // Freeze/FPS slot timing (2027-01-01 Nero closeup freeze, FPS14.5
 // GPU76 draw319, log 56ac069 frame69.6ms bridge8.2 present0.1
@@ -336,24 +336,27 @@ void draw_probe_print() {
   { // frame_cost: bridge_ms/frame vs frame_ms separates our COM
     // bridge+DXVK host-call cost from guest recomp/GPU wait.
     static uint64_t last_bridge=0,last_present=0,last_com=0,last_ctx=0,
-                    last_draw=0,last_disp=0;
+                    last_draw=0,last_disp=0,last_host=0;
     uint64_t b=g_fc_bridge_ns.load(),pr=g_fc_present_ns.load(),
+             ho=g_fc_host_ns.load(),
              cm=g_fc_com_calls.load(),cx=g_fc_ctx_calls.load(),
              dr=g_draw.load(),di=g_dispatch.load();
     double frames=60.0;
     std::fprintf(stderr,
       "checkpoint frame_cost presents=%llu fps=%.1f frame_ms=%.2f "
-      "bridge_ms_per_frame=%.2f present_ms_per_frame=%.2f "
+      "bridge_ms_per_frame=%.2f host_ms_per_frame=%.2f overhead_ms_per_frame=%.2f present_ms_per_frame=%.2f "
       "com_calls_per_frame=%.1f ctx_calls_per_frame=%.1f "
       "draw_per_frame=%.1f dispatch_per_frame=%.1f target_fps=60\n",
       (unsigned long long)dx11_present_count(),
       interval_ms?60000.0/(double)interval_ms:0,
       interval_ms?(double)interval_ms/60.0:0,
       (double)(b-last_bridge)/1e6/frames,
+      (double)(ho-last_host)/1e6/frames,
+      ((double)(b-last_bridge)-(double)(ho-last_host))/1e6/frames,
       (double)(pr-last_present)/1e6/frames,
       (double)(cm-last_com)/frames,(double)(cx-last_ctx)/frames,
       (double)(dr-last_draw)/frames,(double)(di-last_disp)/frames);
-    last_bridge=b;last_present=pr;last_com=cm;last_ctx=cx;
+    last_bridge=b;last_present=pr;last_com=cm;last_ctx=cx;last_host=ho;
     last_draw=dr;last_disp=di;
     static uint64_t last_slot_ns[160] = {};
     std::vector<std::pair<uint64_t,int>> st;
@@ -1033,10 +1036,23 @@ using HostFn = uint64_t (*)(void*, uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t, uint64_t);
 uint64_t call_host(void* host, int slot, const uint64_t* a) {
+  // Sampled DXVK-host timer (2027-01-02 FPS audit): bridge_ms
+  // includes DXVK execution, so overhead garbage could not be
+  // separated from host draw/update cost. 1/64 sampled, x64.
+  static thread_local uint64_t seq = 0;
+  bool sample = (seq++ & 63) == 0;
+  auto t0 = sample ? std::chrono::steady_clock::now()
+                   : std::chrono::steady_clock::time_point{};
   void** vt = host_vtable(host);
   auto fn = reinterpret_cast<HostFn>(vt[slot]);
-  return fn(host, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8],
-            a[9], a[10], 0, 0);
+  uint64_t r = fn(host, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                  a[8], a[9], a[10], 0, 0);
+  if (sample)
+    g_fc_host_ns.fetch_add((uint64_t)std::chrono::duration_cast<
+        std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - t0).count() * 64,
+        std::memory_order_relaxed);
+  return r;
 }
 uint64_t call_host_free(void* fnptr, const uint64_t* a) {
   auto fn = reinterpret_cast<HostFn>(fnptr);
@@ -2818,7 +2834,7 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     static uint64_t dedupe_self[160] = {};
     static uint64_t dedupe_gen[160] = {};
     static uint64_t dedupe_cur_gen = 1;
-    if (kind == kContext && (slot == 110 || slot == 56)) {
+    if (kind == kContext && (slot == 110 || slot == 58 || slot == 131)) { // ClearState/Execute/SwapState: state changes outside setters, stale dedupe skip risk (56 was override-handled, never reached here)
       dedupe_cur_gen++;
     } else if (kind == kContext &&
                (slot == 7 || slot == 9 || slot == 10 || slot == 11 ||
@@ -2898,8 +2914,11 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
   uint64_t out_hwnd = 0;
   int out_idx = -1, out2_idx = -1;
   // Stack arrays: vector assign allocated per setter call.
-  void* array_temp_buf[128]{}; void* array2_temp_buf[128]{};
-  void* out_array_temp_buf[128]{}; void* out2_array_temp_buf[128]{};
+  // No {} zeroing: ArrTemp::assign zeroes [0,count) before use;
+  // 4KB stack memset per generic COM call was pure garbage
+  // (2027-01-02 audit, ~15-25k calls/frame gameplay).
+  void* array_temp_buf[128]; void* array2_temp_buf[128];
+  void* out_array_temp_buf[128]; void* out2_array_temp_buf[128];
   struct ArrTemp { void** p; uint32_t n=0;
     void assign(uint32_t c, void*) { n=c; for(uint32_t i=0;i<c;i++)p[i]=nullptr; }
     void*& operator[](uint32_t i){ return p[i]; }
@@ -2934,11 +2953,12 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
       if (!c.identity_mem) return guest_range(c, a, 1);
       // UpdateSubresource ~1412/frame gameplay: source pages
       // rotate among a few buffers; cache last mapped page.
-      static thread_local uint64_t last_page = 0;
+      static thread_local uint64_t pages[4] = {};
+      static thread_local unsigned page_rr = 0;
       uint64_t page = a & ~0xfffull;
-      if (page == last_page) return true;
+      for (uint64_t p : pages) if (p == page) return true;
       if (!guest_page_mapped(a)) return false;
-      last_page = page;
+      pages[page_rr++ & 3] = page;
       return true;
     };
     static std::atomic<uint64_t> dxvk_guard{0};
@@ -4956,9 +4976,18 @@ void com_dispatch(GuestCtx& c, int slot) {
   uint64_t self=c.gpr[RCX], rdx=c.gpr[RDX], r8=c.gpr[8], r9=c.gpr[9];
   uint32_t kind = guest_range(c,self,160) ? field32(c,self,12) : 0;
   com_dispatch_inner(c, slot, kind);
-  { g_fc_com_calls.fetch_add(1, std::memory_order_relaxed);
-    if (kind == kContext)
-      g_fc_ctx_calls.fetch_add(1, std::memory_order_relaxed);
+  { // TLS-batched counters: 2 shared atomic RMW per COM call
+    // bounced one cache line across guest threads (audit
+    // 2027-01-02). Publish every 256 calls/thread; frame_cost
+    // lag <256/thread, totals exact at publish.
+    static thread_local uint64_t pend_com = 0, pend_ctx = 0;
+    pend_com++; if (kind == kContext) pend_ctx++;
+    if (pend_com >= 256) {
+      g_fc_com_calls.fetch_add(pend_com, std::memory_order_relaxed);
+      if (pend_ctx)
+        g_fc_ctx_calls.fetch_add(pend_ctx, std::memory_order_relaxed);
+      pend_com = pend_ctx = 0;
+    }
     if (fc_sample) {
       uint64_t ns = (uint64_t)std::chrono::duration_cast<
           std::chrono::nanoseconds>(
@@ -4968,6 +4997,12 @@ void com_dispatch(GuestCtx& c, int slot) {
       if (kind == kSwapChain && (slot == 8 || slot == 22))
         g_fc_present_ns += ns;
     } }
+  // Name/snprintf only when a note will actually record:
+  // post_rtv disarms after draw+1200 presents and com_fail
+  // records failures only, yet name was computed every call.
+  bool note_needed = g_post_rtv_armed.load(std::memory_order_relaxed) ||
+      ((uint32_t)c.gpr[RAX] & 0x80000000u);
+  if (!note_needed) return;
   if (kind == kChild && guest_range(c,self,228)) {
     // Name by creation slot: Tex2D.GetDesc / SRV.GetDesc etc.
     static thread_local char buf[40];

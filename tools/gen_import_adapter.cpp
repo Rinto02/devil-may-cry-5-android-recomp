@@ -96,8 +96,15 @@ void call_shim(GenCpu *cpu, dmc5rt::ShimFn fn, const char *dll,
                const char *name) {
   g_li.no = g_import_calls;
   g_li.rcx = cpu->gpr[1]; g_li.rdx = cpu->gpr[2]; g_li.r8 = cpu->gpr[8];
-  *stpncpy(g_li.dll, dll, sizeof g_li.dll - 1) = 0;
-  *stpncpy(g_li.name, name, sizeof g_li.name - 1) = 0;
+  { /* stpncpy zero-padded 158B into shared g_li every import/
+     * COM call; bindings are stable pointers, copy on change. */
+    static thread_local const char *last_dll = nullptr, *last_name = nullptr;
+    if (dll != last_dll) {
+      *stpncpy(g_li.dll, dll, sizeof g_li.dll - 1) = 0; last_dll = dll;
+    }
+    if (name != last_name) {
+      *stpncpy(g_li.name, name, sizeof g_li.name - 1) = 0; last_name = name;
+    } }
   if (g_import_calls < 128)
     std::fprintf(stderr, "checkpoint import #%lu %s!%s rcx=0x%llx rdx=0x%llx\n",
                  g_import_calls, dll, name,
@@ -266,10 +273,9 @@ extern "C" int recomp_call_registered_guest_fn(void *cpu_ptr,
   { const int h = (int)((target >> 4) % kHistN);
     g_hist_guest_va[h].store(target, std::memory_order_relaxed);
     g_hist_guest[h].fetch_add(1, std::memory_order_relaxed); }
-  char label[48];
-  std::snprintf(label, sizeof label, "guest_fn@0x%llx",
-                (unsigned long long)target);
-  call_shim((GenCpu *)cpu_ptr, fn, "registered", label);
+  /* snprintf per COM call (20k/frame) only fed last_import
+   * label; target already recorded in hist above. */
+  call_shim((GenCpu *)cpu_ptr, fn, "registered", "guest_fn");
   return 1;
 }
 

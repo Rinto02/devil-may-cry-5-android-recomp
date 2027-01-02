@@ -134,7 +134,7 @@ for f in $srcs; do
   o="$WORK/$(basename "$f").o"; rt_objs+=("$o")
   case "$f" in *.c) comp=$CC; std=-std=c11;; *) comp=$CXX; std=-std=c++17;; esac
   echo "app_lib: compile $(basename "$f") opt=$RUNTIME_OPT"
-  "$comp" -c -fPIC "$RUNTIME_OPT" -g0 -w -ffunction-sections -fdata-sections -fno-ident $std -I"$ROOT/runtime/include" $defs "$f" -o "$o"
+  "$comp" -c -fPIC "$RUNTIME_OPT" -g0 -w -ffunction-sections -fdata-sections -fno-ident -fno-math-errno $std -I"$ROOT/runtime/include" $defs "$f" -o "$o"
 done
 [ "$TEST" = 1 ] && objs=()
 

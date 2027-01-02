@@ -217,7 +217,7 @@ _rt_objs=""; _rt_pending=""
 for _f in $_rt_srcs; do
   _o="$RT_OBJ/$(basename "$_f").o"; _rt_objs="$_rt_objs $_o"
   # A changed runtime header must rebuild too, not only the source file.
-  if [ ! -f "$_o" ] || [ "$_f" -nt "$_o" ] || [ ! -f "$_o.opt$RUNTIME_OPT" ] || [ ! -f "$_o.size1" ] \
+  if [ ! -f "$_o" ] || [ "$_f" -nt "$_o" ] || [ ! -f "$_o.opt$RUNTIME_OPT" ] || [ ! -f "$_o.size2" ] \
      || [ -n "$(find "$ROOT/runtime/include" -name '*.h' -newer "$_o")" ]; then
     _rt_pending="$_rt_pending $_f"
   fi
@@ -227,7 +227,7 @@ if [ -n "$_rt_pending" ]; then
   printf '%s\n' $_rt_pending | xargs -P "${WORKERS:-8}" -I{} sh -c '
     o="$1/$(basename "$2").o"
     case "$2" in *.c) cc="${CC:-clang}"; std="-std=c11";; *) cc="${CXX:-c++}"; std="-std=c++17";; esac
-    "$cc" -c -fPIC "$RUNTIME_OPT" -g0 -w -ffunction-sections -fdata-sections -fno-ident $std -I"$3/runtime/include" "$2" -o "$o" && touch "$o.opt$RUNTIME_OPT" "$o.size1"
+    "$cc" -c -fPIC "$RUNTIME_OPT" -g0 -w -ffunction-sections -fdata-sections -fno-ident -fno-math-errno $std -I"$3/runtime/include" "$2" -o "$o" && touch "$o.opt$RUNTIME_OPT" "$o.size2"
   ' _ "$RT_OBJ" {} "$ROOT" || { echo "FAIL: rt_compile (see compiler errors above); not linking stale/missing runtime objects"; exit 1; }
 fi
 # Device 2026-12-27 regression: an absent/empty extra.stamp made the

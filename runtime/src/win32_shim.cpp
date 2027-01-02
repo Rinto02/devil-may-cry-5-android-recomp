@@ -497,6 +497,20 @@ static std::shared_ptr<SyncObj> sync_at(uint64_t key, bool create = true) {
   if (cacheable) { sl.key = key; sl.obj = o; }
   return o;
 }
+// Raw-pointer variant for CS/SRW hot paths (audit 2027-01-02:
+// Enter+Leave 2.08M each/30s paid shared_ptr atomic inc+dec on a
+// shared control-block cache line per call). Guest-address keys
+// are never erased from syncs(), so the raw pointer stays valid;
+// handle keys must keep using sync_at.
+static SyncObj* sync_at_raw(uint64_t key, bool create = true) {
+  struct Slot { uint64_t key = 0; SyncObj* obj = nullptr; };
+  static thread_local Slot cache[256];
+  Slot& sl = cache[(key >> 4) & 255];
+  if (key >= 0x10000000ull && sl.key == key && sl.obj) return sl.obj;
+  auto o = sync_at(key, create);
+  if (o && key >= 0x10000000ull) { sl.key = key; sl.obj = o.get(); }
+  return o ? o.get() : nullptr;
+}
 static uint64_t next_handle() {
   static uint64_t h = 0x10000;
   std::lock_guard<std::mutex> g(syncs_m());
@@ -578,6 +592,14 @@ static bool run_pending_apcs(GuestCtx& c);  // defined with QueueUserAPC
 // names the exact guest wait site in heartbeat/wait dumps, so a
 // stall tail identifies the waiter without an objdump round trip.
 static uint64_t guest_ret(GuestCtx& c) {
+  // Direct load in identity mode: probed guest_read (VMA scan)
+  // ran on every uncontended CS Enter / SRW acquire just to
+  // fill a forensic field (audit 2027-01-02). Guest stack is
+  // mapped by construction at a shim call boundary.
+  if (c.identity_mem && c.gpr[RSP] >= 0x10000) {
+    uint64_t r; std::memcpy(&r, (void*)(uintptr_t)guest_untag(c.gpr[RSP]), 8);
+    return r;
+  }
   uint64_t r = 0; guest_read(c, c.gpr[RSP], r); return r;
 }
 static void create_event_impl(GuestCtx& c, bool manual, bool initial,
@@ -942,7 +964,7 @@ static void s_srw_init(GuestCtx& c) {
   } else o->cv.notify_all();
   c.gpr[RAX] = 0;
 }
-static bool srw_acquire(const std::shared_ptr<SyncObj>& o, bool shared,
+static bool srw_acquire(SyncObj* o, bool shared,
                         bool try_only, uint64_t addr, uint64_t ret = 0) {
   std::unique_lock<std::mutex> lk(o->m);
   auto can = [&] { return shared ? (!o->srw_writer && !o->srw_writer_waiters)
@@ -975,7 +997,7 @@ static bool srw_acquire(const std::shared_ptr<SyncObj>& o, bool shared,
   if (tok) diag_wait_end(tok, "acquired");
   return true;
 }
-static void srw_release(const std::shared_ptr<SyncObj>& o, bool shared,
+static void srw_release(SyncObj* o, bool shared,
                         uint64_t addr) {
   bool waiting = false, owned = false;
   { std::lock_guard<std::mutex> g(o->m);
@@ -999,18 +1021,18 @@ static void srw_release(const std::shared_ptr<SyncObj>& o, bool shared,
                   addr, "released");
 }
 static void s_srw_acq_ex(GuestCtx& c) {
-  srw_acquire(sync_at(c.gpr[RCX]), false, false, c.gpr[RCX], guest_ret(c)); c.gpr[RAX] = 0; }
+  srw_acquire(sync_at_raw(c.gpr[RCX]), false, false, c.gpr[RCX], guest_ret(c)); c.gpr[RAX] = 0; }
 static void s_srw_acq_sh(GuestCtx& c) {
-  srw_acquire(sync_at(c.gpr[RCX]), true, false, c.gpr[RCX], guest_ret(c)); c.gpr[RAX] = 0; }
+  srw_acquire(sync_at_raw(c.gpr[RCX]), true, false, c.gpr[RCX], guest_ret(c)); c.gpr[RAX] = 0; }
 static void s_srw_try_ex(GuestCtx& c) {
-  c.gpr[RAX] = srw_acquire(sync_at(c.gpr[RCX]), false, true, c.gpr[RCX]) ? 1 : 0; }
+  c.gpr[RAX] = srw_acquire(sync_at_raw(c.gpr[RCX]), false, true, c.gpr[RCX]) ? 1 : 0; }
 static void s_srw_try_sh(GuestCtx& c) {
-  c.gpr[RAX] = srw_acquire(sync_at(c.gpr[RCX]), true, true, c.gpr[RCX]) ? 1 : 0; }
+  c.gpr[RAX] = srw_acquire(sync_at_raw(c.gpr[RCX]), true, true, c.gpr[RCX]) ? 1 : 0; }
 static void s_srw_rel_ex(GuestCtx& c) {
-  auto o = sync_at(c.gpr[RCX], false);
+  auto* o = sync_at_raw(c.gpr[RCX], false);
   if (o) srw_release(o, false, c.gpr[RCX]); c.gpr[RAX] = 0; }
 static void s_srw_rel_sh(GuestCtx& c) {
-  auto o = sync_at(c.gpr[RCX], false);
+  auto* o = sync_at_raw(c.gpr[RCX], false);
   if (o) srw_release(o, true, c.gpr[RCX]); c.gpr[RAX] = 0; }
 static void s_cs_init(GuestCtx& c) {
   auto o = sync_at(c.gpr[RCX]);
@@ -1040,7 +1062,7 @@ static uint64_t cs_deadlock_ms() {
   long v = e ? std::atol(e) : 0;
   return v > 0 ? (uint64_t)v : 15000;
 }
-static void cs_acquire(const std::shared_ptr<SyncObj>& o, int recursion,
+static void cs_acquire(SyncObj* o, int recursion,
                        uint64_t addr = 0, uint64_t ret = 0) {
   std::unique_lock<std::mutex> lk(o->cs_m);
   auto me = std::this_thread::get_id();
@@ -1093,7 +1115,7 @@ static void cs_acquire(const std::shared_ptr<SyncObj>& o, int recursion,
   o->cs_owner_ret = ret;  // was stale: only fast/try paths set it
 }
 static void s_cs_enter(GuestCtx& c) {
-  auto o = sync_at(c.gpr[RCX]);
+  auto* o = sync_at_raw(c.gpr[RCX]);
   {
     std::lock_guard<std::mutex> g(o->cs_m);
     auto me = std::this_thread::get_id();
@@ -1127,7 +1149,7 @@ static void s_cs_enter(GuestCtx& c) {
   c.gpr[RAX] = 0;
 }
 static void s_cs_leave(GuestCtx& c) {
-  auto o = sync_at(c.gpr[RCX], false);
+  auto* o = sync_at_raw(c.gpr[RCX], false);
   bool non_owner = false; uint32_t owner_tid = 0; int recursion = 0;
   uint64_t owner_ret = 0;
   bool stolen_leave = false;
@@ -1180,7 +1202,7 @@ static void s_cs_leave(GuestCtx& c) {
   c.gpr[RAX] = 0;
 }
 static void s_cs_try(GuestCtx& c) {  // TryEnterCriticalSection
-  auto o = sync_at(c.gpr[RCX]);
+  auto* o = sync_at_raw(c.gpr[RCX]);
   std::lock_guard<std::mutex> g(o->cs_m);
   auto me = std::this_thread::get_id();
   if (!o->cs_owned) { o->cs_owned = true; o->cs_owner = me; o->cs_recursion = 1;
@@ -2107,7 +2129,7 @@ static void s_condvar_sleep_cs(GuestCtx& c) {  // (condvar, critsec, timeout_ms)
     cv->cv_waiters--;
   }
   diag_wait_end(tok, signaled ? "signaled" : "timeout");
-  cs_acquire(cs, saved_recursion, c.gpr[RDX], guest_ret(c));  // reacquired both paths
+  cs_acquire(cs.get(), saved_recursion, c.gpr[RDX], guest_ret(c));  // reacquired both paths
   lock_event(c.gpr[RDX], kLockCs, saved_recursion);
   if (!signaled) set_last_error(kErrTimeout);
   c.gpr[RAX] = signaled ? 1 : 0;
@@ -2122,7 +2144,7 @@ static void s_condvar_sleep_srw(GuestCtx& c) {  // (condvar, srw, ms, flags)
   bool signaled;
   {
     std::unique_lock<std::mutex> lk(cv->m);
-    srw_release(srw, shared, c.gpr[RDX]);  // atomically release SRW
+    srw_release(srw.get(), shared, c.gpr[RDX]);  // atomically release SRW
     cv->cv_waiters++;
     auto ready = [&] { return cv->cv_tokens > 0; };
     if (ms == 0xffffffffu) { cv->cv.wait(lk, ready); signaled = true; }
@@ -2131,7 +2153,7 @@ static void s_condvar_sleep_srw(GuestCtx& c) {  // (condvar, srw, ms, flags)
     cv->cv_waiters--;
   }
   diag_wait_end(tok, signaled ? "signaled" : "timeout");
-  srw_acquire(srw, shared, false, c.gpr[RDX]);  // reacquired both paths
+  srw_acquire(srw.get(), shared, false, c.gpr[RDX]);  // reacquired both paths
   if (!signaled) set_last_error(kErrTimeout);
   c.gpr[RAX] = signaled ? 1 : 0;
 }

@@ -298,6 +298,30 @@ template <double (*F)(double, double)> void math2(GuestCtx& c) {
 template <float (*F)(float, float)> void math2f(GuestCtx& c) {
   set_xmm0_float(c, F(xmm0_float(c), xmm1_float(c)));
 }
+// sinf/cosf pair cache (audit 2027-01-02: millions/30s, guest
+// pays two full libm calls for sin+cos of same angle). TLS
+// 1-entry: sinf computes sincosf and caches cos by float bits;
+// paired cosf hits. sincosf may differ <=1ulp from separate
+// calls -- game math, labeled. -fno-math-errno (build flags)
+// inlines sqrtf to fsqrt; errno domain semantics already dead
+// (_setusermatherr handler never invoked).
+static thread_local uint32_t g_sincos_bits = 0xffffffffu;
+static thread_local float g_sincos_cos = 0;
+void s_sinf(GuestCtx& c) {
+  float x = xmm0_float(c), s, co;
+  __builtin_sincosf(x, &s, &co);
+  uint32_t bits; std::memcpy(&bits, &x, 4);
+  g_sincos_bits = bits; g_sincos_cos = co;
+  set_xmm0_float(c, s);
+}
+void s_cosf(GuestCtx& c) {
+  float x = xmm0_float(c);
+  uint32_t bits; std::memcpy(&bits, &x, 4);
+  if (bits == g_sincos_bits) { set_xmm0_float(c, g_sincos_cos); return; }
+  float s, co; __builtin_sincosf(x, &s, &co);
+  g_sincos_bits = bits; g_sincos_cos = co;
+  set_xmm0_float(c, co);
+}
 void s_frexp(GuestCtx& c) {  // (x, int* exp)
   int e = 0;
   double r = std::frexp(xmm0_double(c), &e);
@@ -4141,7 +4165,7 @@ void register_batch3_shims() {
   register_shim("api-ms-win-crt-math-l1-1-0.dll", "ceil", math1<std::ceil>);
   register_shim("api-ms-win-crt-math-l1-1-0.dll", "ceilf", math1f<std::ceil>);
   register_shim("api-ms-win-crt-math-l1-1-0.dll", "cos", math1<std::cos>);
-  register_shim("api-ms-win-crt-math-l1-1-0.dll", "cosf", math1f<std::cos>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "cosf", s_cosf);
   register_shim("api-ms-win-crt-math-l1-1-0.dll", "cosh", math1<std::cosh>);
   register_shim("api-ms-win-crt-math-l1-1-0.dll", "coshf", math1f<std::cosh>);
   register_shim("api-ms-win-crt-math-l1-1-0.dll", "exp", math1<std::exp>);
@@ -4160,7 +4184,7 @@ void register_batch3_shims() {
   register_shim("api-ms-win-crt-math-l1-1-0.dll", "pow", math2<std::pow>);
   register_shim("api-ms-win-crt-math-l1-1-0.dll", "powf", math2f<std::pow>);
   register_shim("api-ms-win-crt-math-l1-1-0.dll", "sin", math1<std::sin>);
-  register_shim("api-ms-win-crt-math-l1-1-0.dll", "sinf", math1f<std::sin>);
+  register_shim("api-ms-win-crt-math-l1-1-0.dll", "sinf", s_sinf);
   register_shim("api-ms-win-crt-math-l1-1-0.dll", "sinh", math1<std::sinh>);
   register_shim("api-ms-win-crt-math-l1-1-0.dll", "sinhf", math1f<std::sinh>);
   register_shim("api-ms-win-crt-math-l1-1-0.dll", "sqrt", math1<std::sqrt>);

@@ -58,10 +58,14 @@ static unsigned long g_dispatch_count;
  * each thread publishes in blocks of 1024. */
 static inline void count_dispatch(void) {
     static __thread unsigned n;
-    if (__atomic_load_n(&g_dispatch_count, __ATOMIC_RELAXED) < 4096)
-        g_dispatch_count++;
-    else if (!(++n & 1023))
-        g_dispatch_count += 1024;
+    static __thread int batched;
+    if (!batched) {
+        if (__atomic_load_n(&g_dispatch_count, __ATOMIC_RELAXED) < 4096) {
+            g_dispatch_count++; return;
+        }
+        batched = 1;  // past boot: no shared atomic load per dispatch
+    }
+    if (!(++n & 1023)) g_dispatch_count += 1024;
 }
 static uint64_t g_last_dispatch; static unsigned long g_last_dispatch_no;
 /* Current guest cpu on this host thread, for unresolved-target
@@ -1112,6 +1116,12 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
     unsigned long dispatch_no = g_dispatch_count;
     {
         unsigned long seq = g_ring_seq++;
+        /* Forensic ring: 96B write/dispatch rotating 12KB/thread
+         * evicted guest data at 941k dispatches/frame (audit
+         * 2027-01-02). Exact while boot forensics need it, then
+         * sample 1/8; fault dump still names recent boundaries. */
+        if (dispatch_no > 65536 && (seq & 7)) goto ring_done;
+        {
         __typeof__(g_ring[0]) *e = &g_ring[seq % RING_SIZE];
         e->seq = seq; e->no = dispatch_no; e->tid = host_tid();
         e->target = target;
@@ -1146,6 +1156,8 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                 fflush(stderr);
             }
         }
+        }
+        ring_done:;
     }
     /* Normalize entry candidate: faulting path-normalize body is
      * 0x142533400..0x142533570 (supplied objdump), entry just below
@@ -1752,7 +1764,13 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
 void dispatch(void *cpu, uint64_t target) {
     ensure_tls_slot();
     if (guard_target(cpu, target, "dispatch")) return;
-    g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
+    { /* Shared-global write per dispatch bounced one cache line
+       * across all guest threads; publish 1/1024 (heartbeat
+       * value approximate, count already batched). */
+      static __thread unsigned last_pub;
+      if (!(++last_pub & 1023)) {
+        g_last_dispatch = target; g_last_dispatch_no = g_dispatch_count;
+      } }
     /* Explicit-stack collapse: at depth 256, capture continuations
      * and longjmp to a shallow frame instead of recursing host
      * frames forever (call-shape loop, device #12174243). */
