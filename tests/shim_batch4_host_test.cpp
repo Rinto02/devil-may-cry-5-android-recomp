@@ -671,8 +671,36 @@ int main() {
   }
   CHECK(call("iphlpapi.dll","GetAdaptersAddresses",2,0,0,A)==232);
   guest_write(ctx,B,(uint64_t)0xdead);
-  CHECK(call("mfplat.dll","MFCreateMediaType",B)==0x80004001ull);
-  uint64_t out=1; guest_read(ctx,B,out); CHECK(out==0);
+  // Video objects: valid, and the reader reports end of stream.
+  {
+    auto vcall = [&](uint64_t obj, int slot, uint64_t a=0, uint64_t b=0,
+                     uint64_t d=0) {
+      uint64_t vt=0, fn=0; guest_read(ctx,obj,vt); guest_read(ctx,vt+slot*8,fn);
+      ctx.gpr[RCX]=obj; ctx.gpr[RDX]=a; ctx.gpr[8]=b; ctx.gpr[9]=d;
+      GuestFn f=find_guest_fn(fn); CHECK(f!=nullptr); if(f) f(ctx);
+      return ctx.gpr[RAX];
+    };
+    uint64_t obj=0;
+    guest_write(ctx,B,(uint64_t)0);
+    CHECK(call("mfplat.dll","MFCreateAttributes",B,2)==0);
+    guest_read(ctx,B,obj); CHECK(obj!=0);
+    CHECK(vcall(obj,21,C,1)==0);              // SetUINT32
+    CHECK(call("mfplat.dll","MFCreateMFByteStreamOnStream",0,B)==0);
+    CHECK(call("mfreadwrite.dll","MFCreateSourceReaderFromByteStream",0,0,B)==0);
+    guest_read(ctx,B,obj); CHECK(obj!=0);
+    CHECK(vcall(obj,6,0xFFFFFFFCu,C)==0);     // GetCurrentMediaType
+    uint64_t type=0; guest_read(ctx,C,type); CHECK(type!=0);
+    guest_write(ctx,B,(uint32_t)0x1652c33d);
+    CHECK(vcall(type,8,B,C)==0);              // frame size
+    uint64_t sz=0; guest_read(ctx,C,sz); CHECK(sz==((16ull<<32)|16));
+    uint64_t wf=vcall(type,38); CHECK(wf!=0);
+    stack(0,B); stack(1,C); stack(2,C+16);
+    guest_write(ctx,C+16,(uint64_t)0xdead);
+    CHECK(vcall(obj,9,0xFFFFFFFCu,0,0)==0);   // ReadSample
+    uint32_t fl=0; guest_read(ctx,B,fl); CHECK(fl==2);
+    uint64_t smp=1; guest_read(ctx,C+16,smp); CHECK(smp==0);
+    CHECK(vcall(obj,2)==0);                   // Release
+  }
   guest_write(ctx,B,(uint64_t)0xdead);
   guest_write(ctx,C,(uint64_t)0x1122334455667788ull);  // riid in R8
   CHECK(call("dinput8.dll","DirectInput8Create",0,0x800,C,B)==0);
@@ -776,7 +804,7 @@ int main() {
   stack(0,B); stack(1,B);
   guest_write(ctx,B,(uint64_t)0xdead);
   CHECK(call("ole32.dll","CoCreateInstance",A,0,1,C)==0x80040154ull);
-  guest_read(ctx,B,out); CHECK(out==0);
+  uint64_t out=1; guest_read(ctx,B,out); CHECK(out==0);
   std::memset(ctx.mem+A,0xff,24);
   CHECK(call("ole32.dll","PropVariantClear",A)==0);
   CHECK(ctx.mem[A]==0 && ctx.mem[A+23]==0);

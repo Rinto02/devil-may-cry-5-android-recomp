@@ -20,6 +20,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <utility>
 #include <set>
 #include <string>
 #include <vector>
@@ -3050,10 +3051,122 @@ void s_e_notimpl_out(GuestCtx& c, uint64_t out_at) {
   if (out_at) guest_write(c, out_at, (uint64_t)0);
   ret(c, 0x80004001ull);  // E_NOTIMPL
 }
-void s_mf_create_attributes(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[RDX]); }
-void s_mf_create_media_type(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[RCX]); }
-void s_mf_create_bytestream(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[8]); }
-void s_mf_create_source_reader(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[8]); }
+// ---- Media Foundation: videos decode to "already finished" ----
+// No video decoder here. E_NOTIMPL from these crashed the guest's movie
+// player (device 2027-01-02, Vergil load: MFCreateAttributes failed, the
+// unchecked IMFAttributes pointer was null, sig11 addr=0 in 1428BD1A0).
+// Hand out real objects whose source reader reports end of stream, so a
+// movie opens and immediately ends.
+enum MfKind : uint32_t { kMfAttr = 1, kMfStream, kMfReader, kMfType };
+constexpr uint64_t kMfComBase = 0x7FF380000000ull;
+constexpr int kMfSlots = 48;
+constexpr uint64_t kMfNotFound = 0xC00D36E6ull;  // MF_E_ATTRIBUTENOTFOUND
+void mf_dispatch(GuestCtx& c, int slot);
+template <int N> void mf_thunk(GuestCtx& c) { mf_dispatch(c, N); }
+template <int... Is> void mf_register(std::integer_sequence<int, Is...>) {
+  (register_guest_fn(kMfComBase + (uint64_t)Is * 16, &mf_thunk<Is>), ...);
+}
+uint64_t mf_make(GuestCtx& c, MfKind kind) {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    mf_register(std::make_integer_sequence<int, kMfSlots>{});
+  });
+  uint64_t vt = alloc_g(c, kMfSlots * 8);
+  uint64_t obj = alloc_g(c, 64);
+  if (!vt || !obj) return 0;
+  for (int i = 0; i < kMfSlots; i++)
+    guest_write(c, vt + i * 8, kMfComBase + (uint64_t)i * 16);
+  guest_write(c, obj, vt);
+  guest_write(c, obj + 8, (uint32_t)1);     // refcount
+  guest_write(c, obj + 12, (uint32_t)kind);
+  return obj;
+}
+void mf_out(GuestCtx& c, uint64_t at, MfKind kind, const char* what) {
+  uint64_t o = at ? mf_make(c, kind) : 0;
+  std::fprintf(stderr, "checkpoint video_skip %s ok=%d\n", what, o ? 1 : 0);
+  if (!o || !guest_write(c, at, o)) { ret(c, 0x80004005ull); return; }
+  ret(c, 0);
+}
+void mf_dispatch(GuestCtx& c, int slot) {
+  uint64_t self = c.gpr[RCX];
+  uint32_t kind = 0, refs = 0;
+  if (!guest_read(c, self + 12, kind) || !guest_read(c, self + 8, refs)) {
+    ret(c, 0x80070057ull); return;
+  }
+  if (slot == 0) {  // QueryInterface: same object serves every interface
+    if (!c.gpr[8] || !guest_write(c, c.gpr[8], self)) {
+      ret(c, 0x80070057ull); return;
+    }
+    guest_write(c, self + 8, refs + 1);
+    ret(c, 0); return;
+  }
+  if (slot == 1 || slot == 2) {  // AddRef / Release (memory is kept)
+    refs = slot == 1 ? refs + 1 : (refs ? refs - 1 : 0);
+    guest_write(c, self + 8, refs);
+    ret(c, refs); return;
+  }
+  if (kind == kMfReader) {
+    if (slot == 5 || slot == 6) {  // Get(Native|Current)MediaType
+      mf_out(c, slot == 5 ? c.gpr[9] : c.gpr[8], kMfType, "GetMediaType");
+      return;
+    }
+    if (slot == 9) {  // ReadSample, synchronous
+      uint32_t stream = (uint32_t)c.gpr[RDX];
+      if (stream == 0xFFFFFFFCu) stream = 0;       // first video
+      else if (stream == 0xFFFFFFFDu) stream = 1;  // first audio
+      if (c.gpr[9]) guest_write(c, c.gpr[9], stream);
+      if (sarg(c, 0)) guest_write(c, sarg(c, 0), (uint32_t)2);  // ENDOFSTREAM
+      if (sarg(c, 1)) guest_write(c, sarg(c, 1), (uint64_t)0);  // timestamp
+      if (sarg(c, 2)) guest_write(c, sarg(c, 2), (uint64_t)0);  // no sample
+      static std::atomic<int> logs{0};
+      if (logs.fetch_add(1) < 8)
+        std::fprintf(stderr, "checkpoint video_skip ReadSample eos\n");
+      ret(c, 0); return;
+    }
+    if (slot == 11 || slot == 12) {  // no services / no duration
+      ret(c, 0x80004005ull); return;
+    }
+    ret(c, 0); return;  // stream selection, set type, seek, flush
+  }
+  if (kind == kMfStream) { ret(c, 0); return; }
+  // IMFAttributes (and IMFMediaType on top of it).
+  if (slot == 7 || slot == 8) {  // GetUINT32 / GetUINT64
+    uint32_t key = 0; guest_read(c, c.gpr[RDX], key);
+    if (slot == 8 && key == 0x1652c33du && c.gpr[8]) {  // frame size 16x16
+      guest_write(c, c.gpr[8], (16ull << 32) | 16ull); ret(c, 0); return;
+    }
+    if (slot == 8 && key == 0xc459a2e8u && c.gpr[8]) {  // 30/1 fps
+      guest_write(c, c.gpr[8], (30ull << 32) | 1ull); ret(c, 0); return;
+    }
+    ret(c, kMfNotFound); return;
+  }
+  if (kind == kMfType && slot == 38) {  // GetAudioFormat -> WAVEFORMATEX*
+    uint64_t wf = alloc_g(c, 32);
+    if (wf) {
+      guest_write(c, wf, (uint16_t)1);                // PCM
+      guest_write(c, wf + 2, (uint16_t)2);            // stereo
+      guest_write(c, wf + 4, (uint32_t)48000);
+      guest_write(c, wf + 8, (uint32_t)192000);
+      guest_write(c, wf + 12, (uint16_t)4);
+      guest_write(c, wf + 14, (uint16_t)16);
+    }
+    ret(c, wf); return;
+  }
+  if (slot >= 3 && slot <= 17) { ret(c, kMfNotFound); return; }  // getters
+  ret(c, 0);  // setters
+}
+void s_mf_create_attributes(GuestCtx& c) {
+  mf_out(c, c.gpr[RCX], kMfAttr, "MFCreateAttributes");
+}
+void s_mf_create_media_type(GuestCtx& c) {
+  mf_out(c, c.gpr[RCX], kMfType, "MFCreateMediaType");
+}
+void s_mf_create_bytestream(GuestCtx& c) {
+  mf_out(c, c.gpr[RDX], kMfStream, "MFCreateMFByteStreamOnStream");
+}
+void s_mf_create_source_reader(GuestCtx& c) {
+  mf_out(c, c.gpr[8], kMfReader, "MFCreateSourceReaderFromByteStream");
+}
 void s_d3d12_serialize(GuestCtx& c) { s_e_notimpl_out(c, c.gpr[8]); }
 void s_d3d12_create_device(GuestCtx& c) {
   // Honest DXGI_ERROR_UNSUPPORTED so the guest picks its DX11 path;
