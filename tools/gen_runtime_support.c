@@ -1557,9 +1557,18 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
      * faults still crash honestly. Recovery returns the dummy
      * (below), not 0, since this caller dereferences returns.
      * Recovery, not root: objdump 0x1427b6900-0x1427b7800 owed. */
+    /* Vergil DLC open chain (device 2027-01-02, lib e5d70da,
+     * presents8580, DLC 31/31 exact_folder): app_fault sig=11
+     * addr=0x0 in L_0001428BD1A0, ring chain 1428b8e80 ->
+     * 1428bdb90 -> 1428bc010 -> 1428bb250 (rdi=0) -> 1428bd1a0.
+     * Different chain from demon 1427b; same null-deref class.
+     * Scoped recovery returns dummy. Recovery, not root:
+     * objdump 0x1428bb000-0x1428be000 owed. */
     int scoped_recover =
         (target >= 0x1427b6900ULL && target < 0x1427b7800ULL) ||
-        (ret_addr >= 0x1427b6900ULL && ret_addr < 0x1427b7800ULL);
+        (ret_addr >= 0x1427b6900ULL && ret_addr < 0x1427b7800ULL) ||
+        (target >= 0x1428b000ULL && target < 0x1428c000ULL) ||
+        (ret_addr >= 0x1428b000ULL && ret_addr < 0x1428c000ULL);
     int recoverable = (recover_on || scoped_recover) &&
                       target >= 0x140001000ULL &&
                       target < 0x144600000ULL;

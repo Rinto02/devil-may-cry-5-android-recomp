@@ -31,6 +31,8 @@ unsigned long recomp_last_dispatch_no(void) __attribute__((weak));
 void recomp_dump_dispatch_ring(void) __attribute__((weak));
 void recomp_dump_fault_forensics(long, uint64_t) __attribute__((weak));
 void recomp_dump_main_trace(void) __attribute__((weak));
+uint64_t recomp_last_dlc_app(void) __attribute__((weak));
+const char *recomp_last_dlc_rel(void) __attribute__((weak));
 }
 
 namespace {
@@ -84,6 +86,13 @@ void on_fault(int sig, siginfo_t *si, void *uc) {
     // only the global dispatch ring, whose last entries were other
     // threads still running during the dump (ring tid != fault
     // tid), so the faulting guest function stayed unnamed.
+    // Which DLC content was last opened (Vergil crash logger):
+    // separates DLC-open crash from the demon-chain sig11.
+    fprintf(stderr,
+        "checkpoint app_fault_dlc last_app=%llu last_rel=%s\n",
+        recomp_last_dlc_app
+            ? (unsigned long long)recomp_last_dlc_app() : 0,
+        recomp_last_dlc_rel ? recomp_last_dlc_rel() : "-");
     if (recomp_dump_fault_forensics)
         recomp_dump_fault_forensics((long)syscall(SYS_gettid),
             si ? (uint64_t)(uintptr_t)si->si_addr : 0);

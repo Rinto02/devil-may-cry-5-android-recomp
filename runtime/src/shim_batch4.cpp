@@ -1167,6 +1167,29 @@ bool steam_remote_read(const std::string& name, std::vector<uint8_t>& out) {
   if (!f) {  // fall back to the guest_fs/win64_save mirror
     std::string mirror = steam_mirror_path(name);
     if (!mirror.empty()) f = std::fopen(mirror.c_str(), "rb");
+    if (!f) {  // game-folder win64_save slot file (device
+      // 2027-01-02: GameHub-created win64_save/data001Slot.bin
+      // 4.72MB in the player's game folder; guest slot scan
+      // must see it. Read-only here -- writes go to steam_remote
+      // + guest-root mirror, GameHub file never overwritten.)
+      std::string base_name =
+          std::filesystem::path(name).filename().string();
+      for (const char* var : {"GAME_DIR", "DMC5RT_GAME_DIR"}) {
+        const char* d = std::getenv(var);
+        if (!d || !*d || base_name.empty()) continue;
+        std::string cand = std::string(d) + "/win64_save/" + base_name;
+        f = std::fopen(cand.c_str(), "rb");
+        if (f) {
+          static std::atomic<int> slot_logs{0};
+          if (slot_logs.fetch_add(1) < 16)
+            std::fprintf(stderr,
+                "checkpoint save_slot_resolve name=%s host=%s "
+                "source=game_folder_win64_save\n",
+                name.c_str(), cand.c_str());
+          break;
+        }
+      }
+    }
     if (!f) {  // legacy flattened mirror name from older builds
       std::string legacy = std::filesystem::path(
           steam_remote_path(name)).filename().string();
@@ -1194,6 +1217,35 @@ std::vector<std::string> steam_remote_list() {
     std::string n = e.path().filename().string();
     if (n.size() > 4 && n.substr(n.size() - 4) == ".tmp") continue;
     v.push_back(n);
+  }
+  // Merge local slot saves (data00XSlot.bin) from guest-root and
+  // game-folder win64_save: the guest's real slot file lives
+  // there (GameHub example data001Slot.bin), and Steam-only
+  // enumeration never listed it, so the slot scan saw no save.
+  // Synthetic flattened key enumerates as ./win64_save/<name>
+  // and reads resolve via mirror/game-folder fallback above.
+  auto scan_slots = [&](const std::string& dir) {
+    std::error_code e2;
+    for (auto& e : std::filesystem::directory_iterator(
+             dir + "/win64_save", e2)) {
+      if (!e.is_regular_file(e2)) continue;
+      std::string n = e.path().filename().string();
+      std::string low = n;
+      for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+      bool slot = low.rfind("data", 0) == 0 &&
+          low.find("slot.bin") != std::string::npos;
+      if (!slot) continue;
+      std::string key = "._win64_save_" + n;
+      if (std::find(v.begin(), v.end(), key) == v.end() &&
+          std::find(v.begin(), v.end(), n) == v.end())
+        v.push_back(key);
+    }
+  };
+  { const char* root = std::getenv("DMC5RT_GUEST_ROOT");
+    scan_slots(root && *root ? root : "guest_fs"); }
+  for (const char* var : {"GAME_DIR", "DMC5RT_GAME_DIR"}) {
+    const char* d = std::getenv(var);
+    if (d && *d) scan_slots(d);
   }
   std::sort(v.begin(), v.end());
   return v;

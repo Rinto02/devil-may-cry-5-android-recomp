@@ -1625,12 +1625,31 @@ std::filesystem::path guest_rel_path(const std::string& raw) {
   }
   return rel;
 }
+// Last DLC pak opened, for the fault handler: Vergil DLC open
+// crash (2027-01-02) had no log naming which DLC app/content
+// was being opened when it died. Updated on every DLC resolve.
+static std::atomic<uint64_t> g_last_dlc_app{0};
+static char g_last_dlc_rel[128] = {};
+extern "C" uint64_t recomp_last_dlc_app() { return g_last_dlc_app.load(); }
+extern "C" const char* recomp_last_dlc_rel() { return g_last_dlc_rel; }
+static void note_dlc_open(const std::string& rel) {
+  if (rel.empty() || rel[0] < '0' || rel[0] > '9') return;
+  std::vector<std::string> parts;
+  for (const auto& part : std::filesystem::path(rel))
+    parts.push_back(part.string());
+  if (parts.size() < 2 || parts[0].size() < 5 ||
+      parts[0].find_first_not_of("0123456789") != std::string::npos)
+    return;
+  g_last_dlc_app.store(std::strtoull(parts[0].c_str(), nullptr, 10));
+  std::snprintf(g_last_dlc_rel, sizeof g_last_dlc_rel, "%s", rel.c_str());
+}
 std::filesystem::path translate_path(const std::string& raw) {
   std::filesystem::path rel = guest_rel_path(raw);
   std::error_code ec;
   // DLC proof log once per <appid>/<file> rel, exact hits too
   // (device log must show each DLC pak resolving to its own
   // folder, not only the fallback paths below).
+  note_dlc_open(rel.string());
   auto dlc_log_exact = [&](const std::filesystem::path& host) {
     std::vector<std::string> parts;
     for (const auto& part : rel) parts.push_back(part.string());
@@ -1834,6 +1853,7 @@ bool file_log_for(const std::string& name) {
   std::string low = name;
   for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
   if (low.find("win64_save") != std::string::npos ||
+      low.find("slot.bin") != std::string::npos ||
       low.find(".ini") != std::string::npos ||
       low.find("re_dlc") != std::string::npos)
     return true;
