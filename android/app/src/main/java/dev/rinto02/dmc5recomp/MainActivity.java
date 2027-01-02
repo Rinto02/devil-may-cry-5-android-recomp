@@ -17,7 +17,9 @@ import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.os.BatteryManager;
 import android.database.Cursor;
 import android.hardware.input.InputManager;
 import android.net.Uri;
@@ -114,6 +116,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private boolean devKeyboard, devMouse, devGamepad;
 
     private TextView statusView;
+    private TextView hudView;
+    // Simple HUD sampling state (2027-01-02): FPS from presents
+    // delta, process CPU from /proc/self/stat, GPU busy from
+    // kgsl sysfs when readable, battery temp from BatteryManager.
+    // Unreadable source shows "--", never a fake number.
+    private long hudLastPresents = -1;
+    private long hudLastPresentsAt = 0;
+    private long hudLastCpuTicks = -1;
+    private long hudLastCpuAt = 0;
+    private volatile long hudPresents = -1;
     private LinearLayout actionBar, libBar;
     private Button logButton;
     private GamepadView gamepad;
@@ -142,6 +154,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         : getString(R.string.shell_status) + "\n" + nativeStatus
                                 + (milestone.isEmpty() ? "" : "\n" + milestone));
             }
+            if (hudView != null) hudView.setText(hudText());
             mirrorLogMaybe();
             handler.postDelayed(this, 1000);
         }
@@ -408,6 +421,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT);
         statusLp.setMargins(0, 0, 190, 0); // keep clear of the LOG button
         root.addView(statusView, statusLp);
+        // Simple one-line HUD, top-right under the LOG button
+        // (user request 2027-01-02): FPS / CPU / GPU / battery
+        // temp only, screen stays clear. DXVK full HUD is off.
+        hudView = new TextView(this);
+        hudView.setTextColor(0xFFFFFFFF);
+        hudView.setTextSize(12);
+        hudView.setPadding(16, 8, 16, 8);
+        hudView.setBackgroundColor(0x66000000);
+        hudView.setSingleLine(true);
+        FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        hudLp.gravity = Gravity.TOP | Gravity.END;
+        hudLp.setMargins(0, 120, 8, 0); // below the LOG button
+        root.addView(hudView, hudLp);
         // Below the bars so their buttons win where they overlap.
         gamepad = new GamepadView(this, new GamepadView.Listener() {
             @Override public void onButton(int bit, boolean down) {
@@ -949,6 +977,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (milestone != null) {
             long presents = Math.max(fieldValue(milestone, "presents"),
                     bridgePresents);
+            hudPresents = presents;
             out.append("presents=").append(presents)
                .append(" shader=").append(fieldValue(milestone, "shader"))
                .append(" draw=").append(fieldValue(milestone, "draw"))
@@ -956,6 +985,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                .append(" om_rt=").append(fieldValue(milestone, "om_rt"))
                .append(" viewport=").append(fieldValue(milestone, "viewport"));
         } else if (bridgePresents >= 0) {
+            hudPresents = bridgePresents;
             out.append("presents=").append(bridgePresents);
         } else {
             out.append("waiting for first milestone");
@@ -965,6 +995,80 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         out.append("  log=").append(size / 1024).append("KB");
         if (alert != null) out.append("\n").append(truncate(alert, 140));
         return out.toString();
+    }
+
+    // One-line simple HUD: FPS (presents delta over the 1s tick),
+    // process CPU % of one core (/proc/self/stat utime+stime,
+    // USER_HZ=100 on Android; >100% = multi-thread), GPU busy %
+    // from kgsl sysfs when readable, battery temperature from
+    // BatteryManager. Any unreadable source shows "--".
+    private String hudText() {
+        long now = System.currentTimeMillis();
+        String fps = "--";
+        long p = hudPresents;
+        if (p >= 0 && hudLastPresents >= 0 && p >= hudLastPresents
+                && now > hudLastPresentsAt) {
+            double v = (p - hudLastPresents) * 1000.0
+                    / (now - hudLastPresentsAt);
+            fps = String.format(java.util.Locale.US, "%.1f", v);
+        }
+        if (p >= 0) { hudLastPresents = p; hudLastPresentsAt = now; }
+        String cpu = "--";
+        long ticks = procSelfCpuTicks();
+        if (ticks >= 0 && hudLastCpuTicks >= 0 && ticks >= hudLastCpuTicks
+                && now > hudLastCpuAt) {
+            double v = (ticks - hudLastCpuTicks) * 1000.0
+                    / (now - hudLastCpuAt); // ticks are 1/100s
+            cpu = String.format(java.util.Locale.US, "%.0f%%", v);
+        }
+        if (ticks >= 0) { hudLastCpuTicks = ticks; hudLastCpuAt = now; }
+        int gpu = gpuBusyPercent();
+        String gpuText = gpu >= 0 ? gpu + "%" : "--";
+        String batt = "--";
+        try {
+            Intent bi = registerReceiver(null,
+                    new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (bi != null) {
+                int t = bi.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
+                if (t > 0) batt = String.format(java.util.Locale.US,
+                        "%.1f°C", t / 10.0);
+            }
+        } catch (Exception ignored) { }
+        return "FPS " + fps + "  CPU " + cpu + "  GPU " + gpuText
+                + "  Batt " + batt;
+    }
+
+    private static long procSelfCpuTicks() {
+        try {
+            String s = new String(java.nio.file.Files.readAllBytes(
+                    java.nio.file.Paths.get("/proc/self/stat")),
+                    StandardCharsets.UTF_8);
+            int close = s.lastIndexOf(')');
+            if (close < 0) return -1;
+            String[] f = s.substring(close + 2).split(" ");
+            // f[0]=state(field3); utime=field14 -> f[11], stime -> f[12]
+            return Long.parseLong(f[11]) + Long.parseLong(f[12]);
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    private static int gpuBusyPercent() {
+        String[] paths = {
+            "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage",
+            "/sys/class/kgsl/kgsl-3d0/devfreq/gpu_load",
+            "/sys/kernel/gpu/gpu_busy",
+        };
+        for (String path : paths) {
+            try {
+                String s = new String(java.nio.file.Files.readAllBytes(
+                        java.nio.file.Paths.get(path)),
+                        StandardCharsets.UTF_8).trim();
+                int v = Integer.parseInt(s.split("\\s+")[0].replace("%", ""));
+                if (v >= 0 && v <= 100) return v;
+            } catch (Exception ignored) { }
+        }
+        return -1;
     }
 
     private static String truncate(String text, int max) {

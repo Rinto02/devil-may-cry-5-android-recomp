@@ -3622,15 +3622,23 @@ const Backend* load_backend() {
     setenv("DXVK_SHADER_DUMP_PATH", dir, 1);
     std::fprintf(stderr, "checkpoint dxvk_shader_dump dir=%s\n", dir);
   }
-  // DXVK HUD full (user request 2026-12-30): visible FPS /
-  // frametime / drawcall stats on screen. DXVK_HUD=full in both
-  // env and DXVK_CONFIG below (user correction: dxvk.hud is
-  // wrong). A user-set DXVK_HUD always wins.
-  if (!std::getenv("DXVK_HUD")) {
+  // DXVK HUD off by default (user request 2027-01-02: full HUD
+  // covered the options screen, presents=5700 screenshot). The
+  // shell's slim presents/shader/draw line stays for proof.
+  // Opt-in only: a user-set DXVK_HUD env always wins, or the
+  // flag file Download/dmc5-app/dxvk_hud enables full HUD.
+  // (DXVK_HUD is the env name; dxvk.hud in config is wrong.)
+  const bool hud_opt_in =
+      std::getenv("DXVK_HUD") != nullptr ||
+      access("/sdcard/Download/dmc5-app/dxvk_hud", F_OK) == 0;
+  if (hud_opt_in && !std::getenv("DXVK_HUD")) {
     setenv("DXVK_HUD", "full", 1);
   }
+  if (!hud_opt_in) {
+    unsetenv("DXVK_HUD");
+  }
   std::fprintf(stderr, "checkpoint dxvk_hud env=%s\n",
-               std::getenv("DXVK_HUD"));
+               hud_opt_in ? std::getenv("DXVK_HUD") : "off");
   // System-driver black-screen, dump audit 2026-12-30
   // (run_4_jodw, lib d645002): plain SPIR-V on + sysfmt remap
   // on, still 17 pipeline -13 fails, bb_pixel=0; prev run same
@@ -3654,8 +3662,8 @@ const Backend* load_backend() {
       system_driver ? "1" : "4");
   // A user-set DXVK_CONFIG always wins.
   if (!std::getenv("DXVK_CONFIG")) {
-    std::string cfg =
-        "DXVK_HUD=full;"
+    std::string cfg = hud_opt_in ? "DXVK_HUD=full;" : "";
+    cfg +=
         "dxvk.tilerMode=False;dxvk.lowerSinCos=True;"
         "dxvk.enableImplicitResolves=False;";
     cfg += system_driver
