@@ -404,27 +404,27 @@ int main() {
   // Remote storage backed by save_dir files.
   put8(A,"save1.dat"); put8(B,"hello-steam");
   CHECK(steam_call(remote,0,A,B,11)==1);      // FileWrite
-  CHECK(steam_call(remote,9,A)==1);           // FileExists
-  CHECK(steam_call(remote,11,A)==11);         // GetFileSize
+  CHECK(steam_call(remote,13,A)==1);          // FileExists (013 slot13)
+  CHECK(steam_call(remote,15,A)==11);         // GetFileSize (013 slot15, NOT a pointer)
   std::memset(ctx.mem+C,0,32);
   CHECK(steam_call(remote,1,A,C,32)==11);     // FileRead
   CHECK(std::memcmp(ctx.mem+C,"hello-steam",11)==0);
   CHECK(steam_call(remote,1,A,0,0)==11);      // FileRead NULL-buf probe = size
-  CHECK(steam_call(remote,14)>=1);            // GetFileCount
+  CHECK(steam_call(remote,18)>=1);            // GetFileCount (013 slot18)
   guest_write(ctx,B,(int32_t)0); guest_write(ctx,C,(int32_t)0);
-  CHECK(steam_call(remote,16,B,C)==1);        // GetQuota
+  CHECK(steam_call(remote,20,B,C)==1);        // GetQuota (013 slot20)
   int32_t quota=0; guest_read(ctx,B,quota); CHECK(quota>0);
   put8(A,"../evil.dat");
   CHECK(steam_call(remote,0,A,B,4)==1);       // sanitized, no traversal
-  CHECK(steam_call(remote,9,A)==1);
+  CHECK(steam_call(remote,13,A)==1);
   // Save enumeration returns the guest name, not the flattened
   // on-disk name (device 2027-01-02 save scan mismatch).
   put8(A,"./win64_save/data000.bin"); put8(B,"save-bytes!");
   CHECK(steam_call(remote,0,A,B,11)==1);      // FileWrite save
   bool saw_guest_name = false;
-  int64_t file_count = (int64_t)steam_call(remote,14);
+  int64_t file_count = (int64_t)steam_call(remote,18);
   for (int64_t i = 0; i < file_count; i++) {
-    uint64_t nm = steam_call(remote,15,(uint64_t)i,C);
+    uint64_t nm = steam_call(remote,19,(uint64_t)i,C);
     if (nm && std::strcmp((const char*)ctx.mem+nm,
                           "./win64_save/data000.bin")==0)
       saw_guest_name = true;
@@ -432,12 +432,24 @@ int main() {
                              "._win64_save_")==nullptr);
   }
   CHECK(saw_guest_name);
-  // Device 2027-01-02: guest passes name-buffer ptr + 0x6e to
-  // slot15, not a small index; empty return hid the save.
+  // Device 2027-01-02 root: slot15 is GetFileSize(name), not
+  // GetFileNameAndSize. The old -4 shift returned a string
+  // pointer as size; guest malloc(2.1GB) failed, FileRead
+  // buf=NULL, "No save data exists" every launch.
   put8(A,"./win64_save/data000.bin");
-  uint64_t nm2 = steam_call(remote,15,A,0x6e);
-  CHECK(nm2 && std::strcmp((const char*)ctx.mem+nm2,
-                           "./win64_save/data000.bin")==0);
+  CHECK(steam_call(remote,15,A)==11);         // size, not pointer
+  CHECK(steam_call(remote,13,A)==1);          // FileExists
+  put8(A,"./win64_save/data999Slot.bin");
+  CHECK(steam_call(remote,13,A)==0);
+  CHECK(steam_call(remote,15,A)==0);
+  // FileWriteStream quartet slots 9-12 round-trip.
+  put8(A,"stream.dat"); put8(B,"stream-bytes");
+  uint64_t wh = steam_call(remote,9,A);
+  CHECK(wh!=0 && wh!=0xFFFFFFFFFFFFFFFFull);
+  CHECK(steam_call(remote,10,wh,B,12)==1);
+  CHECK(steam_call(remote,11,wh)==1);
+  put8(A,"stream.dat");
+  CHECK(steam_call(remote,15,A)==12);
   // CallResult delivery through RunCallbacks (io_failure=1 offline).
   static int cb_run_calls=0; static uint64_t cb_io=99, cb_call_id=0;
   register_guest_fn(0x140009100ull, [](GuestCtx& c){

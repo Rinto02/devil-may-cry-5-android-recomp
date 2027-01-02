@@ -1297,6 +1297,9 @@ bool steam_stats_save() {
   return std::fclose(f) == 0;
 }
 struct SteamPendingRead { std::string name; uint32_t offset; };
+struct SteamWriteStream { std::string name; std::vector<uint8_t> data; };
+std::map<uint64_t, SteamWriteStream> g_steam_streams;
+uint64_t g_steam_stream_next = 0x1000;
 std::map<uint64_t, SteamPendingRead> g_steam_pending_reads;
 bool steam_call_result_fill(GuestCtx& c, uint64_t call, uint64_t buf,
                             uint32_t size, uint64_t failed_ptr) {
@@ -1749,10 +1752,15 @@ void steam_dispatch(GuestCtx& c, int slot) {
           if (found || ++notfound_logs <= 8 || notfound_logs % 256 == 0)
             std::fprintf(stderr,
                 "checkpoint steam_call remote FileRead name=%s found=%d "
-                "size=%zu buf=0x%llx cap=%d ret=%zu notfound=%llu "
+                "size=%zu buf=0x%llx cap=%d ret=%zu copied=%d head=%02x%02x%02x%02x notfound=%llu "
                 "local_offline=1\n",
                 name.c_str(), found ? 1 : 0, data.size(),
                 (unsigned long long)A[1], cap, n,
+                (found && A[1] && cap > 0 && n) ? 1 : 0,
+                data.size() > 0 ? data[0] : 0,
+                data.size() > 1 ? data[1] : 0,
+                data.size() > 2 ? data[2] : 0,
+                data.size() > 3 ? data[3] : 0,
                 (unsigned long long)notfound_logs);
           return done((uint64_t)n);
         }
@@ -1799,7 +1807,58 @@ void steam_dispatch(GuestCtx& c, int slot) {
         }
         case 7: return fail_call();          // FileShare: server feature
         case 8: return done(1);              // SetSyncPlatforms (local)
-        case 9: case 10: {                   // FileExists / FilePersisted
+        // ISteamRemoteStorage013 layout: slots 9-12 are the
+        // FileWriteStream quartet. Omitting them shifted every
+        // later slot by -4 (device 2027-01-02, "No save data
+        // exists" presents1800): guest slot13 FileExists hit
+        // GetSyncPlatforms, slot15 GetFileSize hit
+        // GetFileNameAndSize and got a string POINTER back as
+        // the file size (0x7f1c6610 = 2132567568 in the log),
+        // malloc(2.1GB) failed, FileRead got buf=NULL, and the
+        // save data never reached guest memory. Real order:
+        // 13 FileExists 14 FilePersisted 15 GetFileSize
+        // 16 GetFileTimestamp 17 GetSyncPlatforms 18 GetFileCount
+        // 19 GetFileNameAndSize 20 GetQuota 21/22 cloud enabled
+        // 23 SetCloudEnabledForApp 24 UGCDownload.
+        case 9: {                  // FileWriteStreamOpen
+          std::string name = A[0] ? rn(c, A[0], 512) : "";
+          if (name.empty()) return done(0xFFFFFFFFFFFFFFFFull);
+          uint64_t h = ++g_steam_stream_next;
+          g_steam_streams[h] = {name, {}};
+          std::fprintf(stderr,
+              "checkpoint save_api FileWriteStreamOpen name=%s "
+              "handle=%llu local_offline=1\n",
+              name.c_str(), (unsigned long long)h);
+          return done(h);
+        }
+        case 10: {                 // FileWriteStreamWriteChunk
+          auto it = g_steam_streams.find(A[0]);
+          int32_t n = (int32_t)A[2];
+          if (it == g_steam_streams.end() || n < 0 ||
+              (n && !guest_range(c, A[1], n)))
+            return done(0);
+          const uint8_t* d = guest_ptr(c, A[1]);
+          it->second.data.insert(it->second.data.end(), d, d + n);
+          return done(1);
+        }
+        case 11: {                 // FileWriteStreamClose
+          auto it = g_steam_streams.find(A[0]);
+          if (it == g_steam_streams.end()) return done(0);
+          bool ok = steam_remote_write(it->second.name,
+                                       it->second.data.data(),
+                                       it->second.data.size());
+          std::fprintf(stderr,
+              "checkpoint save_api FileWriteStreamClose name=%s "
+              "bytes=%zu ret=%d local_offline=1\n",
+              it->second.name.c_str(), it->second.data.size(),
+              ok ? 1 : 0);
+          g_steam_streams.erase(it);
+          return done(ok ? 1 : 0);
+        }
+        case 12: {                 // FileWriteStreamCancel
+          return done(g_steam_streams.erase(A[0]) ? 1 : 0);
+        }
+        case 13: case 14: {                   // FileExists / FilePersisted
           std::string name = A[0] ? rn(c, A[0], 512) : "";
           std::vector<uint8_t> data;
           bool found = steam_remote_read(name, data);
@@ -1809,7 +1868,7 @@ void steam_dispatch(GuestCtx& c, int slot) {
               slot, name.c_str(), found ? 1 : 0, data.size());
           return done(found ? 1 : 0);
         }
-        case 11: {                           // GetFileSize
+        case 15: {                           // GetFileSize
           std::string name = A[0] ? rn(c, A[0], 512) : "";
           std::vector<uint8_t> data;
           bool found = steam_remote_read(name, data);
@@ -1819,7 +1878,7 @@ void steam_dispatch(GuestCtx& c, int slot) {
               name.c_str(), found ? 1 : 0, data.size());
           return done(found ? (uint64_t)(uint32_t)data.size() : 0);
         }
-        case 12: {                           // GetFileTimestamp
+        case 16: {                           // GetFileTimestamp
           std::string path = steam_remote_path(A[0] ? rn(c, A[0], 512) : "");
           std::error_code ec;
           auto t = std::filesystem::last_write_time(path, ec);
@@ -1832,15 +1891,15 @@ void steam_dispatch(GuestCtx& c, int slot) {
           if (secs < 0 || secs > now) secs = now;
           return done((uint64_t)secs);
         }
-        case 13: return done(0xFFFFFFFFull);  // sync platforms: all
-        case 14: {
+        case 17: return done(0xFFFFFFFFull);  // sync platforms: all
+        case 18: {
           auto list = steam_remote_list();
           std::fprintf(stderr,
               "checkpoint steam_call remote GetFileCount count=%zu "
               "local_offline=1\n", list.size());
           return done((uint64_t)list.size());
         }
-        case 15: {                           // GetFileNameAndSize
+        case 19: {                           // GetFileNameAndSize
           auto list = steam_remote_list();
           // Device 2027-01-02 (lib eceb7d8, "No save data
           // exists" presents2280): guest never passes a small
@@ -1887,7 +1946,7 @@ void steam_dispatch(GuestCtx& c, int slot) {
             guest_write(c, A[1], (int32_t)data.size());
           return str_ret(steam_remote_guest_name(list[(uint32_t)A[0]]));
         }
-        case 16: {                           // GetQuota (int32 era ABI;
+        case 20: {                           // GetQuota (u64 ABI;
           uint64_t used = 0;                 // u64 callers see high=0)
           for (auto& name : steam_remote_list()) {
             std::vector<uint8_t> data;
@@ -1895,16 +1954,16 @@ void steam_dispatch(GuestCtx& c, int slot) {
           }
           const int32_t total = 100 * 1024 * 1024;
           int32_t avail = total - (int32_t)std::min<uint64_t>(used, total);
-          if (A[0]) guest_write(c, A[0], total);
-          if (A[1]) guest_write(c, A[1], avail);
+          if (A[0]) guest_write(c, A[0], (uint64_t)(uint32_t)total);
+          if (A[1]) guest_write(c, A[1], (uint64_t)(uint32_t)avail);
           return done(1);
         }
-        case 17: case 18: return done(1);    // cloud enabled (local dir)
-        case 19: return done(0);             // SetCloudEnabledForApp
-        case 20: return fail_call();         // UGCDownload: server feature
-        case 21: case 22: return done(0);
-        case 23: return done(0);             // UGCRead
-        case 24: return done(0);             // cached UGC count
+        case 21: case 22: return done(1);    // cloud enabled (local dir)
+        case 23: return done(0);             // SetCloudEnabledForApp
+        case 24: return fail_call();         // UGCDownload: server feature
+        case 25: case 26: return done(0);
+        case 27: return done(0);             // UGCRead
+        case 28: return done(0);             // cached UGC count
         default: return done(0);
       }
     case kStStats: {
