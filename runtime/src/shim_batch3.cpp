@@ -305,11 +305,12 @@ template <float (*F)(float, float)> void math2f(GuestCtx& c) {
 // calls -- game math, labeled. -fno-math-errno (build flags)
 // inlines sqrtf to fsqrt; errno domain semantics already dead
 // (_setusermatherr handler never invoked).
+extern "C" void sincosf(float, float*, float*);  // bionic/glibc libm; clang has no __builtin_sincosf (CI 53236339341)
 static thread_local uint32_t g_sincos_bits = 0xffffffffu;
 static thread_local float g_sincos_cos = 0;
 void s_sinf(GuestCtx& c) {
   float x = xmm0_float(c), s, co;
-  __builtin_sincosf(x, &s, &co);
+  sincosf(x, &s, &co);
   uint32_t bits; std::memcpy(&bits, &x, 4);
   g_sincos_bits = bits; g_sincos_cos = co;
   set_xmm0_float(c, s);
@@ -318,7 +319,7 @@ void s_cosf(GuestCtx& c) {
   float x = xmm0_float(c);
   uint32_t bits; std::memcpy(&bits, &x, 4);
   if (bits == g_sincos_bits) { set_xmm0_float(c, g_sincos_cos); return; }
-  float s, co; __builtin_sincosf(x, &s, &co);
+  float s, co; sincosf(x, &s, &co);
   g_sincos_bits = bits; g_sincos_cos = co;
   set_xmm0_float(c, co);
 }
