@@ -677,7 +677,11 @@ static int guard_target(void *cpu, uint64_t target, const char *kind) {
              * (+0x20 later) -- nested deref of a zero field.
              * Self-referential dummy: every qword points back to
              * the dummy, so [rax+8], [[rax+8]+8], ... stay mapped. */
-            int dummy = ret >= 0x1427b6900ULL && ret < 0x1427b6c00ULL;
+            /* Widened 2027-01-02 (lib eceb7d8, DLC loaded 31/31,
+             * presents6960): same chain faulted in the outer
+             * caller 0x1427b7650, so dummy return covers the whole
+             * proven region, not only the inner caller. */
+            int dummy = ret >= 0x1427b6900ULL && ret < 0x1427b7800ULL;
             if (n <= 32 || (n & 0xffffUL) == 0)
                 fprintf(stderr,
                         "checkpoint dispatch_recover count=%lu kind=%s "
@@ -1526,7 +1530,26 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
         const char *e = getenv("DMC5RT_RECOVER");
         recover_on = e && e[0] == '1';
     }
-    int recoverable = recover_on && target >= 0x140001000ULL &&
+    /* Scoped recovery always-on for the proven demon-animation
+     * chain (device 2027-01-02, lib eceb7d8, DLC 31/31 loaded,
+     * presents6960 shader4352): dispatch_recover ret
+     * 0x1427b6b7d dummy + b69e0 nullret dummy, then outer caller
+     * rip 0x1427b76b6 faulted addr=0xac00ff0000aaac
+     * rbx=0xaaac00ff0000aaac rcx=0x146 r14=0x63 -- identical
+     * addr/rip class as 2027-01-01 presents9960/10297 runs.
+     * Dummy variants (zero/self/hybrid) all reached this fault,
+     * so feeding the loop a dummy is not enough: arm sig11
+     * recovery for dispatches into/out of 0x1427b6900-0x1427b7800
+     * regardless of DMC5RT_RECOVER. Only fault_addr_recoverable
+     * addresses recover (this addr is non-canonical); plausible
+     * faults still crash honestly. Recovery returns the dummy
+     * (below), not 0, since this caller dereferences returns.
+     * Recovery, not root: objdump 0x1427b6900-0x1427b7800 owed. */
+    int scoped_recover =
+        (target >= 0x1427b6900ULL && target < 0x1427b7800ULL) ||
+        (ret_addr >= 0x1427b6900ULL && ret_addr < 0x1427b7800ULL);
+    int recoverable = (recover_on || scoped_recover) &&
+                      target >= 0x140001000ULL &&
                       target < 0x144600000ULL;
     uint64_t lock_mark = (recoverable && recomp_lock_journal_mark)
                              ? recomp_lock_journal_mark() : 0;
@@ -1558,21 +1581,24 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                     "checkpoint sig11_recover count=%lu target=0x%llx "
                     "ret=0x%llx fault=0x%llx rip=0x%llx host_tid=%ld "
                     "rcx=0x%llx rdx=0x%llx r8=0x%llx "
-                    "action=return_0\n",
+                    "action=%s\n",
                     n, (unsigned long long)target,
                     (unsigned long long)ret_addr,
                     (unsigned long long)rf.fault,
                     (unsigned long long)g[16], host_tid(),
                     (unsigned long long)entry_rcx,
                     (unsigned long long)entry_rdx,
-                    (unsigned long long)entry_r8);
+                    (unsigned long long)entry_r8,
+                    scoped_recover ? "scoped_return_dummy"
+                                   : "return_0");
         fflush(stderr);
         if (recomp_lock_journal_rollback)
             recomp_lock_journal_rollback(lock_mark);
         if (n > (1UL << 20)) recomp_fatal("sig11_recover_cap");
         for (int i = 0; i < 8; i++) g[kSaved[i]] = saved[i];
         memcpy((char *)cpu + 184 + 6 * 16, saved_xmm, sizeof saved_xmm);
-        g[0] = 0; g[4] = entry_rsp + 8; g[16] = ret_addr;
+        g[0] = scoped_recover ? dispatch_dummy_addr() : 0;
+        g[4] = entry_rsp + 8; g[16] = ret_addr;
         return;
     }
     /* Null-return deref (device 2027-01-01, lib a87514b,
@@ -1598,6 +1624,19 @@ static void call_target(void *cpu, uint64_t target, const char *kind) {
                     n, (unsigned long long)ret_addr);
         if (n <= 32 || (n & 0xffffUL) == 0) fflush(stderr);
         g[0] = dispatch_dummy_addr();
+    } else if (target == 0x1427b69e0ULL && g[0] == 0) {
+        /* Same-class evidence: other 69e0 callers returning null
+         * (e.g. ret 0x1427b7528) keep null -- dummy there is
+         * unproven -- but log rate-limited so a future crash at
+         * that continuation is attributable in one run. */
+        static unsigned long g_b69e0_nullret_other;
+        unsigned long n = __atomic_add_fetch(
+            &g_b69e0_nullret_other, 1, __ATOMIC_RELAXED);
+        if (n <= 8 || (n & 0xffffUL) == 0)
+            fprintf(stderr,
+                    "checkpoint b69e0_nullret_other count=%lu "
+                    "ret=0x%llx action=keep_null\n",
+                    n, (unsigned long long)ret_addr);
     }
     /* Lifted ret is `rsp += 8; return;` -- it does NOT set rip to
      * the popped return address (the caller sets rip=next after
