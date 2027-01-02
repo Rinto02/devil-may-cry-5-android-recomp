@@ -26,6 +26,10 @@ extern "C" __attribute__((weak)) uint64_t recomp_last_dispatch(void);
 extern "C" __attribute__((weak)) const char* recomp_last_import(void);
 extern "C" __attribute__((weak)) void recomp_dump_import_hist(void);
 namespace dmc5rt {
+// Weak fallbacks: mock link without dx11_vulkan.cpp (CI link mock)
+__attribute__((weak)) uint64_t dx11_shader_count(){return 0;}
+__attribute__((weak)) uint64_t dx11_draw_count(){return 0;}
+__attribute__((weak)) const char* dx11_last_com_name(){return "none";}
 void log_line(const char* tag, const char* msg) {
 #ifdef __ANDROID__
   __android_log_print(ANDROID_LOG_INFO, tag, "%s", msg);
