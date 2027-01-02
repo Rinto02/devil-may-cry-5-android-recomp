@@ -1124,11 +1124,24 @@ std::vector<std::string> steam_remote_list() {
   std::vector<std::string> v;
   std::error_code ec;
   for (auto& e : std::filesystem::directory_iterator(
-           save_dir() + "/steam_remote", ec))
-    if (e.is_regular_file(ec))
-      v.push_back(e.path().filename().string());
+           save_dir() + "/steam_remote", ec)) {
+    if (!e.is_regular_file(ec)) continue;
+    std::string n = e.path().filename().string();
+    if (n.size() > 4 && n.substr(n.size() - 4) == ".tmp") continue;
+    v.push_back(n);
+  }
   std::sort(v.begin(), v.end());
   return v;
+}
+// Guest-visible name for a flattened on-disk remote file:
+// "._win64_save_data000.bin" enumerates as "./win64_save/data000.bin"
+// (device 2027-01-02: enumeration returned the flattened name the
+// guest never wrote, so its save scan could not match its own file).
+std::string steam_remote_guest_name(const std::string& flat) {
+  const std::string pre = "._win64_save_";
+  if (flat.rfind(pre, 0) == 0)
+    return "./win64_save/" + flat.substr(pre.size());
+  return flat;
 }
 // Stats/achievements: in-memory + persisted under save_dir so a
 // restart keeps them (local only, never uploaded).
@@ -1702,11 +1715,16 @@ void steam_dispatch(GuestCtx& c, int slot) {
         }
         case 15: {                           // GetFileNameAndSize
           auto list = steam_remote_list();
+          std::fprintf(stderr,
+              "checkpoint steam_call remote GetFileNameAndSize "
+              "index=%u count=%zu local_offline=1\n",
+              (uint32_t)A[0], list.size());
           if ((uint32_t)A[0] >= list.size()) return str_ret("");
           std::vector<uint8_t> data;
           steam_remote_read(list[(uint32_t)A[0]], data);
-          if (A[1]) guest_write(c, A[1], (int32_t)data.size());
-          return str_ret(list[(uint32_t)A[0]]);
+          if (A[1] && guest_range(c, A[1], 4))
+            guest_write(c, A[1], (int32_t)data.size());
+          return str_ret(steam_remote_guest_name(list[(uint32_t)A[0]]));
         }
         case 16: {                           // GetQuota (int32 era ABI;
           uint64_t used = 0;                 // u64 callers see high=0)

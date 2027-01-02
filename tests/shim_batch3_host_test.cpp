@@ -312,6 +312,17 @@ int main() {
         "/tmp/dmc5rt-batch3-test/dmc5config.ini"));
   }
   unsetenv("GAME_DIR");
+  // DLC depot layout (device 2027-01-02): guest opens
+  // 945600\re_dlc_000.pak, extracted pak sits at game-folder root.
+  std::system("printf 'DLCDATA!' > /tmp/dmc5rt-game-dir/re_dlc_000.pak");
+  setenv("GAME_DIR", "/tmp/dmc5rt-game-dir", 1);
+  put16(A,"945600\\re_dlc_000.pak");
+  stack(0,3); stack(1,0x80); stack(2,0);
+  pfh = call(K,"CreateFileW",A,0x80000000ull,0,0);
+  CHECK(pfh!=~0ull && pfh!=0);
+  CHECK(call(K,"GetFileSize",pfh,0)==8);
+  CHECK(call(K,"CloseHandle",pfh)==1);
+  unsetenv("GAME_DIR");
   // FindFirst/Next
   put16(A,"save\\*.dat");
   uint64_t find = call(K,"FindFirstFileW",A,D);

@@ -1611,6 +1611,57 @@ std::filesystem::path translate_path(const std::string& raw) {
       if (!ci.empty() && std::filesystem::exists(ci, ec)) return ci;
     }
   }
+  // DLC depot layout (device 2027-01-02, lib 3d1db9b): guest opens
+  // 945600\re_dlc_000.pak (Steam depot dir) 471 times, INVALID every
+  // time -- BIsDlcInstalled ret=1 but the pak never opened, DLC never
+  // loaded. The player's extracted DLC may sit at the game-folder
+  // root, in a one-level subfolder, or as a sibling depot dir.
+  // Basename fallback for <digits>/<file> rel paths, cached so the
+  // repeated opens do not rescan the folder every time.
+  {
+    std::vector<std::string> parts;
+    for (const auto& part : rel) parts.push_back(part.string());
+    bool depot = parts.size() >= 2 && !parts[0].empty() &&
+        parts[0].find_first_not_of("0123456789") == std::string::npos;
+    if (depot) {
+      static std::mutex cache_m;
+      static std::unordered_map<std::string, std::filesystem::path> cache;
+      std::lock_guard<std::mutex> g(cache_m);
+      auto it = cache.find(rel.string());
+      if (it != cache.end()) return it->second;
+      std::filesystem::path base = rel.filename();
+      std::filesystem::path found;
+      for (const auto& dir : read_candidates()) {
+        if (dir == guest_root()) continue;
+        auto try_dir = [&](const std::filesystem::path& d) {
+          if (!found.empty() || d.empty()) return;
+          std::error_code e2;
+          auto cand = d / base;
+          if (std::filesystem::is_regular_file(cand, e2)) { found = cand; return; }
+          auto ci = resolve_case_insensitive(d, base);
+          if (!ci.empty() && std::filesystem::is_regular_file(ci, e2))
+            found = ci;
+        };
+        try_dir(dir);                       // game-folder root
+        try_dir(dir.parent_path() / parts[0]);  // sibling depot dir
+        try_dir(dir.parent_path());         // beside the game folder
+        std::error_code e2;
+        if (found.empty() && std::filesystem::is_directory(dir, e2))
+          for (const auto& e : std::filesystem::directory_iterator(dir, e2))
+            if (e.is_directory(e2)) try_dir(e.path());  // one level deep
+        if (!found.empty()) break;
+      }
+      std::fprintf(stderr,
+          "checkpoint dlc_path_resolve rel=%s found=%d host=%s\n",
+          rel.string().c_str(), found.empty() ? 0 : 1,
+          found.empty() ? "-" : found.string().c_str());
+      std::fflush(stderr);
+      std::filesystem::path result =
+          found.empty() ? guest_root() / rel : found;
+      cache[rel.string()] = result;
+      return result;
+    }
+  }
   return guest_root() / rel;
 }
 // Writes NEVER go into the player's game folder (device 2027-01-01:
@@ -1644,6 +1695,18 @@ std::filesystem::path translate_write_path(const std::string& raw,
 // file, its size and whether a BOM led the buffer.
 std::atomic<int> g_file_log{0};
 bool file_log_on() { return g_file_log.fetch_add(1) < 96; }
+// Save/config opens always log (device 2027-01-02: the 96-line
+// budget was spent on pak opens, so whether the guest opened the
+// local save file at all was unprovable from the log).
+bool file_log_for(const std::string& name) {
+  std::string low = name;
+  for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+  if (low.find("win64_save") != std::string::npos ||
+      low.find(".ini") != std::string::npos ||
+      low.find("re_dlc") != std::string::npos)
+    return true;
+  return file_log_on();
+}
 std::string head_hex(GuestCtx& c, uint64_t at, size_t n) {
   std::string out;
   char tmp[4];
@@ -1734,7 +1797,7 @@ void s_create_file_w(GuestCtx& c) {
     set_last_error(err); c.gpr[RAX] = ~0ull;  // INVALID_HANDLE_VALUE
     diag_fail("open", name.c_str());
     open_trace("CreateFileW", name.c_str(), ~0ull, 0);
-    if (file_log_on())
+    if (file_log_for(name))
       std::fprintf(stderr,
                    "checkpoint file op=CreateFileW path=%s access=0x%x "
                    "disp=%u result=INVALID err=%u exists=%d host=%s\n",
@@ -1770,7 +1833,7 @@ void s_create_file_w(GuestCtx& c) {
   register_waitable_handle(c.gpr[RAX], true, false);
   open_trace("CreateFileW", name.c_str(), c.gpr[RAX],
              file_size_of(f));
-  if (file_log_on())
+  if (file_log_for(name))
     std::fprintf(stderr,
                  "checkpoint file op=CreateFileW path=%s access=0x%x "
                  "disp=%u flags=0x%x overlapped=%d result=0x%llx size=%llu\n",

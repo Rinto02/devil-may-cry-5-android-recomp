@@ -394,6 +394,21 @@ int main() {
   put8(A,"../evil.dat");
   CHECK(steam_call(remote,0,A,B,4)==1);       // sanitized, no traversal
   CHECK(steam_call(remote,9,A)==1);
+  // Save enumeration returns the guest name, not the flattened
+  // on-disk name (device 2027-01-02 save scan mismatch).
+  put8(A,"./win64_save/data000.bin"); put8(B,"save-bytes!");
+  CHECK(steam_call(remote,0,A,B,11)==1);      // FileWrite save
+  bool saw_guest_name = false;
+  int64_t file_count = (int64_t)steam_call(remote,14);
+  for (int64_t i = 0; i < file_count; i++) {
+    uint64_t nm = steam_call(remote,15,(uint64_t)i,C);
+    if (nm && std::strcmp((const char*)ctx.mem+nm,
+                          "./win64_save/data000.bin")==0)
+      saw_guest_name = true;
+    CHECK(!nm || std::strstr((const char*)ctx.mem+nm,
+                             "._win64_save_")==nullptr);
+  }
+  CHECK(saw_guest_name);
   // CallResult delivery through RunCallbacks (io_failure=1 offline).
   static int cb_run_calls=0; static uint64_t cb_io=99, cb_call_id=0;
   register_guest_fn(0x140009100ull, [](GuestCtx& c){
