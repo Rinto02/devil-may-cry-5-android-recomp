@@ -90,6 +90,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private native void nativeOnKey(int keyCode, boolean down, int repeatCount);
     private native void nativeOnPadState(int buttons, float lx, float ly, float rx, float ry);
     private native String nativeStatus();
+    private native long nativePresentCount();
     private native void nativeSetPrivateDir(String dir);
     private native String nativePrepareEvaluate(String[] names, long[] sizes,
                                                 String exeSha256);
@@ -1005,7 +1006,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private String hudText() {
         long now = System.currentTimeMillis();
         String fps = "--";
-        long p = hudPresents;
+        // Live native counter, NOT log-parsed milestone presents
+        // (those print every 60 presents: 0,0,0,60 spike = fake).
+        long p = nativeLoaded ? nativePresentCount() : -1;
         if (p >= 0 && hudLastPresents >= 0 && p >= hudLastPresents
                 && now > hudLastPresentsAt) {
             double v = (p - hudLastPresents) * 1000.0
@@ -1017,8 +1020,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         long ticks = procSelfCpuTicks();
         if (ticks >= 0 && hudLastCpuTicks >= 0 && ticks >= hudLastCpuTicks
                 && now > hudLastCpuAt) {
+            // % of ALL cores (0-100), not % of one core: 286%
+            // read as fake to the user. ticks are 1/100s.
+            int cores = Math.max(1,
+                    Runtime.getRuntime().availableProcessors());
             double v = (ticks - hudLastCpuTicks) * 1000.0
-                    / (now - hudLastCpuAt); // ticks are 1/100s
+                    / (now - hudLastCpuAt) / cores;
+            if (v > 100) v = 100;
             cpu = String.format(java.util.Locale.US, "%.0f%%", v);
         }
         if (ticks >= 0) { hudLastCpuTicks = ticks; hudLastCpuAt = now; }
@@ -1053,11 +1061,35 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
-    private static int gpuBusyPercent() {
+    private static boolean hudGpuLogged = false;
+    private static long hudGpuBusyPrev = -1, hudGpuTotalPrev = -1;
+    private int gpuBusyPercent() {
+        // gpubusy = "<busy> <total>" cumulative; % from delta.
+        try {
+            String s = new String(java.nio.file.Files.readAllBytes(
+                    java.nio.file.Paths.get(
+                        "/sys/class/kgsl/kgsl-3d0/gpubusy")),
+                    StandardCharsets.UTF_8).trim();
+            String[] f = s.split("\\s+");
+            long busy = Long.parseLong(f[0]);
+            long total = Long.parseLong(f[1]);
+            int v = -1;
+            if (hudGpuTotalPrev >= 0 && total > hudGpuTotalPrev
+                    && busy >= hudGpuBusyPrev)
+                v = (int) Math.round(100.0 * (busy - hudGpuBusyPrev)
+                        / (total - hudGpuTotalPrev));
+            hudGpuBusyPrev = busy; hudGpuTotalPrev = total;
+            if (!hudGpuLogged) { hudGpuLogged = true;
+                appendCrash("hud_gpu_source=kgsl_gpubusy"); }
+            if (v >= 0 && v <= 100) return v;
+            if (v > 100) return 100;
+        } catch (Exception ignored) { }
         String[] paths = {
             "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage",
             "/sys/class/kgsl/kgsl-3d0/devfreq/gpu_load",
+            "/sys/class/kgsl/kgsl-3d0/devfreq/load",
             "/sys/kernel/gpu/gpu_busy",
+            "/sys/devices/platform/soc@0/3d00000.qcom,kgsl-3d0/kgsl/kgsl-3d0/gpu_busy_percentage",
         };
         for (String path : paths) {
             try {
@@ -1065,10 +1097,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         java.nio.file.Paths.get(path)),
                         StandardCharsets.UTF_8).trim();
                 int v = Integer.parseInt(s.split("\\s+")[0].replace("%", ""));
-                if (v >= 0 && v <= 100) return v;
+                if (v >= 0 && v <= 100) {
+                    if (!hudGpuLogged) { hudGpuLogged = true;
+                        appendCrash("hud_gpu_source=" + path); }
+                    return v;
+                }
             } catch (Exception ignored) { }
         }
-        return -1;
+        if (!hudGpuLogged) { hudGpuLogged = true;
+            appendCrash("hud_gpu_source=unreadable_all_kgsl_paths"); }
+        return -1;  // HUD shows GPU --, never a fake number
     }
 
     private static String truncate(String text, int max) {

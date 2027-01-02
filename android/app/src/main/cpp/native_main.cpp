@@ -105,6 +105,8 @@ std::atomic<bool> g_app_started{false};
 // game holds occluded in recents and resumes on return.
 using SetWindowFn = void (*)(void*);
 SetWindowFn g_lib_set_window = nullptr;
+using PresentCountFn = uint64_t (*)();
+PresentCountFn g_lib_present_count = nullptr;  // HUD FPS, live
 ANativeWindow* g_lib_window = nullptr;  // acquired ref held for lib
 // ---- Custom GPU driver (Turnip) loader, 2026-12-30 black screen:
 // stock Adreno 825 driver fails 17 DXVK pipeline compiles (-13,
@@ -858,6 +860,8 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeRunApp(
   }
   g_lib_set_window = reinterpret_cast<SetWindowFn>(
       dlsym(h, "dmc5_app_set_window"));
+  g_lib_present_count = reinterpret_cast<PresentCountFn>(
+      dlsym(h, "dmc5_present_count"));
   shell_log(fmt("[shell-v1] lib set_window=%d (background survival)",
                 g_lib_set_window ? 1 : 0));
   auto run = reinterpret_cast<Dmc5AppRunFn>(dlsym(h, DMC5_APP_RUN_SYMBOL));
@@ -1129,6 +1133,13 @@ Java_dev_rinto02_dmc5recomp_MainActivity_nativeOnTouchButton(
   shell_log(fmt("[input-v1] touch button bit=0x%x down=%d touch=0x%x "
                 "effective=0x%x", (unsigned)bit,
                 down == JNI_TRUE ? 1 : 0, next, pad_state().buttons));
+}
+
+JNIEXPORT jlong JNICALL
+Java_dev_rinto02_dmc5recomp_MainActivity_nativePresentCount(JNIEnv*, jobject) {
+  // -1 = old lib without the export; HUD shows --, never a
+  // log-parsed spike value.
+  return g_lib_present_count ? (jlong)g_lib_present_count() : -1;
 }
 
 JNIEXPORT jstring JNICALL

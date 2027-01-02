@@ -62,6 +62,12 @@ bool dx11_init(void*) {
 void dx11_present() { if (g_init) g_presents++; }
 void dx11_shutdown() { g_init = false; }
 uint64_t dx11_present_count() { return g_presents.load(); }
+// HUD FPS source (2027-01-02 audit): shell used to parse presents
+// from the log, but milestone lines print only every 60 presents,
+// so a 1s HUD tick showed 0 for seconds then a 60-spike -- user
+// rightly called the meter fake. Export the live counter; shell
+// dlsyms it from the loaded game lib and deltas it directly.
+extern "C" uint64_t dmc5_present_count() { return g_presents.load(); }
 static std::atomic<uint64_t> g_swapchains{0},g_devices{0},g_fatals{0},g_quits{0},g_destroys{0},g_exits{0};
 static std::atomic<uint64_t> g_getbuffer{0},g_rtv{0},g_dsv{0},g_shader{0},g_buffer{0},g_texture{0},g_view{0},g_state{0},g_create_fail{0},g_draw{0},g_dispatch{0},g_clear{0};
 static std::atomic<uint64_t> g_rtv_bb{0},g_compile_dxbc{0},g_compile_fail{0},g_shader_bytes{0};
@@ -2925,7 +2931,15 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
         if (dedupe_gen[slot] == dedupe_cur_gen &&
             dedupe_hash[slot] == h && dedupe_self[slot] == self) {
           uint64_t n = ++dedupe_skipped;
-          g_ck_dedupe_skipped.fetch_add(1, std::memory_order_relaxed);
+          // TLS-batch the shared counter: 14.8k skipped/frame in
+          // gameplay (2027-01-02 log) = 14.8k atomic RMWs on one
+          // cache line across deferred-context threads.
+          static thread_local uint64_t pend_skip = 0;
+          if (++pend_skip >= 256) {
+            g_ck_dedupe_skipped.fetch_add(pend_skip,
+                                          std::memory_order_relaxed);
+            pend_skip = 0;
+          }
           if (n == 1 || n % 100000 == 0)
             std::fprintf(stderr,
                 "checkpoint setter_dedupe skipped=%llu seen=%llu "

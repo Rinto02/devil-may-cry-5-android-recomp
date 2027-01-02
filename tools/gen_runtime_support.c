@@ -1045,6 +1045,14 @@ static int fault_addr_recoverable(uint64_t a) {
      * objdump 0x1429ec300-0x1429ec500 + 0x142a25660-0x142a25800
      * still owed. */
     if (a >= 0x200000000ULL && a < 0x6000000000ULL) return 1;
+    /* Sentinel 0xaaac class (device 2027-01-02 run_6, lib
+     * 14d7f99, presents16260): scoped recovery fired 5x on
+     * 0xac00ff0000aaac, then same chain faulted 0xff0000aaac --
+     * same mangled sentinel, but mid-range so not recoverable
+     * and the app died. Low 32 bits 0x0000aaac with any high
+     * bits is that sentinel, never a mapping. Recovery, not
+     * root: objdump 0x1427b6900-0x1427b7800 still owed. */
+    if ((a & 0xffffffffULL) == 0x0000aaacULL) return 1;
     uint64_t b = a & 0xffULL;
     if (a == b * 0x0101010101010101ULL) return 1; /* pattern fill */
     if ((a >> 48) == ((a >> 40) & 0xffULL) * 0x101ULL &&
