@@ -952,11 +952,20 @@ uint64_t steam_interface(GuestCtx& c, const std::string& version,
   std::fflush(stderr);
   return obj;
 }
-// DLC support: detect DLC content in the player's own game folder
-// (extra .pak / patch pak / dlc-named files beside re_chunk_000.pak)
-// and report it installed. Device log 2027-01-01: guest queried
-// BIsDlcInstalled app=945600 ten times, ret=0 not_listed, DLC in
-// folder never unlocked. Env DMC5RT_DLC_INSTALLED still adds ids.
+// DLC support (device 2027-01-02 screenshot + log): the player's
+// game folder holds one numeric folder per DLC app id (940500,
+// 940501, 941950-941974, 1432640-1432643, ...), each with 1 item.
+// The guest enumerates our DLC list (GetDLCCount/BGetDLCDataByIndex)
+// and opens <appid>\re_dlc_000.pak per listed id -- with only the
+// old hardcoded 945600 in the list it opened 945600\re_dlc_000.pak
+// 471 times INVALID (945600 is the Wallpaper DLC, no folder, no
+// pak) and no real DLC ever loaded. So the list IS the numeric
+// folders on disk; BIsDlcInstalled/BIsSubscribedApp/
+// BIsAppInstalled answer per folder, never "any id" (that is what
+// sent the guest to a folder that does not exist). Legacy layout
+// (no numeric folders, loose dlc pak at game-folder root) keeps the
+// single 945600 entry so the root pak fallback still resolves.
+// Env DMC5RT_DLC_INSTALLED still adds ids explicitly.
 bool steam_dlc_files_present() {
   static int state = -1;
   if (state >= 0) return state == 1;
@@ -985,34 +994,90 @@ bool steam_dlc_files_present() {
   std::fprintf(stderr, "checkpoint dlc_detect present=%d\n", state);
   return state == 1;
 }
+// Numeric DLC folders in the game folder, sorted by app id. A
+// folder counts only if it holds at least one regular file (the
+// screenshot shows 1 item each); inner names logged once so the
+// next device log proves what each folder actually contains.
+std::vector<uint32_t> steam_dlc_folders() {
+  static std::vector<uint32_t> v;
+  static bool done = false;
+  if (done) return v;
+  done = true;
+  const char* dirs[2] = {std::getenv("GAME_DIR"),
+                         std::getenv("DMC5RT_GAME_DIR")};
+  std::set<std::string> seen_dirs;
+  for (const char* d : dirs) {
+    if (!d || !*d || !seen_dirs.insert(d).second) continue;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(d, ec)) {
+      if (!e.is_directory(ec)) continue;
+      std::string n = e.path().filename().string();
+      if (n.size() < 5 ||
+          n.find_first_not_of("0123456789") != std::string::npos)
+        continue;
+      uint32_t id = (uint32_t)std::strtoul(n.c_str(), nullptr, 10);
+      if (!id || id == kSteamAppId ||
+          std::find(v.begin(), v.end(), id) != v.end())
+        continue;
+      std::string inner;
+      int files = 0;
+      std::error_code ec2;
+      for (const auto& f :
+           std::filesystem::directory_iterator(e.path(), ec2)) {
+        if (!f.is_regular_file(ec2)) continue;
+        files++;
+        if (files <= 4) {
+          if (!inner.empty()) inner += ",";
+          inner += f.path().filename().string();
+        }
+      }
+      if (!files) continue;
+      v.push_back(id);
+      std::fprintf(stderr,
+          "checkpoint dlc_scan app=%u files=%d inner=%s\n", id, files,
+          inner.c_str());
+    }
+  }
+  std::sort(v.begin(), v.end());
+  std::string ids;
+  for (uint32_t id : v) {
+    if (!ids.empty()) ids += ",";
+    ids += std::to_string(id);
+  }
+  std::fprintf(stderr, "checkpoint dlc_scan count=%zu apps=%s\n",
+               v.size(), ids.empty() ? "-" : ids.c_str());
+  std::fflush(stderr);
+  return v;
+}
 std::vector<uint32_t> steam_dlc_list() {
   static std::vector<uint32_t> v;
   static bool done = false;
   if (!done) {
     done = true;
+    v = steam_dlc_folders();
     if (const char* e = std::getenv("DMC5RT_DLC_INSTALLED")) {
       for (const char* p = e; *p;) {
         char* end = nullptr;
         long id = std::strtol(p, &end, 10);
         if (end == p) break;
-        if (id > 0) v.push_back((uint32_t)id);
+        if (id > 0 &&
+            std::find(v.begin(), v.end(), (uint32_t)id) == v.end())
+          v.push_back((uint32_t)id);
         p = *end == ',' ? end + 1 : end;
       }
     }
-    // 945600: the DLC app id the guest itself queries (device log).
-    if (steam_dlc_files_present() &&
-        std::find(v.begin(), v.end(), 945600u) == v.end())
-      v.push_back(945600u);
+    // Legacy loose-pak layout only: no numeric folders but DLC
+    // files at the root -- one entry so the guest asks for the pak
+    // path the root fallback can resolve. With numeric folders
+    // present 945600 must NOT be listed (no such folder on disk).
+    if (v.empty() && steam_dlc_files_present()) v.push_back(945600u);
   }
   return v;
 }
 bool steam_dlc_installed(uint32_t app) {
   if (app == kSteamAppId) return false;
   auto dlc = steam_dlc_list();
-  if (std::find(dlc.begin(), dlc.end(), app) != dlc.end()) return true;
-  // DLC content on disk: any DLC id the guest asks about is the
-  // content already extracted in the player's folder.
-  return steam_dlc_files_present();
+  return std::find(dlc.begin(), dlc.end(), app) != dlc.end();
 }
 // Remote storage: real files under save_dir()/steam_remote, names
 // sanitized to a bare filename (separators flattened, no traversal).
@@ -1463,11 +1528,21 @@ void steam_dispatch(GuestCtx& c, int slot) {
                           ? 1 : 0);
         case 7: {                  // BIsDlcInstalled
           bool yes = steam_dlc_installed((uint32_t)A[0]);
-          std::fprintf(stderr,
-              "checkpoint steam_call BIsDlcInstalled app=%u ret=%d "
-              "source=%s local_offline=1\n",
-              (uint32_t)A[0], yes ? 1 : 0,
-              yes ? "dlc_files_present" : "not_present");
+          // Once per app id (device log had 400 repeats of one id).
+          static std::set<uint32_t> logged;
+          if (logged.insert((uint32_t)A[0]).second) {
+            auto folders = steam_dlc_folders();
+            const char* source = !yes ? "not_present"
+                : std::find(folders.begin(), folders.end(),
+                            (uint32_t)A[0]) != folders.end()
+                      ? "dlc_folder"
+                      : "env_or_legacy";
+            std::fprintf(stderr,
+                "checkpoint steam_call BIsDlcInstalled app=%u ret=%d "
+                "source=%s local_offline=1\n",
+                (uint32_t)A[0], yes ? 1 : 0, source);
+            std::fflush(stderr);
+          }
           return done(yes ? 1 : 0);
         }
         case 8: return done(0);    // earliest purchase: unknown offline

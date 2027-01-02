@@ -35,10 +35,15 @@ static void put16(uint64_t at, const char* s) {
 }
 enum : uint64_t { A=0x2000,B=0x3000,C=0x4000,D=0x5000,E=0x6000,F=0x7000 };
 int main() {
-  // DLC content in own game folder: extra pak beside base pak.
-  std::system("mkdir -p /tmp/dmc5rt-dlc-game && "
+  // DLC layout (device 2027-01-02): one numeric folder per DLC
+  // app id, 1 pak each; no 945600 folder (Wallpaper DLC).
+  std::system("rm -rf /tmp/dmc5rt-dlc-game && "
+              "mkdir -p /tmp/dmc5rt-dlc-game/941950 "
+              "/tmp/dmc5rt-dlc-game/940500 && "
               ": > /tmp/dmc5rt-dlc-game/re_chunk_000.pak && "
-              ": > /tmp/dmc5rt-dlc-game/re_chunk_000.pak.patch_001.pak");
+              ": > /tmp/dmc5rt-dlc-game/re_chunk_000.pak.patch_001.pak && "
+              ": > /tmp/dmc5rt-dlc-game/941950/re_dlc_000.pak && "
+              ": > /tmp/dmc5rt-dlc-game/940500/other_name.pak");
   setenv("GAME_DIR", "/tmp/dmc5rt-dlc-game", 1);
   if (!guest_init(ctx, 8<<20)) return 1;
   ctx.image_base = 0x140000000ull; ctx.gpr[RSP] = 0x8000;
@@ -282,10 +287,28 @@ int main() {
   uint64_t lang = steam_call(apps,4);
   CHECK(lang!=0 && std::strcmp((const char*)ctx.mem+lang,"english")==0);
   CHECK(steam_call(apps,6,601150)==1);        // BIsSubscribedApp
-  CHECK(steam_call(apps,6,945600)==1);        // DLC subscribed
-  CHECK(steam_call(apps,7,945600)==1);        // DLC files present
-  CHECK(steam_call(apps,10)>=1);              // DLC count
-  CHECK(steam_call(apps,19,945600)==1);       // DLC installed
+  // Per-folder DLC: ids with a numeric folder are installed,
+  // 945600 (no folder) and unknown ids are NOT -- listing them
+  // sent the guest to 945600\\re_dlc_000.pak INVALID 471 times.
+  CHECK(steam_call(apps,6,941950)==1);        // DLC subscribed
+  CHECK(steam_call(apps,7,941950)==1);        // BIsDlcInstalled
+  CHECK(steam_call(apps,7,940500)==1);
+  CHECK(steam_call(apps,7,945600)==0);        // no folder, not listed
+  CHECK(steam_call(apps,7,999999)==0);        // unknown id
+  CHECK(steam_call(apps,10)==2);              // DLC count = folders
+  CHECK(steam_call(apps,19,941950)==1);       // BIsAppInstalled
+  CHECK(steam_call(apps,19,945600)==0);
+  // BGetDLCDataByIndex enumerates the folder ids, sorted.
+  {
+    uint32_t id0=0, id1=0; uint8_t avail=0;
+    CHECK(steam_call(apps,11,0,B,C)==1);
+    guest_read(ctx,B,id0); guest_read(ctx,C,avail);
+    CHECK(id0==940500 && avail==1);
+    CHECK(steam_call(apps,11,1,B,C)==1);
+    guest_read(ctx,B,id1);
+    CHECK(id1==941950);
+    CHECK(steam_call(apps,11,2,B,C)==0);
+  }
   CHECK(steam_call(apps,19,601150)==1);       // BIsAppInstalled
   std::memset(ctx.mem+B,0,16);
   CHECK(steam_call(apps,20,B)==B);            // GetAppOwner sret

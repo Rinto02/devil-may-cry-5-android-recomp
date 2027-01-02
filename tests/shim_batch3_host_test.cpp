@@ -312,16 +312,50 @@ int main() {
         "/tmp/dmc5rt-batch3-test/dmc5config.ini"));
   }
   unsetenv("GAME_DIR");
-  // DLC depot layout (device 2027-01-02): guest opens
-  // 945600\re_dlc_000.pak, extracted pak sits at game-folder root.
-  std::system("printf 'DLCDATA!' > /tmp/dmc5rt-game-dir/re_dlc_000.pak");
+  // Legacy loose layout: no numeric folders, pak at game-folder
+  // root, guest opens <appid>\re_dlc_000.pak.
+  std::system("rm -rf /tmp/dmc5rt-game-dir/941950 "
+              "/tmp/dmc5rt-game-dir/940500 && "
+              "printf 'DLCDATA!' > /tmp/dmc5rt-game-dir/re_dlc_000.pak");
   setenv("GAME_DIR", "/tmp/dmc5rt-game-dir", 1);
-  put16(A,"945600\\re_dlc_000.pak");
+  put16(A,"945601\\re_dlc_000.pak");
   stack(0,3); stack(1,0x80); stack(2,0);
   pfh = call(K,"CreateFileW",A,0x80000000ull,0,0);
   CHECK(pfh!=~0ull && pfh!=0);
   CHECK(call(K,"GetFileSize",pfh,0)==8);
   CHECK(call(K,"CloseHandle",pfh)==1);
+  // Numeric DLC folders (device 2027-01-02 screenshot): each app
+  // folder has its own pak, same basename. Resolve per folder,
+  // never another folder's pak; missing app folder = INVALID
+  // even though a root pak and other DLC folders exist.
+  std::system("mkdir -p /tmp/dmc5rt-game-dir/941950 "
+              "/tmp/dmc5rt-game-dir/940500 && "
+              "printf 'DLC941950!' > "
+              "/tmp/dmc5rt-game-dir/941950/re_dlc_000.pak && "
+              "printf 'DLC940500!' > "
+              "/tmp/dmc5rt-game-dir/940500/other_name.pak");
+  put16(A,"941950\\re_dlc_000.pak");
+  stack(0,3); stack(1,0x80); stack(2,0);
+  pfh = call(K,"CreateFileW",A,0x80000000ull,0,0);
+  CHECK(pfh!=~0ull && pfh!=0);
+  std::memset(ctx.mem+C,0,16); stack(0,0);
+  CHECK(call(K,"ReadFile",pfh,C,10,E)==1);
+  CHECK(std::memcmp(ctx.mem+C,"DLC941950!",10)==0);
+  CHECK(call(K,"CloseHandle",pfh)==1);
+  // Inner pak name differs: single .pak in exact folder serves.
+  put16(A,"940500\\re_dlc_000.pak");
+  stack(0,3); stack(1,0x80); stack(2,0);
+  pfh = call(K,"CreateFileW",A,0x80000000ull,0,0);
+  CHECK(pfh!=~0ull && pfh!=0);
+  std::memset(ctx.mem+C,0,16); stack(0,0);
+  CHECK(call(K,"ReadFile",pfh,C,10,E)==1);
+  CHECK(std::memcmp(ctx.mem+C,"DLC940500!",10)==0);
+  CHECK(call(K,"CloseHandle",pfh)==1);
+  // 945600 has no folder: INVALID, not 941950's or the root pak.
+  put16(A,"945600\\re_dlc_000.pak");
+  stack(0,3); stack(1,0x80); stack(2,0);
+  pfh = call(K,"CreateFileW",A,0x80000000ull,0,0);
+  CHECK(pfh==~0ull);
   unsetenv("GAME_DIR");
   // FindFirst/Next
   put16(A,"save\\*.dat");

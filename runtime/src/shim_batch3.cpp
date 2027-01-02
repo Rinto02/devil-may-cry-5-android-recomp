@@ -1603,25 +1603,59 @@ std::filesystem::path guest_rel_path(const std::string& raw) {
 std::filesystem::path translate_path(const std::string& raw) {
   std::filesystem::path rel = guest_rel_path(raw);
   std::error_code ec;
+  // DLC proof log once per <appid>/<file> rel, exact hits too
+  // (device log must show each DLC pak resolving to its own
+  // folder, not only the fallback paths below).
+  auto dlc_log_exact = [&](const std::filesystem::path& host) {
+    std::vector<std::string> parts;
+    for (const auto& part : rel) parts.push_back(part.string());
+    if (parts.size() < 2 || parts[0].size() < 5 ||
+        parts[0].find_first_not_of("0123456789") != std::string::npos)
+      return;
+    static std::mutex m;
+    static std::set<std::string> logged;
+    std::lock_guard<std::mutex> g(m);
+    if (!logged.insert(rel.string()).second) return;
+    std::fprintf(stderr,
+        "checkpoint dlc_path_resolve rel=%s found=1 "
+        "reason=exact_folder host=%s\n",
+        rel.string().c_str(), host.string().c_str());
+    std::fflush(stderr);
+  };
   for (const auto& dir : read_candidates()) {
     std::filesystem::path cand = rel.empty() ? dir : dir / rel;
-    if (std::filesystem::exists(cand, ec)) return cand;
+    if (std::filesystem::exists(cand, ec)) {
+      dlc_log_exact(cand);
+      return cand;
+    }
     if (!rel.empty()) {
       auto ci = resolve_case_insensitive(dir, rel);
-      if (!ci.empty() && std::filesystem::exists(ci, ec)) return ci;
+      if (!ci.empty() && std::filesystem::exists(ci, ec)) {
+        dlc_log_exact(ci);
+        return ci;
+      }
     }
   }
-  // DLC depot layout (device 2027-01-02, lib 3d1db9b): guest opens
-  // 945600\re_dlc_000.pak (Steam depot dir) 471 times, INVALID every
-  // time -- BIsDlcInstalled ret=1 but the pak never opened, DLC never
-  // loaded. The player's extracted DLC may sit at the game-folder
-  // root, in a one-level subfolder, or as a sibling depot dir.
-  // Basename fallback for <digits>/<file> rel paths, cached so the
-  // repeated opens do not rescan the folder every time.
+  // DLC depot layout (device 2027-01-02 screenshot + log): the
+  // game folder holds one numeric folder per DLC app id, each
+  // with its own pak (same basename re_dlc_000.pak in many
+  // folders). Guest opens <appid>\re_dlc_000.pak per DLC listed
+  // by Steam. Resolve ONLY inside that exact app folder -- the
+  // previous basename fallback scanned every subfolder and would
+  // serve the first folder's pak for any app id (wrong DLC).
+  // Inside the exact folder: exact/case-insensitive name first;
+  // if the requested .pak name is absent but the folder holds a
+  // single .pak, serve that one (inner name may differ). If the
+  // app folder does not exist while numeric DLC folders do
+  // (945600 Wallpaper: listed before, no folder, 471 INVALID
+  // opens), found=0 with reason -- never another DLC's pak.
+  // Legacy loose layout (no numeric folders, pak at game-folder
+  // root / sibling depot dir / beside the game folder) keeps the
+  // basename fallback. Cached per rel path; log once per rel.
   {
     std::vector<std::string> parts;
     for (const auto& part : rel) parts.push_back(part.string());
-    bool depot = parts.size() >= 2 && !parts[0].empty() &&
+    bool depot = parts.size() >= 2 && parts[0].size() >= 5 &&
         parts[0].find_first_not_of("0123456789") == std::string::npos;
     if (depot) {
       static std::mutex cache_m;
@@ -1630,30 +1664,103 @@ std::filesystem::path translate_path(const std::string& raw) {
       auto it = cache.find(rel.string());
       if (it != cache.end()) return it->second;
       std::filesystem::path base = rel.filename();
+      std::filesystem::path rest;
+      for (size_t i = 1; i < parts.size(); i++) rest /= parts[i];
       std::filesystem::path found;
+      const char* reason = "no_such_dlc_folder";
+      bool any_numeric_folder = false;
       for (const auto& dir : read_candidates()) {
         if (dir == guest_root()) continue;
-        auto try_dir = [&](const std::filesystem::path& d) {
-          if (!found.empty() || d.empty()) return;
-          std::error_code e2;
-          auto cand = d / base;
-          if (std::filesystem::is_regular_file(cand, e2)) { found = cand; return; }
-          auto ci = resolve_case_insensitive(d, base);
-          if (!ci.empty() && std::filesystem::is_regular_file(ci, e2))
-            found = ci;
-        };
-        try_dir(dir);                       // game-folder root
-        try_dir(dir.parent_path() / parts[0]);  // sibling depot dir
-        try_dir(dir.parent_path());         // beside the game folder
         std::error_code e2;
-        if (found.empty() && std::filesystem::is_directory(dir, e2))
-          for (const auto& e : std::filesystem::directory_iterator(dir, e2))
-            if (e.is_directory(e2)) try_dir(e.path());  // one level deep
-        if (!found.empty()) break;
+        // Exact app folder in this candidate?
+        std::filesystem::path folder = dir / parts[0];
+        if (!std::filesystem::is_directory(folder, e2)) {
+          auto ci = resolve_case_insensitive(dir, parts[0]);
+          if (!ci.empty() && std::filesystem::is_directory(ci, e2))
+            folder = ci;
+          else
+            folder.clear();
+        }
+        if (!folder.empty()) {
+          any_numeric_folder = true;
+          auto cand = folder / rest;
+          if (std::filesystem::is_regular_file(cand, e2)) {
+            found = cand; reason = "exact_folder";
+          } else {
+            auto ci = resolve_case_insensitive(folder, rest);
+            if (!ci.empty() && std::filesystem::is_regular_file(ci, e2)) {
+              found = ci; reason = "exact_folder_case";
+            } else if (parts.size() == 2) {
+              // Single .pak inside the exact folder, other name.
+              std::string low = base.string();
+              for (char& ch : low)
+                ch = (char)std::tolower((unsigned char)ch);
+              if (low.size() > 4 &&
+                  low.substr(low.size() - 4) == ".pak") {
+                std::filesystem::path only_pak;
+                int paks = 0;
+                for (const auto& e :
+                     std::filesystem::directory_iterator(folder, e2)) {
+                  if (!e.is_regular_file(e2)) continue;
+                  std::string fn = e.path().filename().string();
+                  std::string fl = fn;
+                  for (char& ch : fl)
+                    ch = (char)std::tolower((unsigned char)ch);
+                  if (fl.size() > 4 &&
+                      fl.substr(fl.size() - 4) == ".pak") {
+                    paks++; only_pak = e.path();
+                  }
+                }
+                if (paks == 1) {
+                  found = only_pak; reason = "exact_folder_single_pak";
+                } else {
+                  reason = "file_not_in_dlc_folder";
+                }
+              } else {
+                reason = "file_not_in_dlc_folder";
+              }
+            } else {
+              reason = "file_not_in_dlc_folder";
+            }
+          }
+          break;  // exact folder decides; never look elsewhere
+        }
+        // No exact folder here: note whether numeric DLC folders
+        // exist at all (then a missing app folder is final).
+        if (std::filesystem::is_directory(dir, e2))
+          for (const auto& e : std::filesystem::directory_iterator(dir, e2)) {
+            if (!e.is_directory(e2)) continue;
+            std::string n = e.path().filename().string();
+            if (n.size() >= 5 &&
+                n.find_first_not_of("0123456789") == std::string::npos)
+              any_numeric_folder = true;
+          }
+      }
+      if (found.empty() && !any_numeric_folder) {
+        // Legacy loose-pak layout: root / sibling depot / parent.
+        for (const auto& dir : read_candidates()) {
+          if (dir == guest_root()) continue;
+          auto try_dir = [&](const std::filesystem::path& d) {
+            if (!found.empty() || d.empty()) return;
+            std::error_code e2;
+            auto cand = d / base;
+            if (std::filesystem::is_regular_file(cand, e2)) {
+              found = cand; return;
+            }
+            auto ci = resolve_case_insensitive(d, base);
+            if (!ci.empty() && std::filesystem::is_regular_file(ci, e2))
+              found = ci;
+          };
+          try_dir(dir);
+          try_dir(dir.parent_path() / parts[0]);
+          try_dir(dir.parent_path());
+          if (!found.empty()) { reason = "legacy_loose_pak"; break; }
+        }
       }
       std::fprintf(stderr,
-          "checkpoint dlc_path_resolve rel=%s found=%d host=%s\n",
-          rel.string().c_str(), found.empty() ? 0 : 1,
+          "checkpoint dlc_path_resolve rel=%s found=%d reason=%s "
+          "host=%s\n",
+          rel.string().c_str(), found.empty() ? 0 : 1, reason,
           found.empty() ? "-" : found.string().c_str());
       std::fflush(stderr);
       std::filesystem::path result =
