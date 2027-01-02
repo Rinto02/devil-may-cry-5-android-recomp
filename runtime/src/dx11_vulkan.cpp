@@ -230,7 +230,10 @@ static std::atomic<uint64_t> g_ctx_slot[160];
 static std::atomic<uint64_t> g_vs_set{0},g_ps_set{0},g_ia_vb{0},g_ia_ib{0},g_ia_topo{0};
 static std::atomic<uint64_t> g_sync_override{0};
 static std::atomic<int> g_last_ctx_slot{-1};
+uint64_t dx11_shader_count(){return g_shader.load();}
+uint64_t dx11_draw_count(){return g_draw.load();}
 const char* com_slot_name(uint32_t kind, int slot);
+const char* dx11_last_com_name(){int l=g_last_ctx_slot.load();return l>=0?com_slot_name(5,l):"none";}
 void draw_probe_print() {
   static uint64_t last_shader=0,last_texture=0,last_buffer=0,last_view=0,last_layout=0;
   uint64_t sh=g_shader.load(),tx=g_texture.load(),bf=g_buffer.load(),
@@ -3160,14 +3163,15 @@ bool bridge_dispatch(GuestCtx& c, Kind kind, int slot, uint64_t self,
     uint64_t gap_ms = (uint64_t)std::chrono::duration_cast<
         std::chrono::milliseconds>(now_p - last_present_t).count();
     last_present_t = now_p;
-    if (gap_ms > 120 && g_draw.load()) {
+    if (gap_ms > 120) { // logo stage draw=0 hitch-o dhora porbe
       hitch_n++;
       if (hitch_n <= 20 || hitch_n % 20 == 0)
         std::fprintf(stderr,
-          "checkpoint freeze_hitch count=%llu presents=%llu "
+          "checkpoint freeze_hitch count=%llu presents=%llu shader=%llu "
           "gap_ms=%llu draw_delta=%llu last_ctx=%s\n",
           (unsigned long long)hitch_n,
           (unsigned long long)dx11_present_count(),
+          (unsigned long long)g_shader.load(),
           (unsigned long long)gap_ms,
           (unsigned long long)(g_draw.load() - last_hitch_draw),
           g_last_ctx_slot.load() >= 0
