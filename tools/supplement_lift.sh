@@ -34,7 +34,15 @@ fi
 # defaulting -O0 here silently left supplement-lifted aliases
 # unoptimized while generated_opt reported -Os (audit 2027-01-02).
 if [ -z "${OPT:-}" ] && [ -f "$OUT/opt-level" ]; then OPT="$(cat "$OUT/opt-level")"; fi
-FLAGS_SIG="v5 cc=$CC opt=${OPT:--O0} -fPIC -g0 extra="
+OPT="${OPT:--O0}"
+# Same x86-semantics safety and size flags as compile_generated.sh.
+# Without them an optimised supp build may assume no aliasing/no
+# signed overflow/no null access and miscompile lifted code.
+if [ "$OPT" != "-O0" ]; then
+  OPT="$OPT -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks -ffp-contract=off"
+fi
+SIZE_CFLAGS="-ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -fmerge-all-constants -fno-semantic-interposition"
+FLAGS_SIG="v6 cc=$CC opt=$OPT -fPIC -g0 size=$SIZE_CFLAGS extra=${EXTRA_CFLAGS:-}"
 # Closure can need many rounds (owner run: 1827 -> 652 -> 406 after
 # 3 rounds, still missing). Iterate until missing=0, stagnation
 # (lifter not emitting requested symbols), or MAX_ROUNDS.
@@ -430,14 +438,14 @@ print('supp scan: targets=%d defined=%d missing=%d mid_function=%d exact_144494c
        'defined' if 0x144494c50 in defined else 'MISSING'))
 PY
 }
-export OUT EXE LIFT INCLUDES FLAGS_SIG CC SUPP_EXISTING_ONLY ROOT
+export OUT EXE LIFT INCLUDES FLAGS_SIG CC OPT SIZE_CFLAGS SUPP_EXISTING_ONLY ROOT
 compile_supp() {  # $1=glob under generated (default all supp)
 SUPP_GLOB="${1:-supp-*.c}"; export SUPP_GLOB
 # Same RECOMP_TODO postprocess as compile_generated.sh (bnd jcc,
 # div/idiv128+narrow, pmulld reg+mem); only changed supp chunks
 # lose their stamp.
 python3 "$ROOT/tools/postprocess_generated.py" "$GEN" "$OBJ" 'supp-*.c' || exit 1
-# Compile supp chunks -O0 -fPIC (cpu64.h already TEB-patched),
+# Compile supp chunks at $OPT -fPIC (cpu64.h already TEB-patched),
 # same flags/includes/stamp as compile_generated.sh. Skip only
 # stamp-matching objects; compile via .tmp so a failed compile
 # never leaves a partial .o that a rerun would skip.
@@ -451,7 +459,7 @@ if ! ls "$GEN"/$SUPP_GLOB | xargs -P "$WORKERS" -I{} bash -c '
   fi
   compile_one() {  # $1=c file $2=base; abort -> split into parts
     # shellcheck disable=SC2086
-    "$CC" -c ${OPT:--O0} -fPIC -g0 -w -ferror-limit=20 $INCLUDES \
+    "$CC" -c $OPT -fPIC -g0 -w -ferror-limit=20 $SIZE_CFLAGS $INCLUDES ${EXTRA_CFLAGS:-} \
       "$1" -o "$OUT/obj/$2.o.tmp" > "$OUT/logs/$2-compile.log" 2>&1
     rc=$?
     if [ $rc -ge 128 ]; then
